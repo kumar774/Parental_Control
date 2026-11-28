@@ -60,7 +60,6 @@ class DashboardOnboardingNavigationTest {
         assertTrue(decision is DashboardRouteDecision.ShowDashboard)
         val shown = decision as DashboardRouteDecision.ShowDashboard
         assertEquals(existingDevice.id, shown.selectedDeviceId)
-        assertNotNull(shown.pendingEnrollment)
     }
 
     @Test
@@ -72,8 +71,7 @@ class DashboardOnboardingNavigationTest {
             allowAutoResumeOnboarding = false
         ) as DashboardRouteDecision.ShowDashboard
 
-        assertEquals(pendingOnboarding.pendingSessionId, decision.pendingEnrollment?.pendingSessionId)
-        assertEquals(pendingOnboarding.pendingCode, decision.pendingEnrollment?.pendingCode)
+        assertEquals(existingDevice.id, decision.selectedDeviceId)
 
         val nav = AppNavigationManager()
         nav.navigateToAuthenticatedRoot()
@@ -97,7 +95,6 @@ class DashboardOnboardingNavigationTest {
             allowAutoResumeOnboarding = false
         ) as DashboardRouteDecision.ShowDashboard
 
-        assertNull(decision.pendingEnrollment)
         assertEquals(1, decision.devices.size)
         assertEquals(existingDevice.id, decision.selectedDeviceId)
     }

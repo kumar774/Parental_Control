@@ -165,17 +165,6 @@ class ChildRestClient(
         else -> "Could not reach the pairing service. Please try again."
     }
 
-    suspend fun decideEnrollment(session: Enrollment, confirm: Boolean) = withContext(Dispatchers.IO) {
-        val action = if (confirm) "pair-confirm" else "pair-cancel"
-        val response = executeRequest("/api/v1/child/$action/${session.sessionId}", "POST", "{}",
-            extraHeaders = mapOf("x-polling-token" to requireNotNull(session.pollingToken)))
-        if (response.code !in 200..299) throw EnrollmentException(response.code, enrollmentMessage(response.code))
-        val json = JSONObject(response.body)
-        if (confirm) {
-            check(json.optBoolean("childConfirmed") || json.optString("status") == "paired")
-        } else check(json.optString("status") == "canceled")
-    }
-
     data class RestoredBindingResult(
         val restored: Boolean,
         val deviceId: String? = null,
@@ -442,51 +431,29 @@ class ChildRestClient(
         pollingToken: String,
         storage: DeviceStorage
     ): AckOutcome = withContext(Dispatchers.IO) {
-        val path = "/api/v1/child/pair-ack/$sessionId"
         try {
-            val extraHeaders = mapOf("x-polling-token" to pollingToken)
-            val first = executeRequest(path, "POST", "{}", extraHeaders = extraHeaders)
-            when (first.code) {
-                200 -> parseAckSuccess(first, storage)
+            val recovery = authenticated(
+                storage,
+                "/api/v1/child/setup/ack",
+                JSONObject().put("sessionId", sessionId).toString()
+            )
+            when (recovery.code) {
+                200 -> parseAckSuccess(recovery, storage)
                 429 -> AckOutcome.TransientFailure(
                     429,
-                    "Rate limited while confirming connection.",
-                    first.retryAfterSeconds
+                    "Rate limited during credential recovery.",
+                    recovery.retryAfterSeconds
                 )
                 408, in 500..599 -> AckOutcome.TransientFailure(
-                    first.code,
-                    "Temporary server error (HTTP ${first.code})."
+                    recovery.code,
+                    "Temporary server error during recovery (HTTP ${recovery.code})."
                 )
-                in listOf(401, 403, 404, 409, 410) -> {
-                    // Ephemeral enrollment may be expired/already completed; attempt authenticated recovery
-                    val recovery = authenticated(
-                        storage,
-                        "/api/v1/child/setup/ack",
-                        JSONObject().put("sessionId", sessionId).toString()
-                    )
-                    when (recovery.code) {
-                        200 -> parseAckSuccess(recovery, storage)
-                        429 -> AckOutcome.TransientFailure(
-                            429,
-                            "Rate limited during credential recovery.",
-                            recovery.retryAfterSeconds
-                        )
-                        408, in 500..599 -> AckOutcome.TransientFailure(
-                            recovery.code,
-                            "Temporary server error during recovery (HTTP ${recovery.code})."
-                        )
-                        else -> if (recovery.backendCode() in setOf("ASSOCIATION_REVOKED", "ENROLLMENT_DELIVERY_EXPIRED")) AckOutcome.PermanentFailure(
-                            recovery.code,
-                            "Association revoked or enrollment delivery expired."
-                        ) else AckOutcome.TransientFailure(
-                            recovery.code,
-                            "Could not confirm enrollment recovery (HTTP ${recovery.code})."
-                        )
-                    }
-                }
-                else -> AckOutcome.TransientFailure(
-                    first.code,
-                    "Unclassified enrollment response (HTTP ${first.code}); stored credentials are retained."
+                else -> if (recovery.backendCode() in setOf("ASSOCIATION_REVOKED", "ENROLLMENT_DELIVERY_EXPIRED", "GUARDIAN_NOT_FOUND")) AckOutcome.PermanentFailure(
+                    recovery.code,
+                    "Association revoked or enrollment delivery expired."
+                ) else AckOutcome.TransientFailure(
+                    recovery.code,
+                    "Could not confirm enrollment recovery (HTTP ${recovery.code})."
                 )
             }
         } catch (e: Exception) {

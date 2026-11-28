@@ -77,6 +77,15 @@ class MainActivity : ComponentActivity() {
                                         childName = restore.childName ?: "Child",
                                         refreshToken = restore.refreshToken
                                     )
+                                    if (restore.sessionId != null) {
+                                        storage.savePendingPairAck(restore.sessionId, "")
+                                        val ackSuccess = client.sendSetupAck(restore.sessionId, storage)
+                                        if (ackSuccess) {
+                                            storage.clearPendingPairAck()
+                                        } else {
+                                            com.parentalcontrol.child.network.PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
+                                        }
+                                    }
                                     storage.setupStage = SetupStage.STARTED
                                     paired = true
                                     setupStage = SetupStage.STARTED

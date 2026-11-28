@@ -497,12 +497,8 @@ fun DevicePairingScreen(
                                             status = "connecting"
                                             reportedDeviceModel = "${qr.brand} ${qr.model}".trim()
                                             message = "Connecting with ${qr.brand} ${qr.model}..."
-                                        } else if (result.deviceId.isNotBlank() && runCatching { java.util.UUID.fromString(result.deviceId) }.isSuccess) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            Toast.makeText(context, "Device connected successfully!", Toast.LENGTH_SHORT).show()
-                                            onPairingSuccess(result.deviceId, "${qr.brand} ${qr.model}")
                                         } else {
-                                            message = "Server returned invalid device ID."
+                                            message = "Could not establish pairing session with child device. Please retry."
                                         }
                                     }
                                     .onFailure { err ->

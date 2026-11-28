@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 
 export const pairingEventBus = new EventEmitter();
 pairingEventBus.setMaxListeners(200);
-import { and, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index';
 import { childDevices, childDeviceTokens, pairingSessions, parentConsents, parentUsers, PairingSession } from '../db/schema/parental-control';
@@ -210,22 +210,43 @@ export async function cancelParentEnrollment(parentId: string, sessionId: string
 }
 
 export async function startChild(input: z.infer<typeof enrollmentInput>, code?: string) {
+  const raw = crypto.createHmac('sha256', Buffer.from(env.ENCRYPTION_MASTER_KEY, 'hex'))
+    .update(['enrollment:v2', input.installationId, input.requestId].join('/')).digest('hex');
   const res = await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.installationId}, 0))`);
     let [paired] = await tx.select({id:childDevices.id}).from(childDevices)
       .where(and(eq(childDevices.installationId,input.installationId),eq(childDevices.isUnpaired,false))).limit(1);
-
-    let [prior] = await tx.select().from(pairingSessions)
-      .where(and(eq(pairingSessions.installationId, input.installationId), or(eq(pairingSessions.status, 'pending'), eq(pairingSessions.status, 'connecting'))))
-      .orderBy(desc(pairingSessions.createdAt))
-      .for('update')
-      .limit(1);
-
+    let retiredExpiredSessionId: string | undefined;
+    if (paired) {
+      const [abandoned] = await tx.select().from(pairingSessions)
+        .where(and(eq(pairingSessions.childDeviceId, paired.id), eq(pairingSessions.status, 'paired'), isNull(pairingSessions.acknowledgedAt)))
+        .for('update');
+      if (abandoned && isDeliveryExpired(abandoned)) {
+        await retireExpiredUnacknowledgedSession(tx, abandoned);
+        retiredExpiredSessionId = abandoned.id;
+        paired = undefined;
+      }
+    }
+    const [prior] = await tx.select().from(pairingSessions).where(and(eq(pairingSessions.installationId,input.installationId), inArray(pairingSessions.status, ['pending', 'connecting', 'paired']))).for('update');
+    if (prior && prior.id === retiredExpiredSessionId) {
+      return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
+    }
+    if (prior && isDeliveryExpired(prior)) {
+      await retireExpiredUnacknowledgedSession(tx, prior);
+      return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
+    }
     if (paired && (!prior || prior.childDeviceId !== paired.id)) {
       return { __reject: { statusCode: 409, message: 'Installation already associated', errorCode: 'INSTALLATION_ALREADY_ASSOCIATED' } };
     }
     let session = prior;
-    if (!session) {
+    if (prior) {
+      if (prior.installationId !== input.installationId) {
+        return { __reject: { statusCode: 409, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_UNAVAILABLE' } };
+      }
+      if (prior.status !== 'paired') {
+        assertOpen(prior);
+      }
+    } else {
       if (code) {
         // Resolve parent through permanent binding code
         const [parentByCode] = await tx
@@ -241,7 +262,7 @@ export async function startChild(input: z.infer<typeof enrollmentInput>, code?: 
             .where(
               and(
                 eq(pairingSessions.parentId, parentByCode.id),
-                eq(pairingSessions.status, 'pending')
+                inArray(pairingSessions.status, ['pending', 'connecting'])
               )
             )
             .orderBy(desc(pairingSessions.createdAt))
@@ -256,9 +277,10 @@ export async function startChild(input: z.infer<typeof enrollmentInput>, code?: 
           }
         }
 
-        if (!session?.parentId) {
+        if (!session?.parentId || (session.installationId && session.installationId !== input.installationId)) {
           return { __reject: { statusCode: 400, message: 'Invalid or already used binding code', errorCode: 'INVALID_BINDING_CODE' } };
         }
+        assertOpen(session);
         await authorizedParent(tx, session.parentId);
       } else {
         session = await issueSession(tx, null, input.deviceModel);
@@ -269,12 +291,18 @@ export async function startChild(input: z.infer<typeof enrollmentInput>, code?: 
       })
         .where(eq(pairingSessions.id, session.id)).returning();
     }
+    if (!session) rejectEnrollment(500,'Enrollment creation failed', 'ENROLLMENT_CREATION_FAILED');
+    const maskedParentEmail = session.parentId ? maskEmail(await authorizedParent(tx,session.parentId)) : undefined;
+    const parentCode = session.parentId ? (await tx.select({ code: parentUsers.bindingCode }).from(parentUsers).where(eq(parentUsers.id, session.parentId)).limit(1))[0]?.code : code;
     return {
       statusCode: 200,
-      sessionId: session!.id,
-      pollingToken: crypto.randomBytes(32).toString('hex'),
+      status: enrollmentStatus(session),
+      sessionId: session.id,
+      pollingToken: raw,
+      maskedParentEmail,
       expiresAt: null,
-      deliveryExpiresAt: null,
+      expiresInSeconds: null,
+      pairingCode: parentCode || code,
     };
   });
   return unwrapTx(res);
@@ -326,6 +354,7 @@ export async function approveParent(parentId: string, sessionId: string, code: s
 
 export async function childSession(sessionId:string, _raw:string, action:'status'|'confirm'|'cancel'|'ack') {
   const res = await db.transaction(async tx => {
+    // All checks, delivery and state changes use the same locked row.
     let [s] = await tx.select().from(pairingSessions).where(eq(pairingSessions.id,sessionId)).for('update');
     if (!s) return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
     if (action === 'ack' && s.acknowledgedAt && s.status === 'paired') {
@@ -356,7 +385,8 @@ export async function childSession(sessionId:string, _raw:string, action:'status
       assertOpen(s);
       if (!s.parentId) rejectEnrollment(409,'Waiting for parent', 'WAITING_FOR_PARENT');
       await authorizedParent(tx,s.parentId);
-      s = await finalizeIfApproved(tx,s);
+      const [confirmed] = await tx.update(pairingSessions).set({status:'connecting'}).where(eq(pairingSessions.id,s.id)).returning();
+      s = await finalizeIfApproved(tx,confirmed!);
     }
     if (s.status !== 'paired') {
       if (action === 'ack') rejectEnrollment(409,'Credentials have not been delivered', 'CREDENTIALS_NOT_DELIVERED');
@@ -452,6 +482,29 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
       return { restored: false, message: 'Guardian account is inactive' };
     }
 
+    const [connectingSession] = await tx
+      .select({ id: pairingSessions.id })
+      .from(pairingSessions)
+      .where(and(eq(pairingSessions.childDeviceId, device.id), eq(pairingSessions.status, 'connecting')))
+      .orderBy(desc(pairingSessions.createdAt))
+      .limit(1);
+
+    const isNewlyConnecting = Boolean(connectingSession && connectingSession.id);
+
+    // If device is already finalized and not currently in a parent-approved connecting session,
+    // recognize the device without re-issuing or rotating credentials.
+    if (device.bindingCompletedAt !== null && !isNewlyConnecting) {
+      return {
+        restored: false,
+        deviceId: device.id,
+        parentId: device.parentId,
+        childName: device.childName,
+        setupStep: device.setupStep,
+        parentEmail: maskEmail(parent.email),
+        message: 'Device is already connected to guardian account',
+      };
+    }
+
     await tx
       .update(childDevices)
       .set({
@@ -459,34 +512,6 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
         ...(deviceModel ? { deviceModel } : {}),
       })
       .where(eq(childDevices.id, device.id));
-
-    const [connectingSession] = await tx
-      .select({ id: pairingSessions.id })
-      .from(pairingSessions)
-      .where(and(
-        eq(pairingSessions.childDeviceId, device.id),
-        eq(pairingSessions.status, 'connecting')
-      ))
-      .orderBy(desc(pairingSessions.createdAt))
-      .limit(1);
-
-    const isNewlyConnecting = connectingSession !== null || device.bindingCompletedAt === null;
-
-    if (!isNewlyConnecting) {
-      // Prevent unauthenticated credential rotation on hardware SN lookup
-      return {
-        restored: true,
-        alreadyBound: true,
-        deviceId: device.id,
-        parentId: device.parentId,
-        childName: device.childName,
-        setupStep: device.setupStep,
-        parentEmail: maskEmail(parent.email),
-        deviceToken: null,
-        refreshToken: null,
-        sessionId: null,
-      };
-    }
 
     await tx
       .update(childDeviceTokens)
@@ -551,21 +576,21 @@ export async function getOrCreatePermanentBindCode(parentId: string): Promise<{ 
       if (!bindingCode) rejectEnrollment(503, 'Failed to allocate permanent binding code', 'CODE_ALLOCATION_FAILED');
     }
 
-    // Look for an existing valid UNFINISHED pending session for this parent
-    const [existingPending] = await tx
+    // Look for an existing valid UNFINISHED active session (pending or connecting) for this parent
+    const [existingActive] = await tx
       .select()
       .from(pairingSessions)
       .where(
         and(
           eq(pairingSessions.parentId, parentId),
-          eq(pairingSessions.status, 'pending')
+          inArray(pairingSessions.status, ['pending', 'connecting'])
         )
       )
       .orderBy(desc(pairingSessions.createdAt))
       .limit(1);
 
-    if (existingPending) {
-      return { code: bindingCode, sessionId: existingPending.id };
+    if (existingActive) {
+      return { code: bindingCode, sessionId: existingActive.id };
     }
 
     // Allocate a new reusable pending session
@@ -710,15 +735,15 @@ export async function bindDeviceByHardware(params: {
       expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
     });
 
-    const [pendingSession] = await tx
+    const [activeSession] = await tx
       .select({ id: pairingSessions.id })
       .from(pairingSessions)
-      .where(and(eq(pairingSessions.parentId, parent.id), eq(pairingSessions.status, 'pending')))
+      .where(and(eq(pairingSessions.parentId, parent.id), inArray(pairingSessions.status, ['pending', 'connecting'])))
       .orderBy(desc(pairingSessions.createdAt))
       .limit(1);
 
     const deviceDisplayName = model || brand ? `${brand || ''} ${model || ''}`.trim() : 'Android Device';
-    let activeSessionId = pendingSession?.id;
+    let activeSessionId = activeSession?.id;
 
     if (activeSessionId) {
       await tx
@@ -800,7 +825,7 @@ export async function activateByChildCdkey(params: {
       .where(
         and(
           eq(pairingSessions.parentId, parent!.id),
-          eq(pairingSessions.status, 'pending')
+          inArray(pairingSessions.status, ['pending', 'connecting'])
         )
       )
       .orderBy(desc(pairingSessions.createdAt))
@@ -812,7 +837,7 @@ export async function activateByChildCdkey(params: {
         .insert(pairingSessions)
         .values({
           parentId: parent!.id,
-          status: 'pending',
+          status: 'connecting',
         })
         .returning();
       session = newSession;
@@ -1005,6 +1030,33 @@ export async function deviceUsersSignin(params: {
       };
     }
 
+    const [connectingSession] = await tx
+      .select({ id: pairingSessions.id })
+      .from(pairingSessions)
+      .where(and(eq(pairingSessions.childDeviceId, device.id), eq(pairingSessions.status, 'connecting')))
+      .orderBy(desc(pairingSessions.createdAt))
+      .limit(1);
+
+    const isNewlyConnecting = Boolean(connectingSession && connectingSession.id);
+
+    // Hardware SN is recognition data. If already bound and not newly connecting,
+    // recognize the device without issuing private credentials.
+    if (device.bindingCompletedAt !== null && !isNewlyConnecting) {
+      return {
+        code: 200,
+        message: 'Device recognized; already connected to guardian account',
+        data: {
+          IsGuardBind: true,
+          UserId: device.id,
+          UserToken: null,
+          RefreshToken: null,
+          SessionId: null,
+          GuardUserId: parent.id,
+          GuardUserName: parent.fullName || maskEmail(parent.email),
+        },
+      };
+    }
+
     const now = new Date();
     await tx
       .update(childDevices)
@@ -1013,36 +1065,6 @@ export async function deviceUsersSignin(params: {
         ...(model ? { deviceModel: model } : {}),
       })
       .where(eq(childDevices.id, device.id));
-
-    const [connectingSession] = await tx
-      .select({ id: pairingSessions.id })
-      .from(pairingSessions)
-      .where(and(
-        eq(pairingSessions.childDeviceId, device.id),
-        eq(pairingSessions.status, 'connecting')
-      ))
-      .orderBy(desc(pairingSessions.createdAt))
-      .limit(1);
-
-    const isNewlyConnecting = connectingSession !== null || device.bindingCompletedAt === null;
-
-    if (!isNewlyConnecting) {
-      // Prevent unauthenticated credential rotation on hardware SN lookup
-      return {
-        code: 200,
-        message: 'Device already bound',
-        data: {
-          IsGuardBind: true,
-          UserId: device.id,
-          UserToken: null,
-          RefreshToken: null,
-          GuardUserId: parent.id,
-          GuardUserName: parent.fullName || maskEmail(parent.email),
-          SessionId: null,
-          sessionId: null,
-        },
-      };
-    }
 
     await tx
       .update(childDeviceTokens)
@@ -1072,10 +1094,9 @@ export async function deviceUsersSignin(params: {
         UserId: device.id,
         UserToken: deviceToken,
         RefreshToken: refreshToken,
+        SessionId: connectingSession?.id ?? null,
         GuardUserId: parent.id,
         GuardUserName: parent.fullName || maskEmail(parent.email),
-        SessionId: connectingSession?.id ?? null,
-        sessionId: connectingSession?.id ?? null,
       },
     };
   });

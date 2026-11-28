@@ -173,7 +173,7 @@ class ChildRestClientTest {
         var callCount = 0
         client.requestOverride = { path, _, _, _, _ ->
             callCount++
-            if (path.startsWith("/api/v1/child/pair-ack/")) {
+            if (path.startsWith("/api/v1/child/pair-ack/") || path == "/api/v1/child/setup/ack") {
                 if (callCount == 1) throw IOException("Connection reset before response read")
                 ChildRestClient.HttpResponse(
                     200,

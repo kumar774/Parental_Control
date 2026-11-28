@@ -116,8 +116,11 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     }
                     storage.setupStage = SetupStage.STARTED
                     if (result.sessionId != null && !result.alreadyConnected && result.deviceToken != null) {
+                        storage.savePendingPairAck(result.sessionId, "")
                         val ackSuccess = client.sendSetupAck(result.sessionId, storage)
-                        if (!ackSuccess) {
+                        if (ackSuccess) {
+                            storage.clearPendingPairAck()
+                        } else {
                             PairAckRetryManager.scheduleBackgroundRetry(context)
                         }
                     }
@@ -158,8 +161,11 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         )
                         storage.setupStage = SetupStage.STARTED
                         if (restore.sessionId != null) {
+                            storage.savePendingPairAck(restore.sessionId, "")
                             val ackSuccess = client.sendSetupAck(restore.sessionId, storage)
-                            if (!ackSuccess) {
+                            if (ackSuccess) {
+                                storage.clearPendingPairAck()
+                            } else {
                                 PairAckRetryManager.scheduleBackgroundRetry(context)
                             }
                         }

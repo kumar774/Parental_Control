@@ -51,7 +51,6 @@ internal sealed class DashboardRouteDecision {
     data class ShowDashboard(
         val devices: List<DeviceDto>,
         val selectedDeviceId: String?,
-        val pendingEnrollment: OnboardingDto?,
         val pendingSetupDevice: DeviceDto?
     ) : DashboardRouteDecision()
 }
@@ -69,7 +68,6 @@ internal fun resolveDashboardState(
 ): DashboardRouteDecision {
     val completedDevices = devices.filter { it.setupStep >= 4 }
     val unfinishedSetupDevice = devices.firstOrNull { it.setupStep in 2..3 }
-    val pendingEnrollment = enrollment.takeIf { it.pendingSessionId != null }
 
     if (devices.isEmpty()) return DashboardRouteDecision.OpenDeviceTypeSelection
 
@@ -80,7 +78,6 @@ internal fun resolveDashboardState(
             DashboardRouteDecision.ShowDashboard(
                 devices = devices,
                 selectedDeviceId = selectedDeviceId ?: unfinishedSetupDevice.id,
-                pendingEnrollment = pendingEnrollment,
                 pendingSetupDevice = unfinishedSetupDevice
             )
         }
@@ -94,7 +91,6 @@ internal fun resolveDashboardState(
     return DashboardRouteDecision.ShowDashboard(
         devices = devices,
         selectedDeviceId = resolvedSelectedId,
-        pendingEnrollment = pendingEnrollment,
         pendingSetupDevice = unfinishedSetupDevice
     )
 }
@@ -253,7 +249,6 @@ fun PairedDeviceDashboard(
     allowAutoResumeOnboarding: Boolean = true,
     onAutoResumeConsumed: () -> Unit = {},
     onHasConnectedChild: (Boolean) -> Unit = {},
-    onCancelPending: suspend (String) -> Result<Unit> = { FastifyRestClient.shared.cancelPairing(it) },
     onUsageReport: () -> Unit = {},
     onRemoteCamera: () -> Unit = {},
     onScreenMirror: () -> Unit = {},
@@ -267,9 +262,7 @@ fun PairedDeviceDashboard(
     var devices by remember(account) { mutableStateOf<List<DeviceDto>>(emptyList()) }
     var selected by remember(account) { mutableStateOf(storage.getString(account, null)) }
     var consent by remember(account) { mutableStateOf(false) }
-    var pendingEnrollment by remember(account) { mutableStateOf<OnboardingDto?>(null) }
     var pendingSetupDevice by remember(account) { mutableStateOf<DeviceDto?>(null) }
-    var cancellingPending by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -280,7 +273,6 @@ fun PairedDeviceDashboard(
         loading = true
         error = null
         devices = emptyList()
-        pendingEnrollment = null
         pendingSetupDevice = null
         try {
             val client = FastifyRestClient.shared
@@ -300,7 +292,6 @@ fun PairedDeviceDashboard(
                 is DashboardRouteDecision.ShowDashboard -> {
                     devices = decision.devices
                     selected = decision.selectedDeviceId
-                    pendingEnrollment = decision.pendingEnrollment
                     pendingSetupDevice = decision.pendingSetupDevice
                     if (decision.selectedDeviceId != null) {
                         storage.edit().putString(account, decision.selectedDeviceId).apply()
@@ -776,51 +767,6 @@ fun PairedDeviceDashboard(
                             }
                         }
 
-                        pendingEnrollment?.let { pending ->
-                            val sessionId = pending.pendingSessionId
-                            if (sessionId != null) {
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = ParentBg,
-                                    border = BorderStroke(1.dp, ParentBorder)
-                                ) {
-                                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Unfinished device pairing", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = ParentTextDark)
-                                        val codeText = pending.pendingCode?.let { "Code ${formatNineDigitCode(it)} is waiting to connect." }
-                                            ?: "A child device pairing is in progress."
-                                        Text(codeText, fontSize = 13.sp, color = ParentTextMuted)
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            Button(
-                                                onClick = onPair,
-                                                enabled = !cancellingPending,
-                                                shape = RoundedCornerShape(50),
-                                                colors = ButtonDefaults.buttonColors(containerColor = ParentPurple)
-                                            ) {
-                                                Text("Resume")
-                                            }
-                                            OutlinedButton(
-                                                onClick = {
-                                                    if (!cancellingPending) {
-                                                        cancellingPending = true
-                                                        scope.launch {
-                                                            onCancelPending(sessionId)
-                                                                .onSuccess { attempt++ }
-                                                                .onFailure { error = it.message ?: "Unable to cancel pairing" }
-                                                            cancellingPending = false
-                                                        }
-                                                    }
-                                                },
-                                                enabled = !cancellingPending,
-                                                shape = RoundedCornerShape(50)
-                                            ) {
-                                                Text(if (cancellingPending) "Canceling..." else "Cancel")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
 
                         pendingSetupDevice?.let { setupDev ->
                             Surface(

@@ -481,7 +481,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       // 3. Clear active pairing sessions
       await tx
         .update(pairingSessions)
-        .set({ status: 'expired' })
+        .set({ status: 'canceled' })
         .where(eq(pairingSessions.childDeviceId, device.id));
     });
 
