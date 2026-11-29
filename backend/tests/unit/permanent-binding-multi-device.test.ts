@@ -1,12 +1,15 @@
-import { describe, it } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { pool } from '../../src/db';
 import {
   bindDeviceByHardware,
   deviceUsersSignin,
   getOrCreatePermanentBindCode,
   javaNameUUIDFromBytes,
   getDeterministicInstallationId,
+  isDeliveryExpired,
+  deliveryWindow,
 } from '../../src/services/enrollment.service';
 
 describe('Permanent Binding Code, Multi-Device Pairing & Session Separation Unit Tests', () => {
@@ -81,5 +84,49 @@ describe('Permanent Binding Code, Multi-Device Pairing & Session Separation Unit
       assert.equal(res.data.RefreshToken, null);
       assert.equal(res.data.IsGuardBind, false);
     });
+
+    it('security: mismatched installation ID cannot claim credentials from a connecting session', async () => {
+      // Validates that an attacker merely guessing SN with a different installationId is rejected from credential delivery
+      const attackerInstallationId = crypto.randomUUID();
+      const res = await deviceUsersSignin({
+        sn: 'SN_TEST_DEVICE_UNAUTH_99999',
+        installationId: attackerInstallationId,
+      });
+      assert.equal(res.code, 200);
+      assert.equal(res.data.UserToken, null);
+      assert.equal(res.data.RefreshToken, null);
+    });
+
+    it('lifecycle: isDeliveryExpired detects unacknowledged sessions beyond delivery window', () => {
+      const now = Date.now();
+      const activeConnectingSession: any = {
+        id: crypto.randomUUID(),
+        status: 'connecting',
+        claimedAt: new Date(now - 1000),
+        acknowledgedAt: null,
+      };
+      assert.equal(isDeliveryExpired(activeConnectingSession, now), false);
+
+      const expiredConnectingSession: any = {
+        id: crypto.randomUUID(),
+        status: 'connecting',
+        claimedAt: new Date(now - deliveryWindow - 5000),
+        acknowledgedAt: null,
+      };
+      assert.equal(isDeliveryExpired(expiredConnectingSession, now), true);
+
+      // Once acknowledged, session is finalized and never delivery expired
+      const acknowledgedSession: any = {
+        id: crypto.randomUUID(),
+        status: 'paired',
+        claimedAt: new Date(now - deliveryWindow - 5000),
+        acknowledgedAt: new Date(now - deliveryWindow),
+      };
+      assert.equal(isDeliveryExpired(acknowledgedSession, now), false);
+    });
+  });
+
+  after(async () => {
+    await pool.end().catch(() => {});
   });
 });

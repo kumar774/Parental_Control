@@ -37,11 +37,11 @@ class MainActivity : ComponentActivity() {
                 var splash by rememberSaveable { mutableStateOf(true) }
                 var step by rememberSaveable { mutableIntStateOf(if (storage.hasConsent) 2 else 0) }
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
-                var paired by remember { mutableStateOf(storage.isPaired()) }
+                var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
                 var setupStage by remember { mutableStateOf(storage.setupStage) }
                 var repairMessage by rememberSaveable {
                     mutableStateOf(
-                        if (!storage.isPaired() && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
+                        if (!storage.isPairingFinalized() && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
                             "Your previous pairing session expired or was revoked. Please pair again."
                         } else null
                     )
@@ -50,9 +50,32 @@ class MainActivity : ComponentActivity() {
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(Unit) {
+                    PairAckRetryManager.ackCompletionFlow.collect { result ->
+                        when (result) {
+                            AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                                pendingAck = false
+                                paired = storage.isPairingFinalized()
+                                setupStage = storage.setupStage
+                                ackTransientMessage = null
+                            }
+                            is AckRetryResult.TerminalFailure -> {
+                                pendingAck = false
+                                paired = false
+                                setupStage = SetupStage.NOT_STARTED
+                                repairMessage = result.message
+                                step = if (storage.hasConsent) 2 else 0
+                            }
+                            is AckRetryResult.TransientPending -> {
+                                ackTransientMessage = result.message
+                            }
+                        }
+                    }
+                }
+
+                LaunchedEffect(Unit) {
                     if (splash) {
                         val client = com.parentalcontrol.child.network.ChildRestClient.instance
-                        if (storage.isPaired()) {
+                        if (storage.isPairingFinalized()) {
                             runCatching {
                                 val outcome = client.verifyAssociation(storage)
                                 if (outcome is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid) {
@@ -65,19 +88,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        if (!storage.isPaired()) {
+                        if (!storage.isPairingFinalized()) {
                             val hid = storage.getHardwareId()
                             runCatching {
                                 val restore = client.restoreBinding(hid)
-                                if (restore.restored && restore.deviceId != null && restore.deviceToken != null && restore.parentId != null) {
+                                val isValidRestore = restore.restored &&
+                                    !restore.deviceId.isNullOrBlank() &&
+                                    !restore.parentId.isNullOrBlank() &&
+                                    !restore.deviceToken.isNullOrBlank() &&
+                                    !restore.refreshToken.isNullOrBlank() &&
+                                    runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
+                                    runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
+                                    (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
+
+                                if (isValidRestore) {
                                     storage.acceptPolicy()
-                                    if (restore.sessionId != null) {
+                                    if (!restore.sessionId.isNullOrBlank()) {
                                         storage.savePairingSessionWithPendingAck(
-                                            deviceId = restore.deviceId,
-                                            deviceToken = restore.deviceToken,
-                                            parentId = restore.parentId,
+                                            deviceId = restore.deviceId!!,
+                                            deviceToken = restore.deviceToken!!,
+                                            parentId = restore.parentId!!,
                                             childName = restore.childName ?: "Child",
-                                            sessionId = restore.sessionId,
+                                            sessionId = restore.sessionId!!,
                                             refreshToken = restore.refreshToken
                                         )
                                         when (val outcome = client.sendSetupAck(restore.sessionId, storage)) {
@@ -109,9 +141,9 @@ class MainActivity : ComponentActivity() {
                                         }
                                     } else {
                                         storage.savePairingSession(
-                                            deviceId = restore.deviceId,
-                                            deviceToken = restore.deviceToken,
-                                            parentId = restore.parentId,
+                                            deviceId = restore.deviceId!!,
+                                            deviceToken = restore.deviceToken!!,
+                                            parentId = restore.parentId!!,
                                             childName = restore.childName ?: "Child",
                                             refreshToken = restore.refreshToken
                                         )
@@ -140,7 +172,7 @@ class MainActivity : ComponentActivity() {
                                 when (val res = PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
                                     is AckRetryResult.NonePending, is AckRetryResult.Confirmed -> {
                                         ackTransientMessage = null
-                                        paired = storage.isPaired()
+                                        paired = storage.isPairingFinalized()
                                         setupStage = storage.setupStage
                                         pendingAck = false
                                         return@LaunchedEffect
@@ -161,7 +193,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            paired = storage.isPaired()
+                            paired = storage.isPairingFinalized()
                             setupStage = storage.setupStage
                             pendingAck = false
                         }

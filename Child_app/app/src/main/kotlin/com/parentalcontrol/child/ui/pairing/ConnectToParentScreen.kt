@@ -34,10 +34,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.parentalcontrol.child.network.AckOutcome
+import com.parentalcontrol.child.network.AckRetryResult
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.network.PairAckRetryManager
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.Enrollment
+import com.parentalcontrol.child.storage.PairingStatus
 import com.parentalcontrol.child.storage.SetupStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -142,8 +144,8 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     }
                 } else if (result.alreadyConnected || result.success) {
                     // Already connected or recognized without credentials delivered
-                    if (storage.isPaired() && !storage.getSession().deviceToken.isNullOrBlank()) {
-                        // Local storage already possesses legitimate credentials
+                    if (storage.isPairingFinalized() && !storage.getSession().deviceToken.isNullOrBlank()) {
+                        // Local storage already possesses legitimate finalized credentials
                         storage.setupStage = SetupStage.STARTED
                         onCredentialsStored()
                     } else {
@@ -217,9 +219,40 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     BackHandler { back() }
 
     LaunchedEffect(Unit) {
+        PairAckRetryManager.ackCompletionFlow.collect { outcome ->
+            when (outcome) {
+                AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                    if (storage.isPairingFinalized()) {
+                        storage.setupStage = SetupStage.STARTED
+                        onCredentialsStored()
+                    }
+                }
+                is AckRetryResult.TerminalFailure -> {
+                    storage.clearPairingSession()
+                    storage.markPairingRequiresRepair()
+                    error = outcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                    busy = false
+                }
+                is AckRetryResult.TransientPending -> {
+                    message = "Connection awaiting confirmation. Retrying in background..."
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
         val hid = storage.getHardwareId()
         while (true) {
             delay(3000)
+            if (storage.isPairingFinalized()) {
+                storage.setupStage = SetupStage.STARTED
+                onCredentialsStored()
+                return@LaunchedEffect
+            }
+            if (storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
+                error = "Pairing acknowledgment was rejected. Please re-pair."
+                busy = false
+            }
             // Once valid credentials and pending ACK are stored, stop credential-discovery polling
             // to avoid competing operations and token overwrite while ACK is in flight.
             if (!busy && storage.getPendingPairAck() == null && !storage.isPaired()) {
@@ -272,7 +305,8 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         }
                     }
                 }
-            } else if (storage.isPaired()) {
+            } else if (storage.isPairingFinalized()) {
+                storage.setupStage = SetupStage.STARTED
                 onCredentialsStored()
                 return@LaunchedEffect
             }

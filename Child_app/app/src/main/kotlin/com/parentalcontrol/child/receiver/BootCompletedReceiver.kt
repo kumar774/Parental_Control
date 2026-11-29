@@ -25,8 +25,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
             action == "android.intent.action.QUICKBOOT_POWERON"
         ) {
             val storage = DeviceStorage.getInstance(context)
-            if (storage.isPaired()) {
-                Log.i(TAG, "Device is paired. Milestone scope: post-pairing background monitoring remains inactive.")
+            if (storage.isPairingFinalized()) {
+                Log.i(TAG, "Device pairing is finalized. Milestone scope: post-pairing background monitoring remains inactive.")
+            } else if (storage.getPendingPairAck() != null) {
+                Log.i(TAG, "Device has pending ACK on boot. Scheduling background ACK retry.")
+                com.parentalcontrol.child.network.PairAckRetryManager.scheduleBackgroundRetry(context)
             } else {
                 Log.d(TAG, "Device is not paired; ignoring boot event.")
             }

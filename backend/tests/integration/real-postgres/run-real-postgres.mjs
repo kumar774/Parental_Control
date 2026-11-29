@@ -7,6 +7,7 @@ await runPreflight();
 console.log('[Real PostgreSQL runner] Applying database migrations to isolated test database...');
 const migrateResult = spawnSync(process.execPath, [
   '--import', 'tsx',
+  '--import', './tests/integration/real-postgres/preflight-entry.mjs',
   './src/db/migrate.ts',
 ], { cwd: process.cwd(), env: process.env, stdio: 'inherit' });
 if (migrateResult.error) throw migrateResult.error;

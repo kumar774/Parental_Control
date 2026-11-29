@@ -32,6 +32,11 @@ object PairAckRetryManager {
     const val UNIQUE_WORK_NAME = "child_pair_ack_retry_work"
     const val UNIQUE_UNPAIR_WORK_NAME = "child_unpair_retry_work"
 
+    val ackCompletionFlow = kotlinx.coroutines.flow.MutableSharedFlow<AckRetryResult>(
+        extraBufferCapacity = 2,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
+    )
+
     /**
      * Enqueues unique WorkManager job with CONNECTED network constraint and exponential backoff.
      */
@@ -199,7 +204,7 @@ object PairAckRetryManager {
         val (sessionId, pollingToken) = pending
         Log.i(TAG, "Fast-path retrying pending ACK for session $sessionId")
 
-        return@withLock when (val outcome = ackRequester(sessionId, pollingToken)) {
+        val result = when (val outcome = ackRequester(sessionId, pollingToken)) {
             is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
                 storage.clearPendingPairAck()
                 context?.let { cancelBackgroundRetry(it) }
@@ -218,6 +223,8 @@ object PairAckRetryManager {
                 AckRetryResult.TerminalFailure(outcome.statusCode, outcome.message)
             }
         }
+        ackCompletionFlow.tryEmit(result)
+        return@withLock result
     }
 
     suspend fun retryPendingAckIfNeeded(

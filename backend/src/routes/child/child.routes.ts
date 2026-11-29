@@ -108,6 +108,9 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   const childSigninSchema = z.object({
     SN: z.string().optional(),
     sn: z.string().optional(),
+    hardwareId: z.string().optional(),
+    installationId: z.string().optional(),
+    installation_id: z.string().optional(),
     Model: z.string().optional(),
     model: z.string().optional(),
     Brand: z.string().optional(),
@@ -124,7 +127,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       return reply.code(400).send({ statusCode: 400, message: 'Invalid payload' });
     }
     const b = parsed.data;
-    const sn = b.SN || b.sn;
+    const sn = b.SN || b.sn || b.hardwareId;
     if (!sn) {
       return reply.code(400).send({ statusCode: 400, message: 'SN is required' });
     }
@@ -133,6 +136,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       brand: b.Brand || b.brand,
       model: b.Model || b.model,
       mac: b.MAC || b.mac,
+      installationId: b.installationId || b.installation_id,
     });
   };
 
@@ -435,9 +439,18 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         .limit(1);
 
       if (tokenRecord) {
-        // Allow unpair if token is active OR if already revoked by child_unpair (idempotent retry)
-        if (!tokenRecord.isRevoked || tokenRecord.revocationReason === 'child_unpair') {
+        if (!tokenRecord.isRevoked) {
           targetDeviceId = tokenRecord.deviceId;
+        } else if (tokenRecord.revocationReason === 'child_unpair') {
+          // Idempotent retry: only accept if the device is currently in the unpaired state
+          const [devCheck] = await db
+            .select({ isUnpaired: childDevices.isUnpaired })
+            .from(childDevices)
+            .where(eq(childDevices.id, tokenRecord.deviceId))
+            .limit(1);
+          if (devCheck?.isUnpaired) {
+            targetDeviceId = tokenRecord.deviceId;
+          }
         }
       }
     }
@@ -450,31 +463,32 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       });
     }
 
-    const [device] = await db
-      .select()
-      .from(childDevices)
-      .where(eq(childDevices.id, targetDeviceId))
-      .limit(1);
+    return db.transaction(async (tx) => {
+      const [device] = await tx
+        .select()
+        .from(childDevices)
+        .where(eq(childDevices.id, targetDeviceId!))
+        .for('update')
+        .limit(1);
 
-    if (!device) {
-      return reply.status(404).send({
-        statusCode: 404,
-        error: 'Not Found',
-        message: 'Child device not found',
-      });
-    }
+      if (!device) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Child device not found',
+        });
+      }
 
-    // Idempotent: if device already unpaired, return explicit unpair status
-    if (device.isUnpaired) {
-      return reply.status(200).send({
-        statusCode: 200,
-        status: 'unpaired',
-        message: 'Device already unpaired',
-        deviceId: device.id,
-      });
-    }
+      // Idempotent: if device already unpaired, return explicit unpair status
+      if (device.isUnpaired) {
+        return reply.status(200).send({
+          statusCode: 200,
+          status: 'unpaired',
+          message: 'Device already unpaired',
+          deviceId: device.id,
+        });
+      }
 
-    await db.transaction(async (tx) => {
       // 1. Revoke all credentials for device
       await tx
         .update(childDeviceTokens)
@@ -504,13 +518,13 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             inArray(pairingSessions.status, ['pending', 'connecting'])
           )
         );
-    });
 
-    return reply.status(200).send({
-      statusCode: 200,
-      status: 'unpaired',
-      message: 'Device unpaired and credentials revoked successfully',
-      deviceId: device.id,
+      return reply.status(200).send({
+        statusCode: 200,
+        status: 'unpaired',
+        message: 'Device unpaired and credentials revoked successfully',
+        deviceId: device.id,
+      });
     });
   });
 };

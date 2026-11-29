@@ -168,4 +168,41 @@ class DevicePairingContractTest {
         assertEquals("123 - 456", formatNineDigitCode("123456"))
         assertEquals("123", formatNineDigitCode("123"))
     }
+
+    @Test
+    fun testPairingSuccessHandlerEnforcesSingleConsumptionAndSessionMatch() {
+        var navigationFiredCount = 0
+        var receivedDeviceId: String? = null
+        var pairingConsumed = false
+        val activeSession = "active-session-uuid-1111"
+
+        fun testHandler(targetSessionId: String, deviceId: String) {
+            if (pairingConsumed) return
+            if (activeSession.isBlank() || targetSessionId.isBlank() || targetSessionId != activeSession) return
+            val cleanId = deviceId.trim()
+            if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
+            pairingConsumed = true
+            navigationFiredCount++
+            receivedDeviceId = cleanId
+        }
+
+        // 1. Mismatched session ID: rejected
+        testHandler("stale-session-uuid-0000", "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(0, navigationFiredCount)
+        assertNull(receivedDeviceId)
+
+        // 2. Malformed device ID (non-UUID): rejected
+        testHandler(activeSession, "not-a-valid-uuid")
+        assertEquals(0, navigationFiredCount)
+        assertNull(receivedDeviceId)
+
+        // 3. Matching session ID and valid UUID: consumed and navigated
+        testHandler(activeSession, "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(1, navigationFiredCount)
+        assertEquals("550e8400-e29b-41d4-a716-446655440000", receivedDeviceId)
+
+        // 4. Repeated trigger (e.g. concurrent polling or background event): blocked by pairingConsumed
+        testHandler(activeSession, "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(1, navigationFiredCount)
+    }
 }

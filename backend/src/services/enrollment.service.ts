@@ -96,6 +96,7 @@ export async function retireExpiredUnacknowledgedSession(
         and(
           eq(childDevices.id, s.childDeviceId),
           eq(childDevices.isUnpaired, false),
+          isNull(childDevices.bindingCompletedAt),
           sql`NOT EXISTS (SELECT 1 FROM ${pairingSessions} ps WHERE ps.child_device_id = ${childDevices.id} AND ps.acknowledged_at IS NOT NULL)`
         )
       );
@@ -155,17 +156,26 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
 }
 
 export async function restoreBinding(hardwareId: string, _deviceBrand?: string, deviceModel?: string, installationId?: string) {
+  const cleanSn = hardwareId.trim();
   const targetId = installationId || (
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(hardwareId)
-      ? hardwareId
-      : getDeterministicInstallationId(hardwareId)
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn)
+      ? cleanSn
+      : getDeterministicInstallationId(cleanSn)
   );
 
   const res = await db.transaction(async tx => {
     const [device] = await tx
       .select()
       .from(childDevices)
-      .where(and(eq(childDevices.installationId, targetId), eq(childDevices.isUnpaired, false)))
+      .where(
+        and(
+          or(
+            eq(childDevices.installationId, targetId),
+            eq(childDevices.androidDeviceId, cleanSn)
+          ),
+          eq(childDevices.isUnpaired, false)
+        )
+      )
       .limit(1);
 
     if (!device) {
@@ -173,7 +183,7 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
     }
 
     const [parent] = await tx
-      .select({ email: parentUsers.email, fullName: parentUsers.fullName })
+      .select({ id: parentUsers.id, email: parentUsers.email, fullName: parentUsers.fullName })
       .from(parentUsers)
       .where(and(eq(parentUsers.id, device.parentId), eq(parentUsers.status, 'active')))
       .limit(1);
@@ -183,17 +193,22 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
     }
 
     const [connectingSession] = await tx
-      .select({ id: pairingSessions.id })
+      .select({ id: pairingSessions.id, installationId: pairingSessions.installationId, claimedAt: pairingSessions.claimedAt })
       .from(pairingSessions)
       .where(and(eq(pairingSessions.childDeviceId, device.id), eq(pairingSessions.status, 'connecting')))
       .orderBy(desc(pairingSessions.createdAt))
       .limit(1);
 
     const isNewlyConnecting = Boolean(connectingSession && connectingSession.id);
+    const sessionInstId = connectingSession?.installationId;
+    const isInstallationAuthorized = Boolean(
+      isNewlyConnecting &&
+      (!sessionInstId || sessionInstId === targetId || sessionInstId === device.installationId)
+    );
 
     // Hardware SN is recognition data, not authentication.
-    // If there is no active parent-approved connecting session, recognize without issuing credentials.
-    if (!isNewlyConnecting) {
+    // If there is no active parent-approved connecting session matching the installation, recognize without issuing credentials.
+    if (!isInstallationAuthorized) {
       return {
         restored: false,
         deviceId: device.id,
@@ -207,17 +222,19 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
       };
     }
 
+    const now = new Date();
     await tx
       .update(childDevices)
       .set({
-        lastSeenAt: new Date(),
+        lastSeenAt: now,
         ...(deviceModel ? { deviceModel } : {}),
       })
       .where(eq(childDevices.id, device.id));
 
+    // Stop unnecessary token generation on rapid polling retries: revoke unacknowledged token with explicit reason
     await tx
       .update(childDeviceTokens)
-      .set({ isRevoked: true, revokedAt: new Date(), revocationReason: 'device_restored' })
+      .set({ isRevoked: true, revokedAt: now, revocationReason: 'authorized_credential_delivery' })
       .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
 
     const jti = crypto.randomUUID();
@@ -292,7 +309,11 @@ export async function getOrCreatePermanentBindCode(parentId: string): Promise<{ 
       .limit(1);
 
     if (existingActive) {
-      return { code: bindingCode, sessionId: existingActive.id };
+      if (existingActive.status === 'connecting' && isDeliveryExpired(existingActive)) {
+        await retireExpiredUnacknowledgedSession(tx, existingActive);
+      } else {
+        return { code: bindingCode, sessionId: existingActive.id };
+      }
     }
 
     // Allocate a new reusable pending session
@@ -341,6 +362,7 @@ export async function bindDeviceByHardware(params: {
   const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 
   return db.transaction(async tx => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + guardUserId}, 0))`);
     const [parent] = await tx
       .select()
       .from(parentUsers)
@@ -348,6 +370,7 @@ export async function bindDeviceByHardware(params: {
       .limit(1);
 
     if (!parent) rejectEnrollment(404, 'Guardian account not found', 'GUARDIAN_NOT_FOUND');
+    await authorizedParent(tx, guardUserId);
 
     const [existingDevice] = await tx
       .select()
@@ -451,12 +474,6 @@ export async function bindDeviceByHardware(params: {
       deviceId = inserted.id;
     }
 
-    // Revoke old tokens
-    await tx
-      .update(childDeviceTokens)
-      .set({ isRevoked: true, revokedAt: now, revocationReason: 'hardware_rebound' })
-      .where(and(eq(childDeviceTokens.deviceId, deviceId), eq(childDeviceTokens.isRevoked, false)));
-
     const deviceDisplayName = model || brand ? `${brand || ''} ${model || ''}`.trim() : 'Android Device';
     let activeSessionId = activeSession?.id;
 
@@ -530,6 +547,8 @@ export async function activateByChildCdkey(params: {
       rejectEnrollment(404, 'Invalid pairing code', 'INVALID_PAIRING_CODE');
     }
 
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + parent!.id}, 0))`);
+
     const installationId = getDeterministicInstallationId(cleanSn);
     const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 
@@ -547,25 +566,14 @@ export async function activateByChildCdkey(params: {
       )
       .limit(1);
 
+    let isReinstallRecovery = false;
     if (existingDevice) {
       if (existingDevice.parentId !== parent!.id && !existingDevice.isUnpaired) {
         rejectEnrollment(409, 'Device is already bound to another parent account', 'DEVICE_ALREADY_BOUND');
       }
       if (existingDevice.parentId === parent!.id && !existingDevice.isUnpaired && existingDevice.bindingCompletedAt !== null) {
-        return {
-          code: 200,
-          message: 'Device already connected',
-          data: {
-            isBound: true,
-            isAlreadyBound: true,
-            alreadyConnected: true,
-            deviceId: existingDevice.id,
-            parentId: parent!.id,
-            parentName: parent!.fullName || maskEmail(parent!.email),
-            childDeviceId: existingDevice.id,
-            setupStep: existingDevice.setupStep,
-          },
-        };
+        // Legitimate authorized reinstall recovery: the child proves possession of the parent's secret 9-digit binding code.
+        isReinstallRecovery = true;
       }
     }
 
@@ -672,7 +680,11 @@ export async function activateByChildCdkey(params: {
 
     await tx
       .update(childDeviceTokens)
-      .set({ isRevoked: true, revokedAt: now, revocationReason: 'cdkey_activated' })
+      .set({
+        isRevoked: true,
+        revokedAt: now,
+        revocationReason: isReinstallRecovery ? 'authorized_reinstall_recovery' : 'cdkey_activated',
+      })
       .where(and(eq(childDeviceTokens.deviceId, deviceId), eq(childDeviceTokens.isRevoked, false)));
 
     const jti = crypto.randomUUID();
@@ -712,6 +724,7 @@ export async function deviceUsersSignin(params: {
   model?: string;
   mac?: string;
   timestamp?: number;
+  installationId?: string;
 }) {
   const { sn, model } = params;
   if (!sn || !sn.trim()) {
@@ -719,7 +732,11 @@ export async function deviceUsersSignin(params: {
   }
 
   const cleanSn = sn.trim();
-  const installationId = getDeterministicInstallationId(cleanSn);
+  const targetInstallationId = params.installationId || (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn)
+      ? cleanSn
+      : getDeterministicInstallationId(cleanSn)
+  );
 
   return db.transaction(async tx => {
     const [device] = await tx
@@ -728,7 +745,7 @@ export async function deviceUsersSignin(params: {
       .where(
         and(
           or(
-            eq(childDevices.installationId, installationId),
+            eq(childDevices.installationId, targetInstallationId),
             eq(childDevices.androidDeviceId, cleanSn)
           ),
           eq(childDevices.isUnpaired, false)
@@ -773,17 +790,26 @@ export async function deviceUsersSignin(params: {
     }
 
     const [connectingSession] = await tx
-      .select({ id: pairingSessions.id })
+      .select({
+        id: pairingSessions.id,
+        installationId: pairingSessions.installationId,
+        claimedAt: pairingSessions.claimedAt,
+      })
       .from(pairingSessions)
       .where(and(eq(pairingSessions.childDeviceId, device.id), eq(pairingSessions.status, 'connecting')))
       .orderBy(desc(pairingSessions.createdAt))
       .limit(1);
 
     const isNewlyConnecting = Boolean(connectingSession && connectingSession.id);
+    const sessionInstId = connectingSession?.installationId;
+    const isInstallationAuthorized = Boolean(
+      isNewlyConnecting &&
+      (!sessionInstId || sessionInstId === targetInstallationId || sessionInstId === device.installationId)
+    );
 
     // Hardware SN is recognition data, not authentication.
-    // If not newly connecting with an active connecting session, recognize without issuing credentials.
-    if (!isNewlyConnecting) {
+    // If there is no active parent-approved connecting session matching the authorized installation, recognize without issuing credentials.
+    if (!isInstallationAuthorized) {
       return {
         code: 200,
         message: device.bindingCompletedAt !== null
@@ -812,7 +838,7 @@ export async function deviceUsersSignin(params: {
 
     await tx
       .update(childDeviceTokens)
-      .set({ isRevoked: true, revokedAt: now, revocationReason: 'device_signin_restore' })
+      .set({ isRevoked: true, revokedAt: now, revocationReason: 'authorized_credential_delivery' })
       .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
 
     const jti = crypto.randomUUID();
