@@ -1,5 +1,5 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { eq, and, or, gt, inArray, isNull, isNotNull, count, sql, desc } from 'drizzle-orm';
+import { eq, and, inArray, isNotNull, count, sql, desc } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   consentFor,
@@ -436,11 +436,16 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         })
         .where(eq(childDevices.id, device.id));
 
-      // 3. Clear active pairing sessions
+      // 3. Clear active unfinished pairing sessions (preserve historical paired sessions)
       await tx
         .update(pairingSessions)
         .set({ status: 'canceled' })
-        .where(eq(pairingSessions.childDeviceId, device.id));
+        .where(
+          and(
+            eq(pairingSessions.childDeviceId, device.id),
+            inArray(pairingSessions.status, ['pending', 'connecting'])
+          )
+        );
     });
 
     return reply.status(200).send({

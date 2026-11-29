@@ -315,8 +315,10 @@ fun DevicePairingScreen(
     var denied by remember { mutableStateOf(false) }
     var pairingConsumed by remember { mutableStateOf(false) }
 
-    fun handlePairingSuccess(deviceId: String, deviceName: String) {
+    fun handlePairingSuccess(targetSessionId: String?, deviceId: String, deviceName: String) {
         if (pairingConsumed) return
+        val current = session
+        if (current == null || (targetSessionId != null && targetSessionId != current)) return
         val cleanId = deviceId.trim()
         if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
         pairingConsumed = true
@@ -333,6 +335,7 @@ fun DevicePairingScreen(
                 val id = session
                 if (id != null) {
                     client.checkPairingStatus(id).onSuccess { result ->
+                        if (session != id || pairingConsumed) return@onSuccess
                         status = result.status
                         if (result.status in setOf("expired", "canceled", "paired", "finalizing", "waiting_for_child_confirmation")) {
                             approvalCode = null
@@ -343,7 +346,7 @@ fun DevicePairingScreen(
                         if (result.status == "paired") {
                             val device = result.deviceId
                             if (device != null) {
-                                handlePairingSuccess(device, result.deviceName.orEmpty())
+                                handlePairingSuccess(id, device, result.deviceName.orEmpty())
                                 return@launch
                             }
                         }
@@ -394,7 +397,7 @@ fun DevicePairingScreen(
             res.onSuccess { event ->
                 val pairedDeviceId = event.deviceId
                 if (event.status == "paired" && !pairedDeviceId.isNullOrBlank()) {
-                    handlePairingSuccess(pairedDeviceId, event.deviceName.orEmpty())
+                    handlePairingSuccess(currentSession, pairedDeviceId, event.deviceName.orEmpty())
                     return@LaunchedEffect
                 }
             }

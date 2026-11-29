@@ -91,13 +91,15 @@ class MainActivity : ComponentActivity() {
                                             }
                                             is AckOutcome.TransientFailure -> {
                                                 PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
-                                                storage.setupStage = SetupStage.STARTED
-                                                paired = true
-                                                setupStage = SetupStage.STARTED
-                                                step = 2
+                                                // Retain pending ACK screen; do not advance to completed paired state prematurely
+                                                pendingAck = true
+                                                paired = false
+                                                setupStage = SetupStage.NOT_STARTED
+                                                ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
                                                 repairMessage = null
                                             }
                                             is AckOutcome.PermanentFailure -> {
+                                                storage.clearPairingSession()
                                                 storage.markPairingRequiresRepair()
                                                 paired = false
                                                 setupStage = SetupStage.NOT_STARTED

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 import { db } from '../../db/index';
 import { childDevices, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
@@ -474,11 +474,16 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         })
         .where(eq(childDevices.id, device.id));
 
-      // 3. Clear any active pairing sessions
+      // 3. Clear any active unfinished pairing sessions (preserve historical paired sessions)
       await tx
         .update(pairingSessions)
-        .set({ status: 'expired' })
-        .where(eq(pairingSessions.childDeviceId, device.id));
+        .set({ status: 'canceled' })
+        .where(
+          and(
+            eq(pairingSessions.childDeviceId, device.id),
+            inArray(pairingSessions.status, ['pending', 'connecting'])
+          )
+        );
     });
 
     return reply.status(200).send({

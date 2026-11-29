@@ -66,12 +66,6 @@ export function enrollmentStatus(s: PairingSession, parent = false) {
   return 'waiting_for_child';
 }
 
-function assertOpen(s: PairingSession) {
-  if (s.status === 'canceled') rejectEnrollment(409, 'Pairing session is closed', 'ENROLLMENT_CANCELED');
-  if (s.status === 'expired') rejectEnrollment(410, 'Pairing code expired', 'PAIRING_CODE_EXPIRED');
-  if (s.status !== 'pending' && s.status !== 'connecting') rejectEnrollment(409, 'Pairing session is closed', 'ENROLLMENT_CLOSED');
-}
-
 export async function retireExpiredUnacknowledgedSession(
   tx: Tx,
   s: PairingSession,
