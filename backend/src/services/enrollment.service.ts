@@ -40,7 +40,11 @@ export const bindingCode = z.string().regex(/^[0-9]{9}$/);
 export const deliveryWindow = 24 * 60 * 60 * 1000;
 
 export function isDeliveryExpired(s: PairingSession, now = Date.now()): boolean {
-  return s.status === 'paired' && !s.acknowledgedAt && Boolean(s.claimedAt) && now - s.claimedAt!.getTime() > deliveryWindow;
+  if (s.acknowledgedAt) return false;
+  if (s.status === 'paired' || s.status === 'connecting') {
+    return Boolean(s.claimedAt) && now - s.claimedAt!.getTime() > deliveryWindow;
+  }
+  return false;
 }
 
 export async function authorizedParent(tx: Tx, parentId: string) {
@@ -71,12 +75,18 @@ export async function retireExpiredUnacknowledgedSession(
   s: PairingSession,
   reason = 'enrollment_expired'
 ): Promise<PairingSession> {
-  if (s.acknowledgedAt || s.status !== 'paired') return s;
+  if (s.acknowledgedAt || (s.status !== 'paired' && s.status !== 'connecting')) return s;
   const now = new Date();
   const [updated] = await tx
     .update(pairingSessions)
     .set({ status: reason === 'enrollment_expired' ? 'expired' : 'canceled' })
-    .where(and(eq(pairingSessions.id, s.id), eq(pairingSessions.status, 'paired'), isNull(pairingSessions.acknowledgedAt)))
+    .where(
+      and(
+        eq(pairingSessions.id, s.id),
+        inArray(pairingSessions.status, ['paired', 'connecting']),
+        isNull(pairingSessions.acknowledgedAt)
+      )
+    )
     .returning();
   if (s.childDeviceId) {
     await tx
@@ -398,6 +408,7 @@ export async function bindDeviceByHardware(params: {
 
     if (existingDevice) {
       deviceId = existingDevice.id;
+      const isDifferentParent = existingDevice.parentId !== parent.id;
       await tx
         .update(childDevices)
         .set({
@@ -410,6 +421,13 @@ export async function bindDeviceByHardware(params: {
           androidDeviceId: cleanSn,
           installationId,
           lastSeenAt: now,
+          // Reset family-specific private profile if changing to a different parent
+          ...(isDifferentParent ? {
+            childName: (brand ? `${brand} ` : '') + (model || 'Child Device'),
+            age: null,
+            gender: 'unspecified',
+            childAvatarId: 1,
+          } : {}),
         })
         .where(eq(childDevices.id, existingDevice.id));
     } else {
@@ -583,6 +601,7 @@ export async function activateByChildCdkey(params: {
 
     if (existingDevice) {
       deviceId = existingDevice.id;
+      const isDifferentParent = existingDevice.parentId !== parent!.id;
       await tx
         .update(childDevices)
         .set({
@@ -595,6 +614,13 @@ export async function activateByChildCdkey(params: {
           androidDeviceId: cleanSn,
           installationId,
           lastSeenAt: now,
+          // Reset family-specific private profile if changing to a different parent
+          ...(isDifferentParent ? {
+            childName: (brand ? `${brand} ` : '') + (model || 'Child Device'),
+            age: null,
+            gender: 'unspecified',
+            childAvatarId: 1,
+          } : {}),
         })
         .where(eq(childDevices.id, existingDevice.id));
     } else {

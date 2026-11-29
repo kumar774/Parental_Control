@@ -220,6 +220,14 @@ class DeviceStorage internal constructor(
         return true
     }
 
+    /**
+     * Determines whether the pairing is fully finalized with the backend.
+     * True only if isPaired() is true AND no acknowledgment is pending.
+     */
+    fun isPairingFinalized(): Boolean {
+        return isPaired() && getPendingPairAck() == null
+    }
+
     fun savePairingSessionWithPendingAck(
         deviceId: String,
         deviceToken: String,

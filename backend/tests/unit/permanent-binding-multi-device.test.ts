@@ -72,5 +72,14 @@ describe('Permanent Binding Code, Multi-Device Pairing & Session Separation Unit
       assert.equal(getDeterministicInstallationId(rawHex16), expectedUuid);
       assert.equal(getDeterministicInstallationId(`AnID${rawHex16}`), expectedUuid);
     });
+
+    it('security: recognize recognized device without connecting session returns no tokens', async () => {
+      // Validates that recognition does not independently issue credentials
+      const res = await deviceUsersSignin({ sn: 'SN_NOT_CONNECTING_12345' });
+      assert.equal(res.code, 200);
+      assert.equal(res.data.UserToken, null);
+      assert.equal(res.data.RefreshToken, null);
+      assert.equal(res.data.IsGuardBind, false);
+    });
   });
 });

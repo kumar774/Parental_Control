@@ -315,10 +315,10 @@ fun DevicePairingScreen(
     var denied by remember { mutableStateOf(false) }
     var pairingConsumed by remember { mutableStateOf(false) }
 
-    fun handlePairingSuccess(targetSessionId: String?, deviceId: String, deviceName: String) {
+    fun handlePairingSuccess(targetSessionId: String, deviceId: String, deviceName: String) {
         if (pairingConsumed) return
         val current = session
-        if (current == null || (targetSessionId != null && targetSessionId != current)) return
+        if (current.isNullOrBlank() || targetSessionId.isBlank() || targetSessionId != current) return
         val cleanId = deviceId.trim()
         if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
         pairingConsumed = true

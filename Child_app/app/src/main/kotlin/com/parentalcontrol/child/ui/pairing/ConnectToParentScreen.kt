@@ -220,7 +220,9 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
         val hid = storage.getHardwareId()
         while (true) {
             delay(3000)
-            if (!busy) {
+            // Once valid credentials and pending ACK are stored, stop credential-discovery polling
+            // to avoid competing operations and token overwrite while ACK is in flight.
+            if (!busy && storage.getPendingPairAck() == null && !storage.isPaired()) {
                 runCatching {
                     val restore = client.restoreBinding(hid)
                     val isRestoreValid = restore.restored &&
@@ -270,6 +272,9 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         }
                     }
                 }
+            } else if (storage.isPaired()) {
+                onCredentialsStored()
+                return@LaunchedEffect
             }
         }
     }

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
-import { eq, and, inArray } from 'drizzle-orm';
+import { eq, and, inArray, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
 import { childDevices, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
@@ -397,8 +397,23 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       const token = authHeader.substring(7);
       try {
         const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ChildDeviceJwtPayload;
-        if (decoded?.deviceId && decoded?.role === 'child') {
-          targetDeviceId = decoded.deviceId;
+        if (decoded?.deviceId && decoded?.role === 'child' && decoded?.jti) {
+          // Verify current token is active and not revoked
+          const [tokenRecord] = await db
+            .select()
+            .from(childDeviceTokens)
+            .where(
+              and(
+                eq(childDeviceTokens.deviceId, decoded.deviceId),
+                eq(childDeviceTokens.currentJti, decoded.jti),
+                eq(childDeviceTokens.isRevoked, false)
+              )
+            )
+            .limit(1);
+
+          if (tokenRecord) {
+            targetDeviceId = decoded.deviceId;
+          }
         }
       } catch (_e) {
         // Access token expired or invalid; fallback to refresh token if provided
@@ -411,7 +426,12 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       const [tokenRecord] = await db
         .select()
         .from(childDeviceTokens)
-        .where(eq(childDeviceTokens.refreshTokenHash, tokenHash))
+        .where(
+          and(
+            eq(childDeviceTokens.refreshTokenHash, tokenHash),
+            sql`${childDeviceTokens.expiresAt} > NOW()`
+          )
+        )
         .limit(1);
 
       if (tokenRecord) {
