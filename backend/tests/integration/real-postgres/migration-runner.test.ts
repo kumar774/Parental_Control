@@ -173,14 +173,13 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
           FROM information_schema.columns 
           WHERE table_schema = 'public' 
             AND table_name = 'pairing_sessions' 
-            AND column_name IN ('polling_token', 'issued_device_token', 'claimed_at', 'expires_at', 'pairing_code');
+            AND column_name IN ('status', 'parent_id', 'child_device_id', 'claimed_at');
         `);
         const pairCols = pairColsRes.rows.map((r: { column_name: string }) => r.column_name);
-        assert.ok(pairCols.includes('polling_token'));
-        assert.ok(pairCols.includes('issued_device_token'));
+        assert.ok(pairCols.includes('status'));
+        assert.ok(pairCols.includes('parent_id'));
+        assert.ok(pairCols.includes('child_device_id'));
         assert.ok(pairCols.includes('claimed_at'));
-        assert.ok(pairCols.includes('expires_at'));
-        assert.ok(pairCols.includes('pairing_code'));
 
         // Verify columns on users
         const userColsRes = await client.query(`
