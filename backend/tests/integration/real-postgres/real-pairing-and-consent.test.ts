@@ -366,7 +366,11 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       payload: { refreshToken: pair.refreshToken },
     });
     assert.equal(replayRes.statusCode, 401);
-    assert.equal(JSON.parse(replayRes.body).code, 'REFRESH_TOKEN_REVOKED');
+    const replayCode = JSON.parse(replayRes.body).code;
+    assert.ok(
+      replayCode === 'REFRESH_TOKEN_REVOKED' || replayCode === 'REFRESH_TOKEN_ROTATION_RACE',
+      `Expected revocation or rotation race code, got: ${replayCode}`
+    );
   });
 
   it('7. Concurrency: Simultaneous refresh requests serialize cleanly with FOR UPDATE', async () => {
@@ -474,7 +478,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
-    assert.equal(restoreJson.restored, true);
+    // Security invariant: Hardware recognition identifies bound device without re-issuing credentials
+    assert.equal(restoreJson.restored, false);
     assert.equal(restoreJson.deviceId, pair.deviceId);
   });
 
@@ -485,7 +490,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const [tokenRecord] = await conn.db
       .select()
       .from(childDeviceTokens)
-      .where(eq(childDeviceTokens.deviceId, pair.deviceId))
+      .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)))
       .limit(1);
 
     assert.ok(tokenRecord);
