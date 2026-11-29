@@ -68,6 +68,9 @@ class MainActivity : ComponentActivity() {
                             is AckRetryResult.TransientPending -> {
                                 ackTransientMessage = result.message
                             }
+                            is AckRetryResult.StaleDiscarded -> {
+                                // Discard stale session ACK notification
+                            }
                         }
                     }
                 }
@@ -86,6 +89,9 @@ class MainActivity : ComponentActivity() {
                                         step = 2
                                         repairMessage = null
                                     }
+                                }
+                                is AckRetryResult.StaleDiscarded -> {
+                                    // Stale ACK from previous session discarded; retain active state
                                 }
                                 is AckRetryResult.TransientPending -> {
                                     pendingAck = true
@@ -210,6 +216,9 @@ class MainActivity : ComponentActivity() {
                                         setupStage = storage.setupStage
                                         pendingAck = false
                                         return@LaunchedEffect
+                                    }
+                                    is AckRetryResult.StaleDiscarded -> {
+                                        // Discard stale ACK outcome
                                     }
                                     is AckRetryResult.TerminalFailure -> {
                                         ackTransientMessage = null

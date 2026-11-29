@@ -212,7 +212,8 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
     const sessionInstId = connectingSession?.installationId;
     const isInstallationAuthorized = Boolean(
       isNewlyConnecting &&
-      (!sessionInstId || sessionInstId === targetId || sessionInstId === device.installationId)
+      Boolean(sessionInstId) &&
+      (sessionInstId === targetId || sessionInstId === device.installationId)
     );
 
     // Hardware SN is recognition data, not authentication.
@@ -826,7 +827,8 @@ export async function deviceUsersSignin(params: {
     const sessionInstId = connectingSession?.installationId;
     const isInstallationAuthorized = Boolean(
       isNewlyConnecting &&
-      (!sessionInstId || sessionInstId === targetInstallationId || sessionInstId === device.installationId)
+      Boolean(sessionInstId) &&
+      (sessionInstId === targetInstallationId || sessionInstId === device.installationId)
     );
 
     // Hardware SN is recognition data, not authentication.

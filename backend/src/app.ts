@@ -14,6 +14,7 @@ import { configRoutes } from './routes/config.routes';
 import { childRoutes } from './routes/child/child.routes';
 import { isAllowedOrigin } from './middleware/admin-session.guard';
 import { emailService } from './services/email/index';
+import { startAuthMaintenanceScheduler } from './services/auth-maintenance.service';
 
 let pairingMigrationsApplied = false;
 async function ensurePairingMigrationsInTest(): Promise<void> {
@@ -170,6 +171,9 @@ export async function buildApp() {
 
   app.get('/health/ready', readinessHandler);
   app.get('/ready', readinessHandler);
+
+  // Automatic authentication database maintenance lifecycle
+  startAuthMaintenanceScheduler(app);
 
   return app;
 }

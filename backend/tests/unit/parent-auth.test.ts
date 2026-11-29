@@ -13,8 +13,8 @@ import {
 import { hashPassword, verifyPassword, verifyDummyPassword } from '../../src/utils/crypto-vault';
 
 describe('Parent Auth Unit Tests', () => {
-  beforeEach(() => {
-    resetParentRateLimitsForTest();
+  beforeEach(async () => {
+    await resetParentRateLimitsForTest();
     setEmailConfiguredOverrideForTest(null);
   });
 

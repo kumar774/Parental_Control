@@ -255,6 +255,9 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         onCredentialsStored()
                     }
                 }
+                is AckRetryResult.StaleDiscarded -> {
+                    // Stale retry result from obsolete session; ignore
+                }
                 is AckRetryResult.TerminalFailure -> {
                     storage.clearPairingSession()
                     storage.markPairingRequiresRepair()

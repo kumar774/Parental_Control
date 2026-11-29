@@ -44,27 +44,48 @@ export function hashRefreshToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-/**
- * Server-secret HMAC-SHA256 for OTP verification tokens with domain separation (purpose + email + code).
- */
-export function hashVerificationOtp(otp: string, purpose: string, email: string): string {
-  const secret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET || 'parental-verification-secret-32b';
-  return crypto.createHmac('sha256', secret).update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`).digest('hex');
+function getOtpSecret(): Buffer {
+  const secret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
+  if (!secret) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[Security FATAL] ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET is mandatory in production');
+    }
+    return Buffer.from('parental_dev_verification_secret_32b');
+  }
+  return Buffer.from(secret, 'utf8');
 }
 
 /**
- * Validates OTP against stored hash using constant-time comparison, supporting HMAC with plain SHA-256 fallback.
+ * Server-secret HMAC-SHA256 for OTP verification tokens with domain separation (purpose + email + code).
+ * Outputs a versioned 'v1:<hex>' token hash.
+ */
+export function hashVerificationOtp(otp: string, purpose: string, email: string): string {
+  const secret = getOtpSecret();
+  const hex = crypto.createHmac('sha256', secret).update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`).digest('hex');
+  return `v1:${hex}`;
+}
+
+/**
+ * Validates OTP against stored hash using constant-time comparison.
+ * Strictly verifies server-secret HMAC and rejects unkeyed legacy ordinary hashes.
  */
 export function isVerificationOtpMatch(providedCode: string, purpose: string, email: string, storedHash: string): boolean {
   if (!providedCode || !storedHash) return false;
   try {
-    const hmac = hashVerificationOtp(providedCode, purpose, email);
-    if (storedHash.length === 64 && crypto.timingSafeEqual(Buffer.from(hmac, 'hex'), Buffer.from(storedHash, 'hex'))) {
-      return true;
+    const secret = getOtpSecret();
+    const digest = crypto.createHmac('sha256', secret)
+      .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
+      .digest('hex');
+
+    // Versioned format v1:<hex>
+    if (storedHash.startsWith('v1:')) {
+      const expected = `v1:${digest}`;
+      return storedHash.length === expected.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(storedHash));
     }
-    const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
-    if (storedHash.length === 64 && crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'))) {
-      return true;
+
+    // Unversioned 64-char HMAC (migration compatibility)
+    if (storedHash.length === 64) {
+      return crypto.timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(storedHash, 'hex'));
     }
   } catch {
     return false;

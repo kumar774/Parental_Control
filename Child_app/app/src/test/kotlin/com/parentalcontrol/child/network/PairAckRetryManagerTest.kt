@@ -463,6 +463,76 @@ class PairAckRetryManagerTest {
         assertTrue(storage.isPaired() && storage.getPendingPairAck() == null)
     }
 
+    @Test
+    fun testStalePendingAckDiscardedWhenSessionChangedDuringNetworkCall() = runBlocking {
+        // Setup initial pending ACK for old session
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-old",
+            parentId = validParentId,
+            childName = "Child",
+            sessionId = "sess-old-1",
+            pollingToken = "poll-old",
+            refreshToken = "refresh-old"
+        )
+        assertTrue(storage.isPaired())
+
+        // Run retry where during network I/O, a new session replaces the old pending ACK
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            assertEquals("sess-old-1", sid)
+            // Interleaved change: new session replaces old session in storage
+            storage.savePairingSessionWithPendingAck(
+                deviceId = validDeviceId,
+                deviceToken = "token-new",
+                parentId = validParentId,
+                childName = "Child",
+                sessionId = "sess-new-2",
+                pollingToken = "poll-new",
+                refreshToken = "refresh-new"
+            )
+            // Old session returned terminal failure
+            AckOutcome.PermanentFailure(404, "Session Not Found")
+        }
+
+        // Result MUST be StaleDiscarded
+        assertTrue("Expected StaleDiscarded but was $result", result is AckRetryResult.StaleDiscarded)
+        val stale = result as AckRetryResult.StaleDiscarded
+        assertEquals("sess-old-1", stale.obsoleteSessionId)
+        assertEquals("sess-new-2", stale.currentSessionId)
+
+        // Storage MUST NOT be marked requires repair; it should maintain the new session
+        assertTrue(storage.isPaired())
+        assertEquals(PairingStatus.PAIRED, storage.getSession().status)
+        assertEquals("sess-new-2", storage.getPendingPairAck()?.first)
+        assertEquals("token-new", storage.getSession().deviceToken)
+    }
+
+    @Test
+    fun testStalePendingAckDiscardedWhenClearedDuringNetworkCall() = runBlocking {
+        // Setup initial pending ACK
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-clear",
+            parentId = validParentId,
+            childName = "Child",
+            sessionId = "sess-to-clear",
+            pollingToken = "poll-clear",
+            refreshToken = "refresh-clear"
+        )
+
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            assertEquals("sess-to-clear", sid)
+            // Interleaved cancellation: pending ACK was cleared
+            storage.clearPendingPairAck()
+            AckOutcome.Success
+        }
+
+        assertTrue("Expected StaleDiscarded but was $result", result is AckRetryResult.StaleDiscarded)
+        val stale = result as AckRetryResult.StaleDiscarded
+        assertEquals("sess-to-clear", stale.obsoleteSessionId)
+        assertNull(stale.currentSessionId)
+    }
+
     private class MockSharedPreferences : android.content.SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
 

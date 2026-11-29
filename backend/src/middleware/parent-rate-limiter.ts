@@ -2,9 +2,21 @@ import { FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import { db } from '../db';
 import { sql } from 'drizzle-orm';
+import { env } from '../config/env';
+
+function getRateLimitHmacKey(): Buffer {
+  const keyHex = env.IDENTIFIER_RATE_LIMIT_KEY;
+  if (!keyHex) {
+    if (isProductionRateLimiting()) {
+      throw new Error('[Security FATAL] IDENTIFIER_RATE_LIMIT_KEY is mandatory in production');
+    }
+    return Buffer.from('development_rate_limit_hmac_key_32b');
+  }
+  return Buffer.from(keyHex, 'hex');
+}
 
 function hashRateLimitIdentifier(domain: string, val: string): string {
-  const secret = process.env.IDENTIFIER_RATE_LIMIT_KEY || 'default-rate-limit-secret-key-32b';
+  const secret = getRateLimitHmacKey();
   return crypto.createHmac('sha256', secret).update(`${domain}:${val}`).digest('hex').slice(0, 32);
 }
 
@@ -208,9 +220,31 @@ export const parentResendVerificationRateLimiter = createParentRateLimiter({
 
 export async function resetParentRateLimitsForTest(): Promise<void> {
   memoryStore.clear();
+
+  // Safety gate: strictly prohibited in production mode
+  if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
+    throw new Error('[Security Violation] resetParentRateLimitsForTest called in production environment');
+  }
+
+  // If connected to a real PostgreSQL database, strictly verify disposable test database run marker
+  const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
+  const verifiedRunId = (process as any)[Symbol.for('parental-control.real-postgres.preflight')];
+
   try {
     if (db && typeof (db as any).execute === 'function') {
-      await db.execute(sql`DELETE FROM parent_rate_limits`);
+      const isRealPg = Boolean(expectedRunId || process.env.AUTH001_TEST_DATABASE_NAME);
+      if (isRealPg) {
+        if (!expectedRunId || verifiedRunId !== expectedRunId) {
+          throw new Error(
+            '[Database Safety Violation] Destructive resetParentRateLimitsForTest rejected: target is not verified as a disposable test database.'
+          );
+        }
+      }
+      await db.execute(sql`DELETE FROM parent_rate_limits WHERE "key" NOT LIKE 'rl:replay:%'`);
     }
-  } catch (_) {}
+  } catch (err: any) {
+    if (err.message?.includes('Database Safety Violation') || err.message?.includes('Security Violation')) {
+      throw err;
+    }
+  }
 }

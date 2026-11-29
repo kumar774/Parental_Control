@@ -20,6 +20,7 @@ sealed class AckRetryResult {
     data object Confirmed : AckRetryResult()
     data class TransientPending(val message: String, val retryAfterSeconds: Long? = null) : AckRetryResult()
     data class TerminalFailure(val statusCode: Int, val message: String) : AckRetryResult()
+    data class StaleDiscarded(val obsoleteSessionId: String, val currentSessionId: String?) : AckRetryResult()
 }
 
 /**
@@ -204,13 +205,19 @@ object PairAckRetryManager {
         val (sessionId, pollingToken) = pending
         Log.i(TAG, "Fast-path retrying pending ACK for session $sessionId")
 
-        val result = when (val outcome = ackRequester(sessionId, pollingToken)) {
+        val outcome = ackRequester(sessionId, pollingToken)
+
+        // Verify pending session has not changed or been cleared during network I/O
+        val currentPending = storage.getPendingPairAck()
+        if (currentPending?.first != sessionId) {
+            Log.w(TAG, "Discarding stale ACK outcome for session $sessionId because active pending session is ${currentPending?.first}")
+            return@withLock AckRetryResult.StaleDiscarded(sessionId, currentPending?.first)
+        }
+
+        val result = when (outcome) {
             is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                val currentPending = storage.getPendingPairAck()
-                if (currentPending?.first == sessionId) {
-                    storage.clearPendingPairAck()
-                    context?.let { cancelBackgroundRetry(it) }
-                }
+                storage.clearPendingPairAck()
+                context?.let { cancelBackgroundRetry(it) }
                 Log.i(TAG, "Successfully confirmed and cleared pending ACK for session $sessionId")
                 AckRetryResult.Confirmed
             }
@@ -221,11 +228,8 @@ object PairAckRetryManager {
             }
             is AckOutcome.PermanentFailure -> {
                 Log.e(TAG, "Permanent rejection during ACK for session $sessionId (${outcome.statusCode}): ${outcome.message}; resetting local credentials to PAIRING_REQUIRES_REPAIR")
-                val currentPending = storage.getPendingPairAck()
-                if (currentPending?.first == sessionId) {
-                    storage.markPairingRequiresRepair()
-                    context?.let { cancelBackgroundRetry(it) }
-                }
+                storage.markPairingRequiresRepair()
+                context?.let { cancelBackgroundRetry(it) }
                 AckRetryResult.TerminalFailure(outcome.statusCode, outcome.message)
             }
         }
