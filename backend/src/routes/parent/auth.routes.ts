@@ -45,6 +45,34 @@ export function hashRefreshToken(token: string): string {
 }
 
 /**
+ * Server-secret HMAC-SHA256 for OTP verification tokens with domain separation (purpose + email + code).
+ */
+export function hashVerificationOtp(otp: string, purpose: string, email: string): string {
+  const secret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET || 'parental-verification-secret-32b';
+  return crypto.createHmac('sha256', secret).update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`).digest('hex');
+}
+
+/**
+ * Validates OTP against stored hash using constant-time comparison, supporting HMAC with plain SHA-256 fallback.
+ */
+export function isVerificationOtpMatch(providedCode: string, purpose: string, email: string, storedHash: string): boolean {
+  if (!providedCode || !storedHash) return false;
+  try {
+    const hmac = hashVerificationOtp(providedCode, purpose, email);
+    if (storedHash.length === 64 && crypto.timingSafeEqual(Buffer.from(hmac, 'hex'), Buffer.from(storedHash, 'hex'))) {
+      return true;
+    }
+    const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
+    if (storedHash.length === 64 && crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'))) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
  * Enterprise Password Policy for Parent Accounts:
  * - Minimum 10 characters
  * - At least one uppercase letter (A-Z)
@@ -241,7 +269,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           // Strictly DO NOT persist refresh token in database for unverified accounts.
           // Generate 6-digit OTP token in parentVerificationTokens.
           const rawVerificationOtp = crypto.randomInt(100000, 999999).toString();
-          const verificationHash = crypto.createHash('sha256').update(rawVerificationOtp).digest('hex');
+          const verificationHash = hashVerificationOtp(rawVerificationOtp, 'email_verification', normalizedEmail);
           await tx.insert(parentVerificationTokens).values({
             parentId: newUser.id,
             email: normalizedEmail,
@@ -1133,9 +1161,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    // Cryptographically secure 6-digit verification code
+    // Cryptographically secure 6-digit verification code with server-secret HMAC
     const rawCode = crypto.randomInt(100000, 1000000).toString();
-    const tokenHash = crypto.createHash('sha256').update(rawCode).digest('hex');
+    const tokenHash = hashVerificationOtp(rawCode, 'password_reset', normalizedEmail);
 
     // Invalidate any previous unused password_reset tokens for this email to enforce single active code
     await db
@@ -1295,9 +1323,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    const providedHash = crypto.createHash('sha256').update(codeProvided).digest('hex');
-
-    if (providedHash !== tokenRecord.tokenHash) {
+    if (!isVerificationOtpMatch(codeProvided, 'password_reset', normalizedEmail, tokenRecord.tokenHash)) {
       // Atomic increment in database with condition attempts < maxAttempts to prevent concurrent race condition bypass
       const [updatedRecord] = await db
         .update(parentVerificationTokens)
@@ -1478,9 +1504,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         )
       );
 
-    // Cryptographically secure fresh 6-digit verification code
+    // Cryptographically secure fresh 6-digit verification code with server-secret HMAC
     const rawCode = crypto.randomInt(100000, 1000000).toString();
-    const tokenHash = crypto.createHash('sha256').update(rawCode).digest('hex');
+    const tokenHash = hashVerificationOtp(rawCode, 'email_verification', normalizedEmail);
 
     await db.insert(parentVerificationTokens).values({
       parentId: user.id,
@@ -1563,7 +1589,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     }
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
-    const providedHash = crypto.createHash('sha256').update(codeProvided).digest('hex');
 
     // Query latest email verification token strictly for the specified account email
     const [tokenRecord] = await db
@@ -1612,8 +1637,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    // Compare hash
-    if (providedHash !== tokenRecord.tokenHash) {
+    // Compare hash with server-secret HMAC and timing-safe comparison
+    if (!isVerificationOtpMatch(codeProvided, 'email_verification', normalizedEmail, tokenRecord.tokenHash)) {
       // Atomic increment in database to eliminate concurrent race conditions
       const [updatedRecord] = await db
         .update(parentVerificationTokens)

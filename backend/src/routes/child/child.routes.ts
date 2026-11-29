@@ -491,7 +491,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      // 1. Revoke all credentials for device
+      // 1. Revoke all active credentials for device (preserving historical revocation reasons)
       await tx
         .update(childDeviceTokens)
         .set({
@@ -499,7 +499,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           revokedAt: new Date(),
           revocationReason: 'child_unpair',
         })
-        .where(eq(childDeviceTokens.deviceId, device.id));
+        .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
 
       // 2. Mark device record as unpaired
       await tx

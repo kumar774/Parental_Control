@@ -175,7 +175,6 @@ export const parentRefreshTokens = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_parent_refresh_tokens_hash').on(table.tokenHash),
     index('idx_parent_refresh_tokens_parent').on(table.parentId),
     index('idx_parent_refresh_tokens_expires').on(table.expiresAt),
   ]

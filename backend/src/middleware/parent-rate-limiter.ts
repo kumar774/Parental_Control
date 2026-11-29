@@ -1,6 +1,12 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
+import crypto from 'node:crypto';
 import { db } from '../db';
 import { sql } from 'drizzle-orm';
+
+function hashRateLimitIdentifier(domain: string, val: string): string {
+  const secret = process.env.IDENTIFIER_RATE_LIMIT_KEY || 'default-rate-limit-secret-key-32b';
+  return crypto.createHmac('sha256', secret).update(`${domain}:${val}`).digest('hex').slice(0, 32);
+}
 
 interface RateRecord {
   timestamps: number[];
@@ -57,12 +63,13 @@ export function createParentRateLimiter(options: {
     const expiresAt = now + windowSeconds * 1000;
     const windowStart = now - windowSeconds * 1000;
 
-    const keys = [`${prefix}:ip:${ip}`];
+    const keys = [`${prefix}:ip:${hashRateLimitIdentifier('ip', ip)}`];
     if (email) {
-      keys.push(`${prefix}:account:${email}`);
+      keys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email)}`);
     }
 
     let handledByDb = false;
+    let maxDbCount = 0;
 
     // 1. Durable PostgreSQL Atomic Upsert (Multi-Instance Production)
     try {
@@ -91,10 +98,15 @@ export function createParentRateLimiter(options: {
           const row = (result as any).rows ? (result as any).rows[0] : (result as any)[0];
           if (row) {
             const currentCount = Number(row.count);
+            if (currentCount > maxDbCount) {
+              maxDbCount = currentCount;
+            }
             const keyExpiresAt = Number(row.expires_at);
             if (currentCount > maxRequests) {
               const retryAfter = Math.max(1, Math.ceil((keyExpiresAt - now) / 1000));
               reply.header('Retry-After', String(retryAfter));
+              reply.header('X-RateLimit-Limit', String(maxRequests));
+              reply.header('X-RateLimit-Remaining', '0');
               return reply.status(429).send({
                 statusCode: 429,
                 error: 'Too Many Requests',
@@ -158,7 +170,7 @@ export function createParentRateLimiter(options: {
 
     const primaryKey = keys[0] as string;
     const memRecord = memoryStore.get(primaryKey);
-    const used = memRecord ? memRecord.timestamps.length : 1;
+    const used = handledByDb ? maxDbCount : (memRecord ? memRecord.timestamps.length : 1);
     reply.header('X-RateLimit-Limit', String(maxRequests));
     reply.header('X-RateLimit-Remaining', String(Math.max(0, maxRequests - used)));
   };

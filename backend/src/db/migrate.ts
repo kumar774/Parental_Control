@@ -19,6 +19,7 @@ export interface ObjectGuarantee {
   role?: string;
   privilege?: string;
   disallowedPrivilege?: string;
+  retiredIn?: string;
 }
 
 export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
@@ -108,7 +109,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
   '0004_parental_admin_user_status_update.sql': [
     { type: 'column', table: 'users', name: 'updated_at' },
     { type: 'table', name: 'parent_refresh_tokens' },
-    { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_hash' },
+    { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_hash', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_parent' },
     { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_expires' },
     { type: 'constraint', table: 'parent_refresh_tokens', name: 'parent_refresh_tokens_token_hash_unique' },
@@ -139,15 +140,15 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table', name: 'pairing_sessions' },
     { type: 'column', table: 'system_app_settings', name: 'google_auth_enabled' },
     { type: 'column', table: 'system_app_settings', name: 'child_app_download_url' },
-    { type: 'column', table: 'pairing_sessions', name: 'pairing_code' },
-    { type: 'column', table: 'pairing_sessions', name: 'qr_payload' },
-    { type: 'column', table: 'pairing_sessions', name: 'expires_at' },
+    { type: 'column', table: 'pairing_sessions', name: 'pairing_code', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'qr_payload', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'expires_at', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'column', table: 'users', name: 'google_id' },
     { type: 'column', table: 'users', name: 'auth_provider' },
     { type: 'column', table: 'users', name: 'password_hash', isNullable: 'YES' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_code' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_code', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_parent' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_expires' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_expires', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'constraint', table: 'pairing_sessions', name: 'pairing_sessions_status_check' },
   ],
   '0010_pairing_security_and_consent.sql': [
@@ -155,12 +156,12 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'column', table: 'parent_consents', name: 'parent_id' },
     { type: 'column', table: 'parent_consents', name: 'consent_type' },
     { type: 'column', table: 'parent_consents', name: 'policy_version' },
-    { type: 'column', table: 'pairing_sessions', name: 'polling_token' },
-    { type: 'column', table: 'pairing_sessions', name: 'issued_device_token' },
+    { type: 'column', table: 'pairing_sessions', name: 'polling_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'issued_device_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
     { type: 'column', table: 'pairing_sessions', name: 'claimed_at' },
     { type: 'column', table: 'pairing_sessions', name: 'parent_id', isNullable: 'YES' },
     { type: 'index', table: 'parent_consents', name: 'idx_parent_consents_parent' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_polling_token' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_polling_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
   ],
   '0011_child_device_tokens_and_lifecycle.sql': [
     { type: 'table', name: 'child_device_tokens' },
@@ -172,21 +173,21 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'column', table: 'child_devices', name: 'is_unpaired' },
     { type: 'column', table: 'child_devices', name: 'unpaired_at' },
     { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_device' },
-    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_hash' },
+    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_hash', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_jti' },
     { type: 'index', table: 'child_devices', name: 'idx_child_devices_unpaired' },
   ],
   '0012_mutual_enrollment.sql': [
     { type: 'index', table: 'child_devices', name: 'child_devices_active_installation' },
     { type: 'column', table: 'child_devices', name: 'setup_step' },
-    { type: 'column', table: 'pairing_sessions', name: 'ack_hash' },
-    { type: 'column', table: 'pairing_sessions', name: 'child_policy_version' },
+    { type: 'column', table: 'pairing_sessions', name: 'ack_hash', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'child_policy_version', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
     { type: 'column', table: 'system_app_settings', name: 'registration_enabled' },
-    { type: 'column', table: 'system_app_settings', name: 'pairing_code_expiry_seconds' },
+    { type: 'column', table: 'system_app_settings', name: 'pairing_code_expiry_seconds', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'column', table: 'system_app_settings', name: 'parent_app_download_url' },
   ],
   '0013_enrollment_lifecycle_and_concurrency.sql': [
-    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_manual_code_per_parent' },
+    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_manual_code_per_parent', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
   ],
   '0014_permanent_binding_code_and_association.sql': [
     { type: 'column', table: 'users', name: 'binding_code', isNullable: 'NO' },
@@ -196,7 +197,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
   ],
   '0015_pairing_architecture_and_cleanup.sql': [
     { type: 'column', table: 'child_devices', name: 'android_device_id' },
-    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_pending_per_parent' },
+    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_pending_per_parent', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
   ],
   '0016_complete_pairing_lifecycle_and_cleanup.sql': [
     { type: 'constraint', table: 'users', name: 'users_binding_code_format_check' },
@@ -378,6 +379,41 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
   }
 }
 
+export async function isMigrationRetiredSatisfied(
+  client: any,
+  retiringMigration: string,
+  appliedSet: Set<string>
+): Promise<boolean> {
+  if (appliedSet.has(retiringMigration)) {
+    return true;
+  }
+  try {
+    const trackingCheck = await client.query(
+      `SELECT 1 FROM public.schema_migrations WHERE name = $1 LIMIT 1;`,
+      [retiringMigration]
+    );
+    if (trackingCheck.rows.length > 0) {
+      appliedSet.add(retiringMigration);
+      return true;
+    }
+  } catch {
+    // schema_migrations may not be queryable yet in rare bootstrap cases
+  }
+  if (retiringMigration === '0015_pairing_architecture_and_cleanup.sql') {
+    const colCheck = await client.query(
+      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'child_devices' AND column_name = 'android_device_id' LIMIT 1;`
+    );
+    return colCheck.rows.length > 0;
+  }
+  if (retiringMigration === '0016_complete_pairing_lifecycle_and_cleanup.sql') {
+    const conCheck = await client.query(
+      `SELECT 1 FROM pg_constraint WHERE conname = 'users_binding_code_format_check' LIMIT 1;`
+    );
+    return conCheck.rows.length > 0;
+  }
+  return false;
+}
+
 export async function runMigrations(customClient?: any) {
   if (process.env.NODE_ENV === 'test') {
     const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
@@ -496,7 +532,7 @@ export async function runMigrations(customClient?: any) {
     `);
 
     const appliedRes = await client.query('SELECT name FROM public.schema_migrations;');
-    const appliedSet = new Set(appliedRes.rows.map((r: { name: string }) => r.name));
+    const appliedSet = new Set<string>(appliedRes.rows.map((r: { name: string }) => r.name));
 
     // Baseline detection: strictly verify EVERY guaranteed schema object for each migration.
     // Never mark a migration as applied if it is missing guaranteed objects.
@@ -512,6 +548,9 @@ export async function runMigrations(customClient?: any) {
       for (const guarantee of guarantees) {
         const exists = await checkObjectExists(client, guarantee);
         if (exists) {
+          passedCount++;
+        } else if (guarantee.retiredIn && await isMigrationRetiredSatisfied(client, guarantee.retiredIn, appliedSet)) {
+          // Object was intentionally retired or superseded by a subsequent applied migration
           passedCount++;
         } else {
           missingObjects.push(`${guarantee.type} ${guarantee.table ? guarantee.table + '.' : ''}${guarantee.name || guarantee.role || ''}`);
