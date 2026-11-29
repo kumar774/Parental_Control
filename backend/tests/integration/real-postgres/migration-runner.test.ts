@@ -131,8 +131,8 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       // Execute the actual CLI command as required by PR instructions
       const output = runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
-      assert.ok(output.includes('[Migration Runner] Discovered 14 versioned migration scripts'));
-      assert.ok(output.includes('[Migration Runner] Complete: 14 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Discovered 17 versioned migration scripts'));
+      assert.ok(output.includes('[Migration Runner] Complete: 17 migration(s) applied successfully'));
 
       // Verify migration tracking in schema_migrations
       const client = createTestPool(testDbUrl);
@@ -140,7 +140,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         const migrationsRes = await client.query('SELECT name FROM public.schema_migrations ORDER BY name ASC;');
         const recordedNames = migrationsRes.rows.map((r: { name: string }) => r.name);
 
-        assert.equal(recordedNames.length, 14, 'All 14 versioned migrations must be tracked');
+        assert.equal(recordedNames.length, 17, 'All 17 versioned migrations must be tracked');
         assert.ok(recordedNames.includes('0000_fast_yellow_claw.sql'));
         assert.ok(recordedNames.includes('0008_system_smtp_settings.sql'));
         assert.ok(recordedNames.includes('0009_pairing_and_app_settings.sql'));
@@ -148,6 +148,9 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         assert.ok(recordedNames.includes('0011_child_device_tokens_and_lifecycle.sql'));
         assert.ok(recordedNames.includes('0012_mutual_enrollment.sql'));
         assert.ok(recordedNames.includes('0013_enrollment_lifecycle_and_concurrency.sql'));
+        assert.ok(recordedNames.includes('0014_permanent_binding_code_and_association.sql'));
+        assert.ok(recordedNames.includes('0015_pairing_architecture_and_cleanup.sql'));
+        assert.ok(recordedNames.includes('0016_complete_pairing_lifecycle_and_cleanup.sql'));
 
         // Verify key tables exist
         const tablesRes = await client.query(`
@@ -207,14 +210,14 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       const output = runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
       assert.ok(output.includes("as user: 'parental_migrator'"));
-      assert.ok(output.includes('[Migration Runner] Complete: 14 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Complete: 17 migration(s) applied successfully'));
 
       // Verify tracking
       const migratorClient = await mainConn.pool.connect();
       try {
         await migratorClient.query('SET ROLE parental_migrator;');
         const res = await migratorClient.query('SELECT count(*)::int AS count FROM public.schema_migrations;');
-        assert.equal(res.rows[0].count, 14);
+        assert.equal(res.rows[0].count, 17);
       } finally {
         await migratorClient.query('RESET ROLE;').catch(() => {});
         migratorClient.release();
@@ -284,19 +287,22 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       assert.ok(output.includes('Applying migration: 0009_pairing_and_app_settings.sql'));
       assert.ok(output.includes('Applying migration: 0010_pairing_security_and_consent.sql'));
       assert.ok(output.includes('Applying migration: 0011_child_device_tokens_and_lifecycle.sql'));
-      assert.ok(output.includes('[Migration Runner] Complete: 5 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Complete: 8 migration(s) applied successfully'));
 
-      // 3. Verify all 14 migrations are now recorded in schema_migrations
+      // 3. Verify all 17 migrations are now recorded in schema_migrations
       const verifyPool = createTestPool(testDbUrl);
       try {
         const postMigRes = await verifyPool.query('SELECT name FROM public.schema_migrations ORDER BY name ASC;');
         const names = postMigRes.rows.map((r: { name: string }) => r.name);
-        assert.equal(names.length, 14);
+        assert.equal(names.length, 17);
         assert.ok(names.includes('0009_pairing_and_app_settings.sql'));
         assert.ok(names.includes('0010_pairing_security_and_consent.sql'));
         assert.ok(names.includes('0011_child_device_tokens_and_lifecycle.sql'));
         assert.ok(names.includes('0012_mutual_enrollment.sql'));
         assert.ok(names.includes('0013_enrollment_lifecycle_and_concurrency.sql'));
+        assert.ok(names.includes('0014_permanent_binding_code_and_association.sql'));
+        assert.ok(names.includes('0015_pairing_architecture_and_cleanup.sql'));
+        assert.ok(names.includes('0016_complete_pairing_lifecycle_and_cleanup.sql'));
 
         // 4. Verify upgraded tables and columns exist
         const postCheck = await verifyPool.query(`
@@ -875,7 +881,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     const testDbUrl = await createDisposableDatabase(testDbName);
 
     try {
-      // First run: applies 14 migrations
+      // First run: applies 17 migrations
       runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
       // Second run: should be a clean no-op

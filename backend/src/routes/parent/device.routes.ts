@@ -394,29 +394,30 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     const { deviceId } = request.params as { deviceId: string };
     const parent = request.parentUser!;
 
-    const [device] = await db
-      .select({ id: childDevices.id, parentId: childDevices.parentId })
-      .from(childDevices)
-      .where(eq(childDevices.id, deviceId))
-      .limit(1);
+    return db.transaction(async (tx) => {
+      const [device] = await tx
+        .select({ id: childDevices.id, parentId: childDevices.parentId })
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceId))
+        .for('update')
+        .limit(1);
 
-    if (!device) {
-      return reply.status(404).send({
-        statusCode: 404,
-        error: 'Not Found',
-        message: 'Device not found',
-      });
-    }
+      if (!device) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
 
-    if (device.parentId !== parent.id) {
-      return reply.status(403).send({
-        statusCode: 403,
-        error: 'Forbidden',
-        message: 'Access denied: you do not own this device',
-      });
-    }
+      if (device.parentId !== parent.id) {
+        return reply.status(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Access denied: you do not own this device',
+        });
+      }
 
-    await db.transaction(async (tx) => {
       // 1. Revoke all credentials for device
       await tx
         .update(childDeviceTokens)
@@ -446,13 +447,13 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
             inArray(pairingSessions.status, ['pending', 'connecting'])
           )
         );
-    });
 
-    return reply.status(200).send({
-      statusCode: 200,
-      status: 'unpaired',
-      message: 'Device removed and credentials revoked successfully',
-      deviceId: device.id,
+      return reply.status(200).send({
+        statusCode: 200,
+        status: 'unpaired',
+        message: 'Device removed and credentials revoked successfully',
+        deviceId: device.id,
+      });
     });
   };
 

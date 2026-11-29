@@ -104,7 +104,12 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         } else if (storage.isPairingFinalized()) {
-                            // Stage 2: Finalized pairing exists, verify association with guardian
+                            // Stage 2: Finalized pairing exists, verify association with guardian and navigate directly to setup
+                            if (storage.setupStage == SetupStage.NOT_STARTED) {
+                                storage.setupStage = SetupStage.STARTED
+                            }
+                            setupStage = storage.setupStage
+                            paired = true
                             runCatching {
                                 val outcome = client.verifyAssociation(storage)
                                 if (outcome is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid) {

@@ -159,6 +159,20 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         // Local storage already possesses legitimate finalized credentials
                         storage.setupStage = SetupStage.STARTED
                         onCredentialsStored()
+                    } else if (result.alreadyConnected && !result.deviceToken.isNullOrBlank() && !result.deviceId.isNullOrBlank()) {
+                        // Direct authenticated recovery via guardian permanent binding code
+                        showConfirmDialog = false
+                        storage.acceptPolicy()
+                        storage.clearPendingPairAck()
+                        storage.savePairingSession(
+                            deviceId = result.deviceId!!,
+                            deviceToken = result.deviceToken!!,
+                            parentId = result.parentId ?: "",
+                            childName = result.childName ?: "Guardian",
+                            refreshToken = result.refreshToken
+                        )
+                        storage.setupStage = SetupStage.STARTED
+                        onCredentialsStored()
                     } else {
                         // Attempt legitimate authorized recovery via restoreBinding
                         val restore = client.restoreBinding(hid)

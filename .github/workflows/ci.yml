@@ -145,6 +145,9 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0011_child_device_tokens_and_lifecycle.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0012_mutual_enrollment.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0013_enrollment_lifecycle_and_concurrency.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0014_permanent_binding_code_and_association.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0015_pairing_architecture_and_cleanup.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0016_complete_pairing_lifecycle_and_cleanup.sql
 
       - name: Post-Migration Grant Test Admin Privileges (Superuser Step)
         working-directory: backend

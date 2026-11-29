@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { pool } from '../../src/db';
 import {
   bindDeviceByHardware,
+  activateByChildCdkey,
   deviceUsersSignin,
   getOrCreatePermanentBindCode,
   javaNameUUIDFromBytes,
@@ -48,6 +49,29 @@ describe('Permanent Binding Code, Multi-Device Pairing & Session Separation Unit
       await assert.rejects(
         async () => {
           await deviceUsersSignin({ sn: '' });
+        },
+        (err: any) => {
+          assert.equal(err.statusCode, 400);
+          assert.equal(err.errorCode, 'INVALID_SN');
+          return true;
+        }
+      );
+    });
+
+    it('ADV: activateByChildCdkey with invalid code or empty SN throws 400', async () => {
+      await assert.rejects(
+        async () => {
+          await activateByChildCdkey({ cdkey: '1234', sn: 'test' });
+        },
+        (err: any) => {
+          assert.equal(err.statusCode, 400);
+          assert.equal(err.errorCode, 'INVALID_CDKEY');
+          return true;
+        }
+      );
+      await assert.rejects(
+        async () => {
+          await activateByChildCdkey({ cdkey: '123456789', sn: '' });
         },
         (err: any) => {
           assert.equal(err.statusCode, 400);

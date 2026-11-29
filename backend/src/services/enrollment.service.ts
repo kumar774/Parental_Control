@@ -573,9 +573,43 @@ export async function activateByChildCdkey(params: {
         rejectEnrollment(409, 'Device is already bound to another parent account', 'DEVICE_ALREADY_BOUND');
       }
       if (existingDevice.parentId === parent!.id && !existingDevice.isUnpaired && existingDevice.bindingCompletedAt !== null) {
+        const now = new Date();
+        const jti = crypto.randomUUID();
+        const deviceToken = jwt.sign(
+          { deviceId: existingDevice.id, parentId: parent!.id, role: 'child', jti },
+          env.JWT_ACCESS_SECRET,
+          { expiresIn: '1h' }
+        );
+        const refreshToken = crypto.randomBytes(32).toString('hex');
+        const refreshHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
+
+        // Revoke prior active tokens with explicit audit reason
+        await tx
+          .update(childDeviceTokens)
+          .set({ isRevoked: true, revokedAt: now, revocationReason: 'authorized_reinstall_recovery' })
+          .where(and(eq(childDeviceTokens.deviceId, existingDevice.id), eq(childDeviceTokens.isRevoked, false)));
+
+        // Mint fresh credentials for recognized, authorized device
+        await tx.insert(childDeviceTokens).values({
+          deviceId: existingDevice.id,
+          parentId: parent!.id,
+          currentJti: jti,
+          refreshTokenHash: refreshHash,
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+        });
+
+        // Update device last seen without modifying bindingCompletedAt, childName or setupStep
+        await tx
+          .update(childDevices)
+          .set({
+            lastSeenAt: now,
+            ...(model ? { deviceModel: model } : {}),
+          })
+          .where(eq(childDevices.id, existingDevice.id));
+
         return {
           code: 200,
-          message: 'Device already connected',
+          message: 'Device successfully restored and authenticated',
           data: {
             isBound: true,
             isAlreadyBound: true,
@@ -584,6 +618,9 @@ export async function activateByChildCdkey(params: {
             sessionId: null,
             parentId: parent!.id,
             parentName: parent!.fullName || maskEmail(parent!.email),
+            token: deviceToken,
+            refreshToken,
+            setupStep: existingDevice.setupStep,
           },
         };
       }
