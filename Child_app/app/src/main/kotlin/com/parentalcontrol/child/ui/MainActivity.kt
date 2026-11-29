@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.parentalcontrol.child.BuildConfig
+import com.parentalcontrol.child.network.AckOutcome
 import com.parentalcontrol.child.network.AckRetryResult
 import com.parentalcontrol.child.network.PairAckRetryManager
 import com.parentalcontrol.child.storage.DeviceStorage
@@ -70,27 +71,54 @@ class MainActivity : ComponentActivity() {
                                 val restore = client.restoreBinding(hid)
                                 if (restore.restored && restore.deviceId != null && restore.deviceToken != null && restore.parentId != null) {
                                     storage.acceptPolicy()
-                                    storage.savePairingSession(
-                                        deviceId = restore.deviceId,
-                                        deviceToken = restore.deviceToken,
-                                        parentId = restore.parentId,
-                                        childName = restore.childName ?: "Child",
-                                        refreshToken = restore.refreshToken
-                                    )
                                     if (restore.sessionId != null) {
-                                        storage.savePendingPairAck(restore.sessionId, "")
-                                        val ackSuccess = client.sendSetupAck(restore.sessionId, storage)
-                                        if (ackSuccess) {
-                                            storage.clearPendingPairAck()
-                                        } else {
-                                            com.parentalcontrol.child.network.PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
+                                        storage.savePairingSessionWithPendingAck(
+                                            deviceId = restore.deviceId,
+                                            deviceToken = restore.deviceToken,
+                                            parentId = restore.parentId,
+                                            childName = restore.childName ?: "Child",
+                                            sessionId = restore.sessionId,
+                                            refreshToken = restore.refreshToken
+                                        )
+                                        when (val outcome = client.sendSetupAck(restore.sessionId, storage)) {
+                                            is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                                                storage.clearPendingPairAck()
+                                                storage.setupStage = SetupStage.STARTED
+                                                paired = true
+                                                setupStage = SetupStage.STARTED
+                                                step = 2
+                                                repairMessage = null
+                                            }
+                                            is AckOutcome.TransientFailure -> {
+                                                PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
+                                                storage.setupStage = SetupStage.STARTED
+                                                paired = true
+                                                setupStage = SetupStage.STARTED
+                                                step = 2
+                                                repairMessage = null
+                                            }
+                                            is AckOutcome.PermanentFailure -> {
+                                                storage.markPairingRequiresRepair()
+                                                paired = false
+                                                setupStage = SetupStage.NOT_STARTED
+                                                repairMessage = outcome.message
+                                                step = if (storage.hasConsent) 2 else 0
+                                            }
                                         }
+                                    } else {
+                                        storage.savePairingSession(
+                                            deviceId = restore.deviceId,
+                                            deviceToken = restore.deviceToken,
+                                            parentId = restore.parentId,
+                                            childName = restore.childName ?: "Child",
+                                            refreshToken = restore.refreshToken
+                                        )
+                                        storage.setupStage = SetupStage.STARTED
+                                        paired = true
+                                        setupStage = SetupStage.STARTED
+                                        step = 2
+                                        repairMessage = null
                                     }
-                                    storage.setupStage = SetupStage.STARTED
-                                    paired = true
-                                    setupStage = SetupStage.STARTED
-                                    step = 2
-                                    repairMessage = null
                                 }
                             }
                         }

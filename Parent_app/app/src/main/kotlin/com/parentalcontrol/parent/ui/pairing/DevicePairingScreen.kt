@@ -351,44 +351,25 @@ fun DevicePairingScreen(
         }
     }
 
-    fun issueOrResume(regenerate: Boolean = false) {
+    fun loadPermanentBindCode() {
         if (busy) return
         busy = true
         message = null
         scope.launch {
             try {
-                if (regenerate) {
-                    val issued = client.generatePairingCode(regenerate = true).getOrThrow()
-                    session = issued.sessionId
-                    approvalCode = issued.pairingCode
-                    expires = issued.expiresAtEpochMs
+                client.getPermanentBindCode().onSuccess { result ->
+                    approvalCode = result.code
+                    session = result.sessionId
                     status = "waiting_for_child"
                     reportedDeviceModel = null
-                } else {
-                    val saved = client.getOnboarding().getOrThrow()
-                    val canResume = saved.pendingSessionId != null &&
-                        saved.pendingStatus !in setOf("expired", "canceled")
-                    if (canResume) {
-                        session = saved.pendingSessionId
-                        status = saved.pendingStatus.orEmpty()
-                        approvalCode = saved.pendingCode?.takeIf { status in setOf("waiting_for_child", "waiting_for_parent") }
-                        reportedDeviceModel = saved.pendingDeviceModel
-                        expires = saved.expiresAt?.let {
-                            runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrDefault(0L)
-                        } ?: 0L
-                    } else {
-                        val issued = client.generatePairingCode(regenerate = false).getOrThrow()
-                        session = issued.sessionId
-                        approvalCode = issued.pairingCode
-                        expires = issued.expiresAtEpochMs
-                        status = "waiting_for_child"
-                        reportedDeviceModel = null
-                    }
+                }.onFailure { err ->
+                    message = err.message ?: "Failed to load binding code. Tap to retry."
                 }
-                now = System.currentTimeMillis()
-            } catch (e: Exception) { message = e.message }
-            busy = false
-            if (session != null && message == null) checkStatus()
+            } catch (e: Exception) {
+                message = e.message
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -412,13 +393,7 @@ fun DevicePairingScreen(
     }
 
     LaunchedEffect(Unit) {
-        client.getPermanentBindCode().onSuccess { result ->
-            approvalCode = result.code
-            session = result.sessionId
-            status = "waiting_for_child"
-        }.onFailure {
-            issueOrResume(regenerate = false)
-        }
+        loadPermanentBindCode()
     }
 
     LaunchedEffect(session, status) {
@@ -585,11 +560,11 @@ fun DevicePairingScreen(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp)
                     )
                 }
-            } else if (session == null || status in setOf("expired", "canceled")) {
+            } else if (session == null || approvalCode == null) {
                 OutlinedPurpleCapsuleButton(
-                    text = "Get binding code",
+                    text = "Retry loading binding code",
                     enabled = !busy,
-                    onClick = { issueOrResume(regenerate = false) }
+                    onClick = { loadPermanentBindCode() }
                 )
             } else {
                 Box(

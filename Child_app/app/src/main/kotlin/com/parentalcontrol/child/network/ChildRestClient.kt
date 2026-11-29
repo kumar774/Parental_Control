@@ -428,7 +428,7 @@ class ChildRestClient(
      */
     suspend fun acknowledgePairReceipt(
         sessionId: String,
-        pollingToken: String,
+        pollingToken: String? = null,
         storage: DeviceStorage
     ): AckOutcome = withContext(Dispatchers.IO) {
         try {
@@ -464,14 +464,8 @@ class ChildRestClient(
         }
     }
 
-    suspend fun sendSetupAck(sessionId: String, storage: DeviceStorage): Boolean = withContext(Dispatchers.IO) {
-        val res = authenticated(
-            storage,
-            "/api/v1/child/setup/ack",
-            JSONObject().put("sessionId", sessionId).toString()
-        )
-        res.code in 200..299
-    }
+    suspend fun sendSetupAck(sessionId: String, storage: DeviceStorage): AckOutcome =
+        acknowledgePairReceipt(sessionId, "", storage)
 
     private fun parseAckSuccess(response: HttpResponse, storage: DeviceStorage): AckOutcome {
         val json = JSONObject(response.body)

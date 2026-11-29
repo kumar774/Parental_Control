@@ -188,8 +188,8 @@ object PairAckRetryManager {
     suspend fun retryPendingAckIfNeeded(
         context: Context? = null,
         storage: DeviceStorage,
-        ackRequester: suspend (sessionId: String, pollingToken: String) -> AckOutcome = { s, t ->
-            ChildRestClient.instance.acknowledgePairReceipt(s, t, storage)
+        ackRequester: suspend (sessionId: String, pollingToken: String?) -> AckOutcome = { s, t ->
+            ChildRestClient.instance.acknowledgePairReceipt(s, t ?: "", storage)
         }
     ): AckRetryResult = ackMutex.withLock {
         val pending = storage.getPendingPairAck() ?: run {
@@ -222,8 +222,8 @@ object PairAckRetryManager {
 
     suspend fun retryPendingAckIfNeeded(
         storage: DeviceStorage,
-        ackRequester: suspend (sessionId: String, pollingToken: String) -> AckOutcome = { s, t ->
-            ChildRestClient.instance.acknowledgePairReceipt(s, t, storage)
+        ackRequester: suspend (sessionId: String, pollingToken: String?) -> AckOutcome = { s, t ->
+            ChildRestClient.instance.acknowledgePairReceipt(s, t ?: "", storage)
         }
     ): AckRetryResult = retryPendingAckIfNeeded(null, storage, ackRequester)
 }

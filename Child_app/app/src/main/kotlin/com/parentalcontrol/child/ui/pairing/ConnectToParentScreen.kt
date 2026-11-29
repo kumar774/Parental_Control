@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.parentalcontrol.child.network.AckOutcome
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.network.PairAckRetryManager
 import com.parentalcontrol.child.storage.DeviceStorage
@@ -105,26 +106,99 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                 if (result.success && result.deviceId != null && result.parentId != null) {
                     showConfirmDialog = false
                     storage.acceptPolicy()
+
+                    // Case A: Valid credentials were delivered by server
                     if (result.deviceToken != null) {
-                        storage.savePairingSession(
-                            deviceId = result.deviceId,
-                            deviceToken = result.deviceToken,
-                            parentId = result.parentId,
-                            childName = result.childName ?: "Child",
-                            refreshToken = result.refreshToken
-                        )
-                    }
-                    storage.setupStage = SetupStage.STARTED
-                    if (result.sessionId != null && !result.alreadyConnected && result.deviceToken != null) {
-                        storage.savePendingPairAck(result.sessionId, "")
-                        val ackSuccess = client.sendSetupAck(result.sessionId, storage)
-                        if (ackSuccess) {
-                            storage.clearPendingPairAck()
+                        if (result.sessionId != null && !result.alreadyConnected) {
+                            // Atomic storage of pairing session + pending ACK
+                            storage.savePairingSessionWithPendingAck(
+                                deviceId = result.deviceId,
+                                deviceToken = result.deviceToken,
+                                parentId = result.parentId,
+                                childName = result.childName ?: "Child",
+                                sessionId = result.sessionId,
+                                refreshToken = result.refreshToken
+                            )
+                            when (val ackOutcome = client.sendSetupAck(result.sessionId, storage)) {
+                                is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                                    storage.clearPendingPairAck()
+                                    storage.setupStage = SetupStage.STARTED
+                                    onCredentialsStored()
+                                }
+                                is AckOutcome.TransientFailure -> {
+                                    PairAckRetryManager.scheduleBackgroundRetry(context)
+                                    storage.setupStage = SetupStage.STARTED
+                                    onCredentialsStored()
+                                }
+                                is AckOutcome.PermanentFailure -> {
+                                    storage.markPairingRequiresRepair()
+                                    error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                                }
+                            }
                         } else {
-                            PairAckRetryManager.scheduleBackgroundRetry(context)
+                            // Valid credentials delivered without pending ACK required
+                            storage.savePairingSession(
+                                deviceId = result.deviceId,
+                                deviceToken = result.deviceToken,
+                                parentId = result.parentId,
+                                childName = result.childName ?: "Child",
+                                refreshToken = result.refreshToken
+                            )
+                            storage.setupStage = SetupStage.STARTED
+                            onCredentialsStored()
+                        }
+                    } else {
+                        // Case B: AlreadyConnected or device recognized without credentials delivered
+                        if (storage.isPaired()) {
+                            // Local storage already possesses legitimate credentials
+                            storage.setupStage = SetupStage.STARTED
+                            onCredentialsStored()
+                        } else {
+                            // Attempt legitimate recovery via restoreBinding
+                            val restore = client.restoreBinding(hid)
+                            if (restore.restored && restore.deviceId != null && restore.deviceToken != null && restore.parentId != null) {
+                                if (restore.sessionId != null) {
+                                    storage.savePairingSessionWithPendingAck(
+                                        deviceId = restore.deviceId,
+                                        deviceToken = restore.deviceToken,
+                                        parentId = restore.parentId,
+                                        childName = restore.childName ?: "Child",
+                                        sessionId = restore.sessionId,
+                                        refreshToken = restore.refreshToken
+                                    )
+                                    when (val ackOutcome = client.sendSetupAck(restore.sessionId, storage)) {
+                                        is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                                            storage.clearPendingPairAck()
+                                            storage.setupStage = SetupStage.STARTED
+                                            onCredentialsStored()
+                                        }
+                                        is AckOutcome.TransientFailure -> {
+                                            PairAckRetryManager.scheduleBackgroundRetry(context)
+                                            storage.setupStage = SetupStage.STARTED
+                                            onCredentialsStored()
+                                        }
+                                        is AckOutcome.PermanentFailure -> {
+                                            storage.markPairingRequiresRepair()
+                                            error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                        }
+                                    }
+                                } else {
+                                    storage.savePairingSession(
+                                        deviceId = restore.deviceId,
+                                        deviceToken = restore.deviceToken,
+                                        parentId = restore.parentId,
+                                        childName = restore.childName ?: "Child",
+                                        refreshToken = restore.refreshToken
+                                    )
+                                    storage.setupStage = SetupStage.STARTED
+                                    onCredentialsStored()
+                                }
+                            } else {
+                                // Do NOT report false success or advance setup without valid credentials
+                                error = "Device is recognized, but local credentials are missing. Please complete pairing with parent."
+                            }
                         }
                     }
-                    onCredentialsStored()
                 } else {
                     error = result.message ?: "Invalid binding code. Please check and retry."
                 }
@@ -152,25 +226,44 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     val restore = client.restoreBinding(hid)
                     if (restore.restored && restore.deviceId != null && restore.deviceToken != null && restore.parentId != null) {
                         storage.acceptPolicy()
-                        storage.savePairingSession(
-                            deviceId = restore.deviceId,
-                            deviceToken = restore.deviceToken,
-                            parentId = restore.parentId,
-                            childName = restore.childName ?: "Child",
-                            refreshToken = restore.refreshToken
-                        )
-                        storage.setupStage = SetupStage.STARTED
                         if (restore.sessionId != null) {
-                            storage.savePendingPairAck(restore.sessionId, "")
-                            val ackSuccess = client.sendSetupAck(restore.sessionId, storage)
-                            if (ackSuccess) {
-                                storage.clearPendingPairAck()
-                            } else {
-                                PairAckRetryManager.scheduleBackgroundRetry(context)
+                            storage.savePairingSessionWithPendingAck(
+                                deviceId = restore.deviceId,
+                                deviceToken = restore.deviceToken,
+                                parentId = restore.parentId,
+                                childName = restore.childName ?: "Child",
+                                sessionId = restore.sessionId,
+                                refreshToken = restore.refreshToken
+                            )
+                            when (val ackOutcome = client.sendSetupAck(restore.sessionId, storage)) {
+                                is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                                    storage.clearPendingPairAck()
+                                    storage.setupStage = SetupStage.STARTED
+                                    onCredentialsStored()
+                                    return@LaunchedEffect
+                                }
+                                is AckOutcome.TransientFailure -> {
+                                    PairAckRetryManager.scheduleBackgroundRetry(context)
+                                    storage.setupStage = SetupStage.STARTED
+                                    onCredentialsStored()
+                                    return@LaunchedEffect
+                                }
+                                is AckOutcome.PermanentFailure -> {
+                                    storage.markPairingRequiresRepair()
+                                }
                             }
+                        } else {
+                            storage.savePairingSession(
+                                deviceId = restore.deviceId,
+                                deviceToken = restore.deviceToken,
+                                parentId = restore.parentId,
+                                childName = restore.childName ?: "Child",
+                                refreshToken = restore.refreshToken
+                            )
+                            storage.setupStage = SetupStage.STARTED
+                            onCredentialsStored()
+                            return@LaunchedEffect
                         }
-                        onCredentialsStored()
-                        return@LaunchedEffect
                     }
                 }
             }

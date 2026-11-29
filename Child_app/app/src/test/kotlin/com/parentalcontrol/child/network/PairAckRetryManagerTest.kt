@@ -49,6 +49,35 @@ class PairAckRetryManagerTest {
     }
 
     @Test
+    fun testModernPendingAckWithoutPollingTokenRecoversAndClears() = runBlocking {
+        // Acceptance Test 1 & 4: Modern pending ACK saved with empty/null polling token can be retrieved
+        // and retry successfully finalizes the original session
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-test",
+            parentId = validParentId,
+            childName = "Kiddo",
+            sessionId = "sess-modern-no-polling-token",
+            pollingToken = null,
+            refreshToken = "refresh-test"
+        )
+        assertNotNull(storage.getPendingPairAck())
+        assertEquals("sess-modern-no-polling-token", storage.getPendingPairAck()?.first)
+        assertNull(storage.getPendingPairAck()?.second)
+
+        var requestedSessionId: String? = null
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            requestedSessionId = sid
+            AckOutcome.Success
+        }
+
+        assertEquals("sess-modern-no-polling-token", requestedSessionId)
+        assertEquals(AckRetryResult.Confirmed, result)
+        assertNull(storage.getPendingPairAck())
+        assertTrue(storage.isPaired())
+    }
+
+    @Test
     fun testTransientFailure408RetainsPendingAckAndRetries() = runBlocking {
         storage.savePendingPairAck("sess-trans-408", "token-trans-408")
         assertNotNull(storage.getPendingPairAck())

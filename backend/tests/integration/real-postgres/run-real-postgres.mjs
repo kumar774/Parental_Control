@@ -4,6 +4,16 @@ import { runPreflight } from './test-target-preflight.mjs';
 
 await runPreflight();
 
+console.log('[Real PostgreSQL runner] Applying database migrations to isolated test database...');
+const migrateResult = spawnSync(process.execPath, [
+  '--import', 'tsx',
+  './src/db/migrate.ts',
+], { cwd: process.cwd(), env: process.env, stdio: 'inherit' });
+if (migrateResult.error) throw migrateResult.error;
+if (migrateResult.status !== 0) {
+  throw new Error(`[Real PostgreSQL runner] Migration preflight failed with exit code ${migrateResult.status}`);
+}
+
 const testFiles = readdirSync(new URL('.', import.meta.url))
   .filter((file) => file.endsWith('.test.ts'))
   .sort()

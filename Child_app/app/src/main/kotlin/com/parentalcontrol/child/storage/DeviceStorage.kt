@@ -226,7 +226,7 @@ class DeviceStorage internal constructor(
         parentId: String,
         childName: String,
         sessionId: String,
-        pollingToken: String,
+        pollingToken: String? = null,
         refreshToken: String? = null
     ) {
         val editor = prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
@@ -237,7 +237,12 @@ class DeviceStorage internal constructor(
             .putString(KEY_STATUS, PairingStatus.PAIRED.name)
             .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
             .putString(KEY_PENDING_ACK_SESSION_ID, sessionId)
-            .putString(KEY_PENDING_ACK_POLLING_TOKEN, pollingToken)
+
+        if (!pollingToken.isNullOrBlank()) {
+            editor.putString(KEY_PENDING_ACK_POLLING_TOKEN, pollingToken)
+        } else {
+            editor.remove(KEY_PENDING_ACK_POLLING_TOKEN)
+        }
 
         if (!refreshToken.isNullOrBlank()) {
             editor.putString(KEY_REFRESH_TOKEN, refreshToken)
@@ -278,17 +283,25 @@ class DeviceStorage internal constructor(
             .apply()
     }
 
-    fun savePendingPairAck(sessionId: String, pollingToken: String) {
-        prefs.edit()
-            .putString(KEY_PENDING_ACK_SESSION_ID, sessionId)
-            .putString(KEY_PENDING_ACK_POLLING_TOKEN, pollingToken)
-            .apply()
+    fun savePendingPairAck(sessionId: String, pollingToken: String? = null) {
+        val editor = prefs.edit().putString(KEY_PENDING_ACK_SESSION_ID, sessionId)
+        if (!pollingToken.isNullOrBlank()) {
+            editor.putString(KEY_PENDING_ACK_POLLING_TOKEN, pollingToken)
+        } else {
+            editor.remove(KEY_PENDING_ACK_POLLING_TOKEN)
+        }
+        editor.apply()
     }
 
-    fun getPendingPairAck(): Pair<String, String>? {
+    fun getPendingPairAck(): Pair<String, String?>? {
         val sid = prefs.getString(KEY_PENDING_ACK_SESSION_ID, null)
         val token = prefs.getString(KEY_PENDING_ACK_POLLING_TOKEN, null)
-        return if (!sid.isNullOrBlank() && !token.isNullOrBlank()) Pair(sid, token) else null
+        return if (!sid.isNullOrBlank()) Pair(sid, token) else null
+    }
+
+    fun getPendingPairAckSessionId(): String? {
+        val sid = prefs.getString(KEY_PENDING_ACK_SESSION_ID, null)
+        return if (!sid.isNullOrBlank()) sid else null
     }
 
     fun clearPendingPairAck() {
