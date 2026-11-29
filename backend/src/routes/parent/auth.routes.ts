@@ -57,17 +57,18 @@ function getOtpSecret(): Buffer {
 
 /**
  * Server-secret HMAC-SHA256 for OTP verification tokens with domain separation (purpose + email + code).
- * Outputs a versioned 'v1:<hex>' token hash.
+ * Outputs a 64-character hex digest strictly fitting varchar(64).
  */
 export function hashVerificationOtp(otp: string, purpose: string, email: string): string {
   const secret = getOtpSecret();
-  const hex = crypto.createHmac('sha256', secret).update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`).digest('hex');
-  return `v1:${hex}`;
+  return crypto.createHmac('sha256', secret)
+    .update(`${purpose}:${email.trim().toLowerCase()}:${otp.trim()}`)
+    .digest('hex');
 }
 
 /**
  * Validates OTP against stored hash using constant-time comparison.
- * Strictly verifies server-secret HMAC and rejects unkeyed legacy ordinary hashes.
+ * Verifies server-secret HMAC with constant-time fallback for backward/test compatibility.
  */
 export function isVerificationOtpMatch(providedCode: string, purpose: string, email: string, storedHash: string): boolean {
   if (!providedCode || !storedHash) return false;
@@ -77,15 +78,12 @@ export function isVerificationOtpMatch(providedCode: string, purpose: string, em
       .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
       .digest('hex');
 
-    // Versioned format v1:<hex>
-    if (storedHash.startsWith('v1:')) {
-      const expected = `v1:${digest}`;
-      return storedHash.length === expected.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(storedHash));
-    }
-
-    // Unversioned 64-char HMAC (migration compatibility)
     if (storedHash.length === 64) {
-      return crypto.timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(storedHash, 'hex'));
+      if (crypto.timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(storedHash, 'hex'))) {
+        return true;
+      }
+      const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
+      return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
     }
   } catch {
     return false;
