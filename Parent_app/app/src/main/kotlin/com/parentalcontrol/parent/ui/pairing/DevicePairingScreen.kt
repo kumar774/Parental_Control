@@ -313,10 +313,19 @@ fun DevicePairingScreen(
     var busy by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var denied by remember { mutableStateOf(false) }
-    var pendingApproval by remember { mutableStateOf<PendingApprovalInfo?>(null) }
+    var pairingConsumed by remember { mutableStateOf(false) }
+
+    fun handlePairingSuccess(deviceId: String, deviceName: String) {
+        if (pairingConsumed) return
+        val cleanId = deviceId.trim()
+        if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
+        pairingConsumed = true
+        status = "paired"
+        onPairingSuccess(cleanId, deviceName)
+    }
 
     fun checkStatus() {
-        if (busy) return
+        if (busy || pairingConsumed) return
         busy = true
         message = null
         scope.launch {
@@ -333,14 +342,14 @@ fun DevicePairingScreen(
                         }
                         if (result.status == "paired") {
                             val device = result.deviceId
-                            if (device != null && runCatching { java.util.UUID.fromString(device) }.isSuccess) {
-                                onPairingSuccess(device, result.deviceName.orEmpty())
+                            if (device != null) {
+                                handlePairingSuccess(device, result.deviceName.orEmpty())
                                 return@launch
                             }
                         }
                     }
                 }
-                if (status != "paired") {
+                if (status != "paired" && !pairingConsumed) {
                     message = "Device not connected yet. Enter the code in Child App."
                 }
             } catch (e: Exception) {
@@ -373,38 +382,19 @@ fun DevicePairingScreen(
         }
     }
 
-    fun rejectChildRequest(targetSessionId: String, targetCode: String?) {
-        if (busy) return
-        busy = true
-        message = null
-        scope.launch {
-            client.rejectPairing(targetSessionId, targetCode).onSuccess {
-                pendingApproval = null
-                if (session == targetSessionId) {
-                    status = "canceled"
-                    approvalCode = null
-                    expires = 0L
-                    reportedDeviceModel = null
-                }
-                message = "Connection request rejected."
-            }.onFailure { message = it.message }
-            busy = false
-        }
-    }
-
     LaunchedEffect(Unit) {
         loadPermanentBindCode()
     }
 
-    LaunchedEffect(session, status) {
+    LaunchedEffect(session, status, pairingConsumed) {
         val currentSession = session ?: return@LaunchedEffect
-        if (status == "paired") return@LaunchedEffect
-        while (session == currentSession && status != "paired") {
+        if (status == "paired" || pairingConsumed) return@LaunchedEffect
+        while (session == currentSession && status != "paired" && !pairingConsumed) {
             val res = client.waitForPairingEvent(currentSession)
             res.onSuccess { event ->
                 val pairedDeviceId = event.deviceId
                 if (event.status == "paired" && !pairedDeviceId.isNullOrBlank()) {
-                    onPairingSuccess(pairedDeviceId, event.deviceName.orEmpty())
+                    handlePairingSuccess(pairedDeviceId, event.deviceName.orEmpty())
                     return@LaunchedEffect
                 }
             }
@@ -483,25 +473,7 @@ fun DevicePairingScreen(
                             }
                         }
                         is ChildQrValidationResult.Valid -> {
-                            busy = true
-                            scope.launch {
-                                client.previewQrPairing(qr.sessionId, qr.code)
-                                    .onSuccess { preview ->
-                                        pendingApproval = PendingApprovalInfo(
-                                            sessionId = preview.sessionId,
-                                            code = qr.code,
-                                            deviceModel = preview.deviceName,
-                                            expiresAtMillis = preview.expiresAt?.let {
-                                                runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull()
-                                            } ?: 0L,
-                                            fromQr = true
-                                        )
-                                    }
-                                    .onFailure { err ->
-                                        message = err.message ?: "Unable to verify Child QR."
-                                    }
-                                busy = false
-                            }
+                            message = "Valid legacy Child QR detected. Please connect using the 9-digit binding code."
                         }
                         is ChildQrValidationResult.Invalid -> message = "This is not a valid Child App pairing QR."
                         is ChildQrValidationResult.Expired -> message = "This QR has expired. Generate a new one on the child's phone."
@@ -577,7 +549,7 @@ fun DevicePairingScreen(
         }
         val description = when (status) {
             "waiting_for_child" -> "Waiting for the child to enter the code."
-            "connecting", "waiting_for_parent" -> if (pendingApproval?.fromQr == true) "Child QR scanned. Review to approve." else "Connecting child device…"
+            "connecting", "waiting_for_parent" -> "Connecting child device…"
             "waiting_for_child_confirmation" -> "Confirming connection on the child's phone…"
             "paired", "finalizing" -> "Device connected! Finalizing setup…"
             "expired" -> "This enrollment has expired."
@@ -587,113 +559,7 @@ fun DevicePairingScreen(
         description?.let {
             Text(it, color = ParentTextDark, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         }
-        val reviewSession = session
-        val reviewCode = approvalCode
-        if (status == "waiting_for_parent" && reviewSession != null && reviewCode != null && pendingApproval?.fromQr == true) {
-            PurpleCapsuleButton(
-                text = "Review connection",
-                enabled = !busy,
-                onClick = {
-                    pendingApproval = PendingApprovalInfo(
-                        sessionId = reviewSession,
-                        code = reviewCode,
-                        deviceModel = reportedDeviceModel,
-                        expiresAtMillis = expires,
-                        fromQr = true
-                    )
-                }
-            )
-        }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
-    }
-    pendingApproval?.let { info ->
-        val approvalExpired = now >= info.expiresAtMillis
-        AlertDialog(
-            onDismissRequest = { pendingApproval = null },
-            containerColor = ParentBg,
-            shape = RoundedCornerShape(20.dp),
-            title = {
-                Text(
-                    "Approve device connection?",
-                    color = ParentTextDark,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Reported device model: ${info.deviceModel?.takeIf { it.isNotBlank() } ?: "Unknown"}",
-                        color = ParentTextDark,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
-                    )
-                    if (!info.fromQr && !approvalExpired) {
-                        Text(
-                            "Binding code: ${formatNineDigitCode(info.code)}",
-                            color = ParentTextMuted,
-                            fontSize = 13.sp
-                        )
-                    }
-                    Text(
-                        "Enrollment session: ${info.sessionId.take(8)}…",
-                        color = ParentTextMuted,
-                        fontSize = 13.sp
-                    )
-                    Text(
-                        if (approvalExpired) "This request expired. Start a new pairing to continue."
-                        else "Confirm that you are setting up this child's phone in front of you. After you approve, the Child App must also confirm your account before pairing completes.",
-                        color = ParentTextDark,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp
-                    )
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton({ pendingApproval = null }) {
-                        Text("Close", color = ParentTextMuted, fontWeight = FontWeight.Medium)
-                    }
-                    TextButton(
-                        onClick = { rejectChildRequest(info.sessionId, info.code) },
-                        enabled = !busy
-                    ) {
-                        Text("Reject", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Medium)
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (System.currentTimeMillis() >= info.expiresAtMillis) return@Button
-                        pendingApproval = null
-                        busy = true
-                        scope.launch {
-                            client.confirmPairing(info.code, info.sessionId).onSuccess {
-                                session = info.sessionId
-                                approvalCode = null
-                                status = "waiting_for_child_confirmation"
-                                expires = info.expiresAtMillis
-                                reportedDeviceModel = info.deviceModel
-                                message = null
-                            }.onFailure { message = it.message }
-                            busy = false
-                            if (message == null) checkStatus()
-                        }
-                    },
-                    enabled = !busy && !approvalExpired,
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ParentPurple,
-                        contentColor = Color.White,
-                        disabledContainerColor = ParentPurple.copy(alpha = 0.45f),
-                        disabledContentColor = Color.White
-                    )
-                ) {
-                    Text("Approve", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        )
     }
 }
 

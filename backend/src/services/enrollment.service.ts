@@ -113,310 +113,6 @@ export async function issueSession(tx: Tx, parentId: string | null, deviceModel?
   return rejectEnrollment(503, 'Failed to create enrollment context', 'ENROLLMENT_UNAVAILABLE');
 }
 
-export async function getOrCreateParentPairCode(parentId: string, _regenerate?: boolean) {
-  const result = await getOrCreatePermanentBindCode(parentId);
-  return {
-    code: result.code,
-    sessionId: result.sessionId,
-    expiresAt: null,
-    expiresInSeconds: null,
-  };
-}
-
-export async function previewChildQr(parentId: string, sessionId: string, code: string) {
-  const res = await db.transaction(async tx => {
-    await authorizedParent(tx, parentId);
-    const [parent] = await tx.select({ bindingCode: parentUsers.bindingCode }).from(parentUsers).where(eq(parentUsers.id, parentId)).limit(1);
-    if (!parent || parent.bindingCode !== code) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    const [s] = await tx
-      .select()
-      .from(pairingSessions)
-      .where(eq(pairingSessions.id, sessionId))
-      .for('update');
-    if (!s || (s.parentId && s.parentId !== parentId)) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    if (isDeliveryExpired(s)) {
-      await retireExpiredUnacknowledgedSession(tx, s);
-      return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-    }
-    if (s.status === 'canceled') {
-      return { __reject: { statusCode: 409, message: 'Pairing session is closed', errorCode: 'ENROLLMENT_CANCELED' } };
-    }
-    if (s.status === 'expired') {
-      return { __reject: { statusCode: 410, message: 'Pairing code expired', errorCode: 'PAIRING_CODE_EXPIRED' } };
-    }
-    if (!s.installationId) {
-      return { __reject: { statusCode: 409, message: 'Waiting for a child device', errorCode: 'WAITING_FOR_CHILD' } };
-    }
-    return {
-      sessionId: s.id,
-      status: enrollmentStatus(s, true),
-      deviceModel: s.deviceModel ?? null,
-      expiresAt: null,
-    };
-  });
-  return unwrapTx(res);
-}
-
-export async function cancelParentEnrollment(parentId: string, sessionId: string, rejectOnly = false, code?: string) {
-  const res = await db.transaction(async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + parentId}, 0))`);
-    await authorizedParent(tx, parentId);
-    const [s] = await tx
-      .select()
-      .from(pairingSessions)
-      .where(eq(pairingSessions.id, sessionId))
-      .for('update');
-    if (!s) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    if (rejectOnly && s.parentId === null) {
-      if (code) {
-        return { status: 'dismissed' as const, rejected: false, sessionId: s.id };
-      }
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    if (s.parentId !== parentId) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    if (s.status === 'paired' && s.acknowledgedAt !== null) {
-      return { __reject: { statusCode: 409, message: 'Enrollment already completed; unpair the device instead', errorCode: 'ENROLLMENT_ALREADY_COMPLETED' } };
-    }
-    if (rejectOnly && !s.installationId) {
-      return { __reject: { statusCode: 409, message: 'No child request to reject', errorCode: 'NO_CHILD_REQUEST' } };
-    }
-    if (s.status === 'canceled') {
-      return { status: 'canceled' as const, sessionId: s.id, ...(rejectOnly ? { rejected: true } : {}) };
-    }
-    if (s.status === 'expired') {
-      return { __reject: { statusCode: 409, message: 'Enrollment has already expired', errorCode: 'ENROLLMENT_EXPIRED' } };
-    }
-    if (s.status === 'paired' && !s.acknowledgedAt) {
-      if (isDeliveryExpired(s)) {
-        await retireExpiredUnacknowledgedSession(tx, s);
-        return { __reject: { statusCode: 409, message: 'Enrollment has already expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-      }
-      await retireExpiredUnacknowledgedSession(tx, s, rejectOnly ? 'parent_rejected' : 'parent_canceled');
-      return { status: 'canceled' as const, sessionId: s.id, ...(rejectOnly ? { rejected: true } : {}) };
-    }
-    // Keep pollingToken on pending sessions so Child receives explicit 'canceled' status on next poll.
-    await tx.update(pairingSessions).set({ status: 'canceled' }).where(eq(pairingSessions.id, s.id));
-    return { status: 'canceled' as const, sessionId: s.id, ...(rejectOnly ? { rejected: true } : {}) };
-  });
-  return unwrapTx(res);
-}
-
-export async function startChild(input: z.infer<typeof enrollmentInput>, code?: string) {
-  const raw = crypto.createHmac('sha256', Buffer.from(env.ENCRYPTION_MASTER_KEY, 'hex'))
-    .update(['enrollment:v2', input.installationId, input.requestId].join('/')).digest('hex');
-  const res = await db.transaction(async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.installationId}, 0))`);
-    let [paired] = await tx.select({id:childDevices.id}).from(childDevices)
-      .where(and(eq(childDevices.installationId,input.installationId),eq(childDevices.isUnpaired,false))).limit(1);
-    let retiredExpiredSessionId: string | undefined;
-    if (paired) {
-      const [abandoned] = await tx.select().from(pairingSessions)
-        .where(and(eq(pairingSessions.childDeviceId, paired.id), eq(pairingSessions.status, 'paired'), isNull(pairingSessions.acknowledgedAt)))
-        .for('update');
-      if (abandoned && isDeliveryExpired(abandoned)) {
-        await retireExpiredUnacknowledgedSession(tx, abandoned);
-        retiredExpiredSessionId = abandoned.id;
-        paired = undefined;
-      }
-    }
-    const [prior] = await tx.select().from(pairingSessions).where(and(eq(pairingSessions.installationId,input.installationId), inArray(pairingSessions.status, ['pending', 'connecting', 'paired']))).for('update');
-    if (prior && prior.id === retiredExpiredSessionId) {
-      return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-    }
-    if (prior && isDeliveryExpired(prior)) {
-      await retireExpiredUnacknowledgedSession(tx, prior);
-      return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-    }
-    if (paired && (!prior || prior.childDeviceId !== paired.id)) {
-      return { __reject: { statusCode: 409, message: 'Installation already associated', errorCode: 'INSTALLATION_ALREADY_ASSOCIATED' } };
-    }
-    let session = prior;
-    if (prior) {
-      if (prior.installationId !== input.installationId) {
-        return { __reject: { statusCode: 409, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_UNAVAILABLE' } };
-      }
-      if (prior.status !== 'paired') {
-        assertOpen(prior);
-      }
-    } else {
-      if (code) {
-        // Resolve parent through permanent binding code
-        const [parentByCode] = await tx
-          .select()
-          .from(parentUsers)
-          .where(and(eq(parentUsers.bindingCode, code), eq(parentUsers.status, 'active')))
-          .limit(1);
-
-        if (parentByCode) {
-          [session] = await tx
-            .select()
-            .from(pairingSessions)
-            .where(
-              and(
-                eq(pairingSessions.parentId, parentByCode.id),
-                inArray(pairingSessions.status, ['pending', 'connecting'])
-              )
-            )
-            .orderBy(desc(pairingSessions.createdAt))
-            .for('update')
-            .limit(1);
-
-          if (!session) {
-            [session] = await tx.insert(pairingSessions).values({
-              parentId: parentByCode.id,
-              status: 'pending',
-            }).returning();
-          }
-        }
-
-        if (!session?.parentId || (session.installationId && session.installationId !== input.installationId)) {
-          return { __reject: { statusCode: 400, message: 'Invalid or already used binding code', errorCode: 'INVALID_BINDING_CODE' } };
-        }
-        assertOpen(session);
-        await authorizedParent(tx, session.parentId);
-      } else {
-        session = await issueSession(tx, null, input.deviceModel);
-      }
-      [session] = await tx.update(pairingSessions).set({
-        installationId: input.installationId,
-        deviceModel: input.deviceModel,
-      })
-        .where(eq(pairingSessions.id, session.id)).returning();
-    }
-    if (!session) rejectEnrollment(500,'Enrollment creation failed', 'ENROLLMENT_CREATION_FAILED');
-    const maskedParentEmail = session.parentId ? maskEmail(await authorizedParent(tx,session.parentId)) : undefined;
-    const parentCode = session.parentId ? (await tx.select({ code: parentUsers.bindingCode }).from(parentUsers).where(eq(parentUsers.id, session.parentId)).limit(1))[0]?.code : code;
-    return {
-      statusCode: 200,
-      status: enrollmentStatus(session),
-      sessionId: session.id,
-      pollingToken: raw,
-      maskedParentEmail,
-      expiresAt: null,
-      expiresInSeconds: null,
-      pairingCode: parentCode || code,
-    };
-  });
-  return unwrapTx(res);
-}
-
-async function finalizeIfApproved(tx: Tx, s: PairingSession) {
-  if (!s.parentId || !s.installationId) {
-    rejectEnrollment(409,'Incomplete enrollment', 'INCOMPLETE_ENROLLMENT');
-  }
-  await authorizedParent(tx,s.parentId);
-  const now = new Date();
-  const [device] = await tx.insert(childDevices).values({parentId:s.parentId,installationId:s.installationId,
-    childName:s.deviceModel || 'Child',deviceModel:s.deviceModel,pairedAt:now,setupStep:2,childAvatarId:1})
-    .onConflictDoNothing().returning();
-  const deviceId = device ? device.id : (await tx.select({id:childDevices.id}).from(childDevices).where(and(eq(childDevices.installationId,s.installationId),eq(childDevices.parentId,s.parentId))).limit(1))[0]?.id;
-  if (!deviceId) rejectEnrollment(409,'Installation already associated', 'INSTALLATION_ALREADY_ASSOCIATED');
-  const [updated] = await tx.update(pairingSessions).set({status:'connecting',childDeviceId:deviceId,claimedAt:now})
-    .where(eq(pairingSessions.id,s.id)).returning();
-  return updated!;
-}
-
-export async function approveParent(parentId: string, sessionId: string, code: string) {
-  const res = await db.transaction(async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + parentId}, 0))`);
-    await authorizedParent(tx,parentId);
-    const [parent] = await tx.select({ bindingCode: parentUsers.bindingCode }).from(parentUsers).where(eq(parentUsers.id, parentId)).limit(1);
-    if (!parent || parent.bindingCode !== code) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    const [s] = await tx.select().from(pairingSessions).where(eq(pairingSessions.id,sessionId)).for('update');
-    if (!s || (s.parentId && s.parentId !== parentId)) {
-      return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    }
-    if (s.status === 'paired') {
-      if (isDeliveryExpired(s)) {
-        await retireExpiredUnacknowledgedSession(tx, s);
-        return { __reject: { statusCode: 410, message: 'Pairing session expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-      }
-      return {status:enrollmentStatus(s,true),deviceId:s.childDeviceId,sessionId:s.id,deviceModel:s.deviceModel};
-    }
-    assertOpen(s);
-    if (!s.installationId) rejectEnrollment(409,'Waiting for a child device', 'WAITING_FOR_CHILD');
-    const [approved] = await tx.update(pairingSessions).set({parentId}).where(eq(pairingSessions.id,s.id)).returning();
-    const result = await finalizeIfApproved(tx,approved!);
-    return {sessionId:s.id,status:enrollmentStatus(result,true),deviceId:result.childDeviceId,deviceModel:result.deviceModel};
-  });
-  return unwrapTx(res);
-}
-
-export async function childSession(sessionId:string, _raw:string, action:'status'|'confirm'|'cancel'|'ack') {
-  const res = await db.transaction(async tx => {
-    // All checks, delivery and state changes use the same locked row.
-    let [s] = await tx.select().from(pairingSessions).where(eq(pairingSessions.id,sessionId)).for('update');
-    if (!s) return { __reject: { statusCode: 404, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_INVALID_SESSION' } };
-    if (action === 'ack' && s.acknowledgedAt && s.status === 'paired') {
-      return {statusCode:200,status:'acknowledged',deviceId:s.childDeviceId,parentId:s.parentId};
-    }
-    if (isDeliveryExpired(s)) {
-      await retireExpiredUnacknowledgedSession(tx, s);
-      if (action === 'ack') return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
-      if (action === 'cancel') return { status: 'expired' };
-      return { statusCode: 200, status: 'expired' };
-    }
-    if (s.status === 'canceled') {
-      if (action === 'status') return { statusCode: 200, status: 'canceled' };
-      if (action === 'cancel') return { status: 'canceled' };
-      return { __reject: { statusCode: 409, message: 'Pairing session is closed', errorCode: 'ENROLLMENT_CANCELED' } };
-    }
-    if (s.status === 'expired') {
-      if (action === 'status') return { statusCode: 200, status: 'expired' };
-      if (action === 'cancel') return { status: 'expired' };
-      return { __reject: { statusCode: 410, message: 'Pairing code expired', errorCode: 'PAIRING_CODE_EXPIRED' } };
-    }
-    if (action === 'cancel') {
-      assertOpen(s);
-      await tx.update(pairingSessions).set({status:'canceled'}).where(eq(pairingSessions.id,s.id));
-      return {status:'canceled'};
-    }
-    if (s.status === 'pending' && action === 'confirm') {
-      assertOpen(s);
-      if (!s.parentId) rejectEnrollment(409,'Waiting for parent', 'WAITING_FOR_PARENT');
-      await authorizedParent(tx,s.parentId);
-      const [confirmed] = await tx.update(pairingSessions).set({status:'connecting'}).where(eq(pairingSessions.id,s.id)).returning();
-      s = await finalizeIfApproved(tx,confirmed!);
-    }
-    if (s.status !== 'paired') {
-      if (action === 'ack') rejectEnrollment(409,'Credentials have not been delivered', 'CREDENTIALS_NOT_DELIVERED');
-      const status = enrollmentStatus(s);
-      const email = s.parentId && s.status === 'pending' && status !== 'expired' ? await authorizedParent(tx,s.parentId) : null;
-      return {statusCode:200,status,maskedParentEmail:email ? maskEmail(email) : undefined,childConfirmed:true};
-    }
-    if (!s.childDeviceId || !s.parentId || !s.claimedAt) rejectEnrollment(409,'Enrollment unavailable', 'ENROLLMENT_UNAVAILABLE');
-    const [device] = await tx.select().from(childDevices).where(and(eq(childDevices.id,s.childDeviceId),
-      eq(childDevices.parentId,s.parentId),eq(childDevices.isUnpaired,false))).limit(1);
-    if (!device) rejectEnrollment(409,'Enrollment unavailable', 'ASSOCIATION_REVOKED');
-    await authorizedParent(tx,s.parentId);
-    if (action === 'ack') {
-      const ackNow = new Date();
-      await tx.update(pairingSessions).set({acknowledgedAt:ackNow})
-        .where(eq(pairingSessions.id,s.id));
-      await tx.update(childDevices).set({bindingCompletedAt:ackNow}).where(eq(childDevices.id,s.childDeviceId));
-      pairingEventBus.emit(`paired:${s.id}`, { deviceId: s.childDeviceId, childName: device.childName || device.deviceModel });
-      return {statusCode:200,status:'acknowledged',deviceId:s.childDeviceId,parentId:s.parentId};
-    }
-    const jti = crypto.randomUUID();
-    const credentials = {deviceToken:jwt.sign({deviceId:device.id,parentId:s.parentId,role:'child',jti},env.JWT_ACCESS_SECRET,{expiresIn:'1h'}),
-      refreshToken:crypto.randomBytes(32).toString('hex')};
-    await tx.insert(childDeviceTokens).values({deviceId:device.id,parentId:s.parentId,currentJti:jti,
-      refreshTokenHash:sha256(credentials.refreshToken),expiresAt:new Date(Date.now()+30*deliveryWindow)});
-    return {statusCode:200,status:'paired',deviceId:device.id,parentId:s.parentId,deviceModel:device.deviceModel,childName:device.childName,...credentials};
-  });
-  return unwrapTx(res);
-}
-
 export async function ackChildWithDeviceAuth(deviceId: string, parentId: string, sessionId: string) {
   let emittedSessionId: string | null = null;
   const res = await db.transaction(async tx => {
@@ -713,6 +409,9 @@ export async function bindDeviceByHardware(params: {
         .set({
           parentId: parent.id,
           isUnpaired: false,
+          unpairedAt: null,
+          bindingCompletedAt: null,
+          setupStep: 2,
           deviceModel: model || existingDevice.deviceModel || 'Android Device',
           androidDeviceId: cleanSn,
           installationId,
@@ -740,26 +439,11 @@ export async function bindDeviceByHardware(params: {
       deviceId = inserted.id;
     }
 
-    // Revoke old tokens and issue fresh credentials
+    // Revoke old tokens
     await tx
       .update(childDeviceTokens)
       .set({ isRevoked: true, revokedAt: now, revocationReason: 'hardware_rebound' })
       .where(and(eq(childDeviceTokens.deviceId, deviceId), eq(childDeviceTokens.isRevoked, false)));
-
-    const jti = crypto.randomUUID();
-    const deviceToken = jwt.sign(
-      { deviceId, parentId: parent.id, role: 'child', jti },
-      env.JWT_ACCESS_SECRET,
-      { expiresIn: '1h' }
-    );
-    const refreshToken = crypto.randomBytes(32).toString('hex');
-    await tx.insert(childDeviceTokens).values({
-      deviceId,
-      parentId: parent.id,
-      currentJti: jti,
-      refreshTokenHash: sha256(refreshToken),
-      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-    });
 
     const deviceDisplayName = model || brand ? `${brand || ''} ${model || ''}`.trim() : 'Android Device';
     let activeSessionId = activeSession?.id;
@@ -798,8 +482,6 @@ export async function bindDeviceByHardware(params: {
         deviceId,
         sessionId: activeSessionId,
         parentId: parent.id,
-        deviceToken,
-        refreshToken,
       },
     };
   });
@@ -912,6 +594,9 @@ export async function activateByChildCdkey(params: {
         .set({
           parentId: parent!.id,
           isUnpaired: false,
+          unpairedAt: null,
+          bindingCompletedAt: null,
+          setupStep: 2,
           deviceModel: model || existingDevice.deviceModel || 'Android Device',
           androidDeviceId: cleanSn,
           installationId,

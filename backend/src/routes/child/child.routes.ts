@@ -8,7 +8,7 @@ import { childDevices, pairingSessions, childDeviceTokens, parentUsers } from '.
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
-import { enrollmentInput, bindingCode, startChild, childSession, ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey } from '../../services/enrollment.service';
+import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey } from '../../services/enrollment.service';
 
 const childPairSessionRateLimiter = createParentRateLimiter({
   windowSeconds: 3600,
@@ -37,17 +37,6 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       ...(err.errorCode ? { code: err.errorCode } : {}),
       message: err.message || 'Child enrollment request failed',
     });
-  });
-  app.post('/pair-session', { preHandler: [childPairSessionRateLimiter] }, async (request, reply) => {
-    const input = enrollmentInput.safeParse(request.body);
-    if (!input.success) return reply.code(400).send({message:'Valid installation and current consent required'});
-    return startChild(input.data);
-  });
-
-  app.post('/pair', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
-    const input = enrollmentInput.extend({pairingCode:bindingCode}).safeParse(request.body);
-    if (!input.success) return reply.code(400).send({message:'Valid pairing code, installation and consent required'});
-    return startChild(input.data,input.data.pairingCode);
   });
 
   app.post('/device/restore-binding', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
@@ -149,20 +138,6 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
   app.post('/device-users/signin', { preHandler: [childPairStatusRateLimiter] }, handleChildSignin);
   app.post('/device/probe-hardware', { preHandler: [childPairStatusRateLimiter] }, handleChildSignin);
-
-  for (const action of ['status','confirm','cancel','ack'] as const) {
-    app.route<{Params:{sessionId:string}}>({
-      method: action === 'status' ? 'GET' : 'POST',
-      url: '/pair-' + action + '/:sessionId',
-      preHandler: action === 'status' ? [childPairStatusRateLimiter] : [childPairSessionRateLimiter],
-      handler: async (request, reply) => {
-        const token = request.headers['x-polling-token'];
-        if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return reply.code(401).send({message:'Invalid pairing credential'});
-        if (!z.string().uuid().safeParse(request.params.sessionId).success) return reply.code(400).send({message:'Invalid session'});
-        return childSession(request.params.sessionId,token,action);
-      },
-    });
-  }
 
   // Durable child credentials can prove receipt even if the short-lived
   // polling capability expired or was retired by an upgrade.

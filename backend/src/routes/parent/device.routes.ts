@@ -1,19 +1,14 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { eq, and, or, gt, isNull, isNotNull, count, sql, desc } from 'drizzle-orm';
+import { eq, and, or, gt, inArray, isNull, isNotNull, count, sql, desc } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  approveParent,
-  bindingCode,
-  cancelParentEnrollment,
   consentFor,
   deliveryWindow,
   enrollmentStatus,
-  getOrCreateParentPairCode,
   getOrCreatePermanentBindCode,
   bindDeviceByHardware,
   pairingEventBus,
   isDeliveryExpired,
-  previewChildQr,
   retireExpiredUnacknowledgedSession,
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
@@ -125,17 +120,6 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     });
   });
 
-  app.post('/pair-code', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parentId = request.parentUser!.id;
-    const rawBody = request.body ?? {};
-    if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
-      return reply.code(400).send({ message: 'Invalid pair-code request' });
-    }
-    const body = z.object({ regenerate: z.boolean().optional() }).safeParse(rawBody);
-    if (!body.success) return reply.code(400).send({ message: 'Invalid pair-code request' });
-    return getOrCreateParentPairCode(parentId, body.data.regenerate === true);
-  });
-
   app.get('/guards/bind-code', { preHandler: [requireParentAuth] }, async (request) => {
     const parentId = request.parentUser!.id;
     const { code, sessionId } = await getOrCreatePermanentBindCode(parentId);
@@ -240,24 +224,6 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
   app.post('/guards/active', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
   app.post('/bind-hardware', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
 
-  app.post('/qr-preview', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid(), code: bindingCode }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session or code' });
-    return previewChildQr(request.parentUser!.id, parsed.data.sessionId, parsed.data.code);
-  });
-
-  app.post('/pair-cancel', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid() }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session' });
-    return cancelParentEnrollment(request.parentUser!.id, parsed.data.sessionId, false);
-  });
-
-  app.post('/pair-reject', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid(), code: bindingCode.optional() }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session' });
-    return cancelParentEnrollment(request.parentUser!.id, parsed.data.sessionId, true, parsed.data.code);
-  });
-
   app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth,parentPairStatusRateLimiter]},async (request,reply) => {
     if (!z.string().uuid().safeParse(request.params.sessionId).success) return reply.code(400).send({message:'Invalid session'});
     return db.transaction(async tx => {
@@ -278,21 +244,13 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     });
   });
 
-  app.post('/pair-confirm',{preHandler:[requireParentAuth,approvalLimiter]},async (request,reply) => {
-    const parsed = z.object({sessionId:z.string().uuid(),code:bindingCode}).safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({message:'Invalid session or code'});
-    return approveParent(request.parentUser!.id,parsed.data.sessionId,parsed.data.code);
-  });
-
   app.get('/onboarding',{preHandler:[requireParentAuth]},async request => {
     const parentId = request.parentUser!.id;
     const [consent] = await db.select({id:parentConsents.id}).from(parentConsents).where(consentFor(parentId)).limit(1);
     const [parent] = await db.select({bindingCode:parentUsers.bindingCode}).from(parentUsers).where(eq(parentUsers.id,parentId)).limit(1);
-    const [s] = await db.select().from(pairingSessions).where(and(eq(pairingSessions.parentId,parentId),or(
-      eq(pairingSessions.status,'pending'),
-      and(eq(pairingSessions.status,'paired'),isNull(pairingSessions.acknowledgedAt),gt(pairingSessions.claimedAt,new Date(Date.now()-deliveryWindow)),
-          sql`${pairingSessions.installationId} IS NOT NULL`))))
-      .orderBy(sql`CASE WHEN ${pairingSessions.status} = 'paired' THEN 0 WHEN ${pairingSessions.installationId} IS NOT NULL THEN 1 ELSE 2 END`,desc(pairingSessions.createdAt)).limit(1);
+    const [s] = await db.select().from(pairingSessions).where(and(eq(pairingSessions.parentId,parentId),
+      inArray(pairingSessions.status, ['pending', 'connecting'])))
+      .orderBy(desc(pairingSessions.createdAt)).limit(1);
     return {
       consentAccepted: Boolean(consent),
       pendingSessionId: s?.id ?? null,
