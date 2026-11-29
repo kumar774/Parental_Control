@@ -73,7 +73,7 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
     env.MOBILE_DOWNLOAD_ORIGINS = 'https://distribution.example.test';
     try {
       const policy = {
-        registrationEnabled: false, googleAuthEnabled: false, pairingCodeExpirySeconds: 180,
+        registrationEnabled: false, googleAuthEnabled: false,
         parentAppDownloadUrl: 'https://distribution.example.test/parent.apk',
         childAppDownloadUrl: 'https://distribution.example.test/child.apk',
       };
@@ -84,7 +84,6 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
         assert.equal(config[key], policy[key]);
       }
       assert.equal('updatedBy' in config, false);
-      assert.equal((await db.select().from(systemAppSettings).where(eq(systemAppSettings.id, 'default')))[0]?.pairingCodeExpirySeconds, 180);
       const audit = await db.select().from(adminControlAuditLogs).where(eq(adminControlAuditLogs.action, 'APP_SETTINGS_UPDATE'));
       assert.ok(audit.some(entry => entry.adminId === adminId));
       const invalid = await readyApp!.inject({ method: 'PUT', url: endpoint, headers: authHeaders,
@@ -100,7 +99,7 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
       env.MOBILE_DOWNLOAD_ORIGINS = originalOrigins;
       await db.update(systemAppSettings).set({
         registrationEnabled: saved.registrationEnabled, googleAuthEnabled: saved.googleAuthEnabled,
-        pairingCodeExpirySeconds: saved.pairingCodeExpirySeconds, parentAppDownloadUrl: saved.parentAppDownloadUrl,
+        parentAppDownloadUrl: saved.parentAppDownloadUrl,
         childAppDownloadUrl: saved.childAppDownloadUrl, updatedBy: saved.updatedBy, updatedAt: new Date(saved.updatedAt),
       }).where(eq(systemAppSettings.id, 'default'));
     }

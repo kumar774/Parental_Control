@@ -14,7 +14,6 @@ const appSettingsConfigSchema = z.object({
   parentAppDownloadUrl: z.string().trim().url().nullable().optional(),
   childAppLatestVersion: z.string().trim().min(1).optional(),
   childAppMinVersion: z.string().trim().min(1).optional(),
-  pairingCodeExpirySeconds: z.number().int().min(30).max(86400).optional(),
 });
 
 const smtpConfigSchema = z.object({

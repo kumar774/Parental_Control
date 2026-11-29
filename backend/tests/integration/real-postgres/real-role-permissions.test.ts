@@ -320,9 +320,9 @@ describe('Category D: Genuine Role-Based Privilege & Least-Privilege Verificatio
       // 1. INSERT
       const insRes = await adminConn.pool.query(
         `INSERT INTO public.parent_refresh_tokens (
-          id, parent_id, token_hash, family_card_no, expires_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days', NOW(), NOW()) RETURNING id`,
-        [tokenId, testParentId, tokenHash, 'FAM-TEST-01']
+          id, parent_id, token_hash, expires_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, NOW() + INTERVAL '30 days', NOW(), NOW()) RETURNING id`,
+        [tokenId, testParentId, tokenHash]
       );
       assert.equal(insRes.rows[0].id, tokenId);
 

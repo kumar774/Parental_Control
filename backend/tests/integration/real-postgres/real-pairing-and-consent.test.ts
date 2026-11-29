@@ -17,7 +17,7 @@ import {
   childDevices,
   childDeviceTokens,
 } from '../../../src/db/schema/parental-control';
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and, sql, inArray } from 'drizzle-orm';
 import { setGoogleTokenVerifierForTest } from '../../../src/services/google-auth.service';
 import { resetAppSettingsForTest } from '../../../src/services/app-settings.service';
 import { retireExpiredUnacknowledgedSession } from '../../../src/services/enrollment.service';
@@ -77,6 +77,17 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
 
   beforeEach(async () => {
     await conn.db.execute(sql`DELETE FROM parent_rate_limits`);
+    if (testParentId) {
+      await conn.db
+        .update(pairingSessions)
+        .set({ status: 'canceled' })
+        .where(
+          and(
+            eq(pairingSessions.parentId, testParentId),
+            inArray(pairingSessions.status, ['pending', 'connecting'])
+          )
+        );
+    }
   });
 
   async function pairChildWithGuard(code: string, sn: string, deviceName = 'Test Child Phone') {
@@ -191,7 +202,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     // Step 1: Initial Google token submission returns requiresProfileCompletion
     const step1Res = await app.inject({
       method: 'POST',
-      url: '/api/v1/parent/auth/google',
+      url: '/api/v1/auth/google',
       payload: { idToken: 'valid-google-token-mock' },
     });
     assert.equal(step1Res.statusCode, 200);
@@ -202,7 +213,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     // Step 2: Complete profile with fullName and password
     const step2Res = await app.inject({
       method: 'POST',
-      url: '/api/v1/parent/auth/google/complete-profile',
+      url: '/api/v1/auth/google/complete-profile',
       payload: {
         completionToken: step1Json.completionToken,
         fullName: 'RealPG Google Parent',
@@ -309,6 +320,17 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       .from(childDevices)
       .where(and(eq(childDevices.parentId, testParentId), eq(childDevices.androidDeviceId, sn)));
     assert.equal(devices.length, 1, 'Exactly one child_devices row must be created');
+
+    // Clean up any dangling connecting session from concurrency test
+    await conn.db
+      .update(pairingSessions)
+      .set({ status: 'canceled' })
+      .where(
+        and(
+          eq(pairingSessions.parentId, testParentId),
+          inArray(pairingSessions.status, ['pending', 'connecting'])
+        )
+      );
   });
 
   it('6. Device Token Lifecycle: heartbeat, refresh token rotation, and replay detection', async () => {

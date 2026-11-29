@@ -1201,6 +1201,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
       batteryPct: 88,
       isCharging: true,
       lastSeenAt: new Date(),
+      bindingCompletedAt: new Date(),
     });
 
     // 16a. Parent logs in via FastifyRestClient login endpoint

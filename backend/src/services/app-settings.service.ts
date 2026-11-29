@@ -27,7 +27,6 @@ export interface PublicAppSettings {
   parentAppDownloadUrl: string | null;
   childAppLatestVersion: string;
   childAppMinVersion: string;
-  pairingCodeExpirySeconds?: number;
 }
 
 export const DEFAULT_APP_SETTINGS: PublicAppSettings = {
