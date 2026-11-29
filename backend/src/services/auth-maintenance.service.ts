@@ -60,7 +60,9 @@ export async function pruneExpiredRateLimits(
         break; // All eligible expired records in this window have been processed
       }
     } catch (err: any) {
-      console.error('[AuthMaintenance] Error pruning rate limits batch:', err.message);
+      if (err.code !== '42P01' && !err.message?.includes('does not exist')) {
+        console.error('[AuthMaintenance] Error pruning rate limits batch:', err.message);
+      }
       break;
     }
   }
@@ -110,7 +112,9 @@ export async function pruneExpiredRefreshTokens(
         break;
       }
     } catch (err: any) {
-      console.error('[AuthMaintenance] Error pruning refresh tokens batch:', err.message);
+      if (err.code !== '42P01' && !err.message?.includes('does not exist')) {
+        console.error('[AuthMaintenance] Error pruning refresh tokens batch:', err.message);
+      }
       break;
     }
   }
@@ -163,7 +167,9 @@ export async function pruneExpiredVerificationTokens(
         break;
       }
     } catch (err: any) {
-      console.error('[AuthMaintenance] Error pruning verification tokens batch:', err.message);
+      if (err.code !== '42P01' && !err.message?.includes('does not exist')) {
+        console.error('[AuthMaintenance] Error pruning verification tokens batch:', err.message);
+      }
       break;
     }
   }
