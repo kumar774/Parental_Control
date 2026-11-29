@@ -291,6 +291,22 @@ internal fun visibleManualBindingCode(
     (status == "waiting_for_child" || status == "pending" || status == "") && it.matches(Regex("[0-9]{9}"))
 }
 
+internal fun processPairingCompletion(
+    targetSessionId: String,
+    deviceId: String,
+    deviceName: String,
+    currentSessionId: String?,
+    isConsumed: Boolean,
+    onSuccess: (cleanDeviceId: String, deviceName: String) -> Unit
+): Boolean {
+    if (isConsumed) return false
+    if (currentSessionId.isNullOrBlank() || targetSessionId.isBlank() || targetSessionId != currentSessionId) return false
+    val cleanId = deviceId.trim()
+    if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return false
+    onSuccess(cleanId, deviceName)
+    return true
+}
+
 @Composable
 fun DevicePairingScreen(
     onNavigateBack: () -> Unit,
@@ -316,14 +332,18 @@ fun DevicePairingScreen(
     var pairingConsumed by remember { mutableStateOf(false) }
 
     fun handlePairingSuccess(targetSessionId: String, deviceId: String, deviceName: String) {
-        if (pairingConsumed) return
-        val current = session
-        if (current.isNullOrBlank() || targetSessionId.isBlank() || targetSessionId != current) return
-        val cleanId = deviceId.trim()
-        if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
-        pairingConsumed = true
-        status = "paired"
-        onPairingSuccess(cleanId, deviceName)
+        val completed = processPairingCompletion(
+            targetSessionId = targetSessionId,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            currentSessionId = session,
+            isConsumed = pairingConsumed,
+            onSuccess = { cleanId, name ->
+                pairingConsumed = true
+                status = "paired"
+                onPairingSuccess(cleanId, name)
+            }
+        )
     }
 
     fun checkStatus() {

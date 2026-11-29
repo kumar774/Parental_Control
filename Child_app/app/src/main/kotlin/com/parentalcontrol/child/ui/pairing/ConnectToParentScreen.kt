@@ -71,6 +71,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     }
     fun start(parentCode: String?) {
         if (busy) return
+        if (storage.getPendingPairAck() != null) {
+            message = "Connection awaiting confirmation. Retrying in background..."
+            return
+        }
         val currentCode = parentCode?.trim().orEmpty()
         if (currentCode.length != 9) return
         busy = true
@@ -97,6 +101,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
 
     fun confirmBinding() {
         if (busy) return
+        if (storage.getPendingPairAck() != null) {
+            message = "Connection awaiting confirmation. Retrying in background..."
+            return
+        }
         val currentCode = code.trim()
         if (currentCode.length != 9) return
         busy = true
@@ -110,7 +118,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     !result.parentId.isNullOrBlank() &&
                     !result.deviceToken.isNullOrBlank() &&
                     !result.refreshToken.isNullOrBlank() &&
-                    !result.sessionId.isNullOrBlank()
+                    !result.sessionId.isNullOrBlank() &&
+                    runCatching { java.util.UUID.fromString(result.deviceId) }.isSuccess &&
+                    runCatching { java.util.UUID.fromString(result.parentId) }.isSuccess &&
+                    runCatching { java.util.UUID.fromString(result.sessionId) }.isSuccess
 
                 if (isValidNewEnrollment) {
                     showConfirmDialog = false
@@ -155,7 +166,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                             !restore.deviceId.isNullOrBlank() &&
                             !restore.parentId.isNullOrBlank() &&
                             !restore.deviceToken.isNullOrBlank() &&
-                            !restore.refreshToken.isNullOrBlank()
+                            !restore.refreshToken.isNullOrBlank() &&
+                            runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
+                            runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
+                            (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
                         if (isRestoreValid) {
                             storage.acceptPolicy()
@@ -262,7 +276,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         !restore.deviceId.isNullOrBlank() &&
                         !restore.parentId.isNullOrBlank() &&
                         !restore.deviceToken.isNullOrBlank() &&
-                        !restore.refreshToken.isNullOrBlank()
+                        !restore.refreshToken.isNullOrBlank() &&
+                        runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
+                        runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
+                        (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
                     if (isRestoreValid) {
                         storage.acceptPolicy()

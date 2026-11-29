@@ -276,6 +276,7 @@ export async function getOrCreatePermanentBindCode(parentId: string): Promise<{ 
       .where(and(eq(parentUsers.id, parentId), eq(parentUsers.status, 'active')))
       .limit(1);
     if (!parent) rejectEnrollment(404, 'Guardian account not found', 'GUARDIAN_NOT_FOUND');
+    await authorizedParent(tx, parentId);
 
     let bindingCode = parent.bindingCode;
     if (!bindingCode) {
@@ -546,6 +547,7 @@ export async function activateByChildCdkey(params: {
     if (!parent) {
       rejectEnrollment(404, 'Invalid pairing code', 'INVALID_PAIRING_CODE');
     }
+    await authorizedParent(tx, parent!.id);
 
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + parent!.id}, 0))`);
 
@@ -566,14 +568,24 @@ export async function activateByChildCdkey(params: {
       )
       .limit(1);
 
-    let isReinstallRecovery = false;
     if (existingDevice) {
       if (existingDevice.parentId !== parent!.id && !existingDevice.isUnpaired) {
         rejectEnrollment(409, 'Device is already bound to another parent account', 'DEVICE_ALREADY_BOUND');
       }
       if (existingDevice.parentId === parent!.id && !existingDevice.isUnpaired && existingDevice.bindingCompletedAt !== null) {
-        // Legitimate authorized reinstall recovery: the child proves possession of the parent's secret 9-digit binding code.
-        isReinstallRecovery = true;
+        return {
+          code: 200,
+          message: 'Device already connected',
+          data: {
+            isBound: true,
+            isAlreadyBound: true,
+            alreadyConnected: true,
+            deviceId: existingDevice.id,
+            sessionId: null,
+            parentId: parent!.id,
+            parentName: parent!.fullName || maskEmail(parent!.email),
+          },
+        };
       }
     }
 
@@ -683,7 +695,7 @@ export async function activateByChildCdkey(params: {
       .set({
         isRevoked: true,
         revokedAt: now,
-        revocationReason: isReinstallRecovery ? 'authorized_reinstall_recovery' : 'cdkey_activated',
+        revocationReason: 'cdkey_activated',
       })
       .where(and(eq(childDeviceTokens.deviceId, deviceId), eq(childDeviceTokens.isRevoked, false)));
 

@@ -75,7 +75,36 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     if (splash) {
                         val client = com.parentalcontrol.child.network.ChildRestClient.instance
-                        if (storage.isPairingFinalized()) {
+                        if (storage.getPendingPairAck() != null) {
+                            // Stage 1: If pending ACK exists from a previous or interrupted flow, immediately resume authenticated ACK retry
+                            when (val ackResult = PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
+                                is AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                                    if (storage.isPairingFinalized()) {
+                                        storage.setupStage = SetupStage.STARTED
+                                        paired = true
+                                        setupStage = SetupStage.STARTED
+                                        step = 2
+                                        repairMessage = null
+                                    }
+                                }
+                                is AckRetryResult.TransientPending -> {
+                                    pendingAck = true
+                                    paired = false
+                                    setupStage = SetupStage.NOT_STARTED
+                                    ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
+                                    repairMessage = null
+                                }
+                                is AckRetryResult.TerminalFailure -> {
+                                    storage.clearPairingSession()
+                                    storage.markPairingRequiresRepair()
+                                    paired = false
+                                    setupStage = SetupStage.NOT_STARTED
+                                    repairMessage = ackResult.message
+                                    step = if (storage.hasConsent) 2 else 0
+                                }
+                            }
+                        } else if (storage.isPairingFinalized()) {
+                            // Stage 2: Finalized pairing exists, verify association with guardian
                             runCatching {
                                 val outcome = client.verifyAssociation(storage)
                                 if (outcome is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid) {
@@ -87,8 +116,8 @@ class MainActivity : ComponentActivity() {
                                     repairMessage = "Device was unpaired or removed by guardian."
                                 }
                             }
-                        }
-                        if (!storage.isPairingFinalized()) {
+                        } else {
+                            // Stage 3: Unpaired / unfinalized device, attempt binding recovery only when no pending ACK
                             val hid = storage.getHardwareId()
                             runCatching {
                                 val restore = client.restoreBinding(hid)

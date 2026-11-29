@@ -392,82 +392,84 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
     const parsed = childUnpairSchema.safeParse(request.body || {});
     const bodyRefreshToken = parsed.success ? parsed.data.refreshToken : undefined;
-
-    let targetDeviceId: string | null = null;
-
-    // 1. Try Bearer access token authentication
     const authHeader = request.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.substring(7);
-      try {
-        const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ChildDeviceJwtPayload;
-        if (decoded?.deviceId && decoded?.role === 'child' && decoded?.jti) {
-          // Verify current token is active and not revoked
-          const [tokenRecord] = await db
-            .select()
-            .from(childDeviceTokens)
-            .where(
-              and(
-                eq(childDeviceTokens.deviceId, decoded.deviceId),
-                eq(childDeviceTokens.currentJti, decoded.jti),
-                eq(childDeviceTokens.isRevoked, false)
-              )
-            )
-            .limit(1);
-
-          if (tokenRecord) {
-            targetDeviceId = decoded.deviceId;
-          }
-        }
-      } catch (_e) {
-        // Access token expired or invalid; fallback to refresh token if provided
-      }
-    }
-
-    // 2. If not authenticated via access token, try refresh token authentication
-    if (!targetDeviceId && bodyRefreshToken) {
-      const tokenHash = crypto.createHash('sha256').update(bodyRefreshToken).digest('hex');
-      const [tokenRecord] = await db
-        .select()
-        .from(childDeviceTokens)
-        .where(
-          and(
-            eq(childDeviceTokens.refreshTokenHash, tokenHash),
-            sql`${childDeviceTokens.expiresAt} > NOW()`
-          )
-        )
-        .limit(1);
-
-      if (tokenRecord) {
-        if (!tokenRecord.isRevoked) {
-          targetDeviceId = tokenRecord.deviceId;
-        } else if (tokenRecord.revocationReason === 'child_unpair') {
-          // Idempotent retry: only accept if the device is currently in the unpaired state
-          const [devCheck] = await db
-            .select({ isUnpaired: childDevices.isUnpaired })
-            .from(childDevices)
-            .where(eq(childDevices.id, tokenRecord.deviceId))
-            .limit(1);
-          if (devCheck?.isUnpaired) {
-            targetDeviceId = tokenRecord.deviceId;
-          }
-        }
-      }
-    }
-
-    if (!targetDeviceId) {
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Authentication required to unpair device (valid access token or refresh token required)',
-      });
-    }
 
     return db.transaction(async (tx) => {
+      let targetDeviceId: string | null = null;
+
+      // 1. Try Bearer access token authentication with row lock
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const token = authHeader.substring(7);
+        try {
+          const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ChildDeviceJwtPayload;
+          if (decoded?.deviceId && decoded?.role === 'child' && decoded?.jti) {
+            // Verify current token inside transaction with row lock
+            const [tokenRecord] = await tx
+              .select()
+              .from(childDeviceTokens)
+              .where(
+                and(
+                  eq(childDeviceTokens.deviceId, decoded.deviceId),
+                  eq(childDeviceTokens.currentJti, decoded.jti),
+                  eq(childDeviceTokens.isRevoked, false)
+                )
+              )
+              .for('update')
+              .limit(1);
+
+            if (tokenRecord) {
+              targetDeviceId = decoded.deviceId;
+            }
+          }
+        } catch (_e) {
+          // Access token expired or invalid; fallback to refresh token if provided
+        }
+      }
+
+      // 2. If not authenticated via access token, try refresh token authentication inside transaction with row lock
+      if (!targetDeviceId && bodyRefreshToken) {
+        const tokenHash = crypto.createHash('sha256').update(bodyRefreshToken).digest('hex');
+        const [tokenRecord] = await tx
+          .select()
+          .from(childDeviceTokens)
+          .where(
+            and(
+              eq(childDeviceTokens.refreshTokenHash, tokenHash),
+              sql`${childDeviceTokens.expiresAt} > NOW()`
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (tokenRecord) {
+          if (!tokenRecord.isRevoked) {
+            targetDeviceId = tokenRecord.deviceId;
+          } else if (tokenRecord.revocationReason === 'child_unpair') {
+            // Idempotent retry: only accept if the device is currently in the unpaired state
+            const [devCheck] = await tx
+              .select({ isUnpaired: childDevices.isUnpaired })
+              .from(childDevices)
+              .where(eq(childDevices.id, tokenRecord.deviceId))
+              .limit(1);
+            if (devCheck?.isUnpaired) {
+              targetDeviceId = tokenRecord.deviceId;
+            }
+          }
+        }
+      }
+
+      if (!targetDeviceId) {
+        return reply.status(401).send({
+          statusCode: 401,
+          error: 'Unauthorized',
+          message: 'Authentication required to unpair device (valid access token or refresh token required)',
+        });
+      }
+
       const [device] = await tx
         .select()
         .from(childDevices)
-        .where(eq(childDevices.id, targetDeviceId!))
+        .where(eq(childDevices.id, targetDeviceId))
         .for('update')
         .limit(1);
 

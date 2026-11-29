@@ -4,6 +4,7 @@ import com.parentalcontrol.parent.ui.pairing.ChildQrValidationResult
 import com.parentalcontrol.parent.ui.pairing.extractPairingCode
 import com.parentalcontrol.parent.ui.pairing.formatNineDigitCode
 import com.parentalcontrol.parent.ui.pairing.parseChildQrContract
+import com.parentalcontrol.parent.ui.pairing.processPairingCompletion
 import com.parentalcontrol.parent.ui.pairing.visibleManualBindingCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -177,13 +178,18 @@ class DevicePairingContractTest {
         val activeSession = "active-session-uuid-1111"
 
         fun testHandler(targetSessionId: String, deviceId: String) {
-            if (pairingConsumed) return
-            if (activeSession.isBlank() || targetSessionId.isBlank() || targetSessionId != activeSession) return
-            val cleanId = deviceId.trim()
-            if (runCatching { java.util.UUID.fromString(cleanId) }.isFailure) return
-            pairingConsumed = true
-            navigationFiredCount++
-            receivedDeviceId = cleanId
+            val success = processPairingCompletion(
+                targetSessionId = targetSessionId,
+                deviceId = deviceId,
+                deviceName = "Child Device",
+                currentSessionId = activeSession,
+                isConsumed = pairingConsumed,
+                onSuccess = { cleanId, _ ->
+                    pairingConsumed = true
+                    navigationFiredCount++
+                    receivedDeviceId = cleanId
+                }
+            )
         }
 
         // 1. Mismatched session ID: rejected
