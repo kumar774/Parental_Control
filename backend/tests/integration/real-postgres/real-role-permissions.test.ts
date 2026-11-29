@@ -310,7 +310,7 @@ describe('Category D: Genuine Role-Based Privilege & Least-Privilege Verificatio
       // First insert a test parent user via superConn to satisfy FK
       const testParentId = crypto.randomUUID();
       await superConn.pool.query(
-        `INSERT INTO public.users (id, email, password_hash, status) VALUES ($1, $2, $3, 'active')`,
+        `INSERT INTO public.users (id, email, password_hash, status, binding_code) VALUES ($1, $2, $3, 'active', '123456789')`,
         [testParentId, `role-test-parent-${Date.now()}@test.local`, 'dummyhash']
       );
 

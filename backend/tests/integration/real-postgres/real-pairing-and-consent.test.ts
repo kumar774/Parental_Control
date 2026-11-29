@@ -84,7 +84,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const activeRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/systems/active',
-      payload: { code, sn, model: deviceName },
+      payload: { cdkey: code, code, sn, model: deviceName },
     });
     assert.equal(activeRes.statusCode, 200, activeRes.body);
 
@@ -108,19 +108,24 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const signinJson = JSON.parse(signinRes.body);
 
     // 4. Child ACKs setup
+    const sessionId = guardJson.data?.sessionId || guardJson.sessionId;
+    const deviceId = signinJson.data?.UserId || signinJson.deviceId;
+    const deviceToken = signinJson.data?.UserToken || signinJson.deviceToken;
+    const refreshToken = signinJson.data?.RefreshToken || signinJson.refreshToken;
+
     const ackRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/setup/ack',
-      headers: { authorization: `Bearer ${signinJson.accessToken}` },
-      payload: { sessionId: guardJson.sessionId },
+      headers: { authorization: `Bearer ${deviceToken}` },
+      payload: { sessionId },
     });
     assert.equal(ackRes.statusCode, 200, ackRes.body);
 
     return {
-      deviceId: signinJson.deviceId,
-      sessionId: guardJson.sessionId,
-      deviceToken: signinJson.accessToken,
-      refreshToken: signinJson.refreshToken,
+      deviceId,
+      sessionId,
+      deviceToken,
+      refreshToken,
     };
   }
 
@@ -186,20 +191,20 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     // Step 1: Initial Google token submission returns requiresProfileCompletion
     const step1Res = await app.inject({
       method: 'POST',
-      url: '/api/v1/parent/auth/google/verify',
+      url: '/api/v1/parent/auth/google',
       payload: { idToken: 'valid-google-token-mock' },
     });
     assert.equal(step1Res.statusCode, 200);
     const step1Json = JSON.parse(step1Res.body);
     assert.equal(step1Json.requiresProfileCompletion, true);
-    assert.ok(step1Json.tempRegistrationToken);
+    assert.ok(step1Json.completionToken);
 
     // Step 2: Complete profile with fullName and password
     const step2Res = await app.inject({
       method: 'POST',
       url: '/api/v1/parent/auth/google/complete-profile',
       payload: {
-        tempToken: step1Json.tempRegistrationToken,
+        completionToken: step1Json.completionToken,
         fullName: 'RealPG Google Parent',
         password: 'GoogleSecurePassword2026!',
       },
@@ -231,9 +236,10 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(res.statusCode, 200);
     const json = JSON.parse(res.body);
-    assert.ok(json.code);
-    assert.match(json.code, /^[0-9]{9}$/, 'Binding code must be exactly 9 digits');
-    assert.equal(json.code, parentBindingCode);
+    const code = json.data?.code || json.code;
+    assert.ok(code);
+    assert.match(String(code), /^[0-9]{9}$/, 'Binding code must be exactly 9 digits');
+    assert.equal(String(code), parentBindingCode);
   });
 
   it('4. Full Canonical Pairing Handshake on Real PostgreSQL', async () => {
@@ -272,7 +278,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     await app.inject({
       method: 'POST',
       url: '/api/v1/child/systems/active',
-      payload: { code: parentBindingCode, sn, model: 'Concurrent Model' },
+      payload: { cdkey: parentBindingCode, code: parentBindingCode, sn, model: 'Concurrent Model' },
     });
 
     // 5 concurrent approval requests
@@ -291,14 +297,17 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.ok(successApprovals.length >= 1, 'At least one approval succeeds');
 
     // Verify all successful approvals return identical deviceId
-    const deviceIds = successApprovals.map((r: any) => JSON.parse(r.body).deviceId);
+    const deviceIds = successApprovals.map((r: any) => {
+      const b = JSON.parse(r.body);
+      return b.data?.deviceId || b.deviceId;
+    });
     assert.ok(deviceIds.every((id: string) => id === deviceIds[0]));
 
     // Exactly ONE child_devices record created for this SN
     const devices = await conn.db
       .select()
       .from(childDevices)
-      .where(and(eq(childDevices.parentId, testParentId), eq(childDevices.hardwareId, sn)));
+      .where(and(eq(childDevices.parentId, testParentId), eq(childDevices.androidDeviceId, sn)));
     assert.equal(devices.length, 1, 'Exactly one child_devices row must be created');
   });
 
@@ -495,8 +504,10 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       })
       .returning();
 
-    // Run retirement
-    await retireExpiredUnacknowledgedSession(orphanSession.id);
+    // Run retirement via database transaction
+    await conn.db.transaction(async (tx) => {
+      await retireExpiredUnacknowledgedSession(tx as any, orphanSession);
+    });
 
     // Verify orphan session was marked expired
     const [retired] = await conn.db
