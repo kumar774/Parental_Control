@@ -93,25 +93,27 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
   });
 
   async function pairChildWithGuard(code: string, sn: string, deviceName = 'Test Child Phone') {
-    // 1. Child presents code + SN to initiate active session
+    // 1. Parent authenticates and obtains the active enrollment session and permanent code.
+    const bindCodeRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/devices/guards/bind-code',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(bindCodeRes.statusCode, 200, bindCodeRes.body);
+    const bindCodeJson = JSON.parse(bindCodeRes.body);
+    const approvedCode = bindCodeJson.data?.code || bindCodeJson.code;
+    const expectedSessionId = bindCodeJson.data?.sessionId || bindCodeJson.sessionId;
+    assert.equal(approvedCode, code, 'The child must use the authenticated parent binding code');
+
+    // 2. Child presents that code + device identifier to join the approved session.
     const activeRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/systems/active',
-      payload: { cdkey: code, code, sn, model: deviceName },
+      payload: { cdkey: approvedCode, code: approvedCode, sn, model: deviceName },
     });
     assert.equal(activeRes.statusCode, 200, activeRes.body);
 
-    // 2. Parent approves device
-    const guardRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/devices/guards/active',
-      headers: { authorization: `Bearer ${testParentAccessToken}` },
-      payload: { code, sn, deviceName },
-    });
-    assert.equal(guardRes.statusCode, 200, guardRes.body);
-    const guardJson = JSON.parse(guardRes.body);
-
-    // 3. Child signs in to retrieve credentials
+    // 3. Recognition-only sign-in remains read-only and never supplies credentials.
     const signinRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
@@ -122,13 +124,14 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(signinJson.data?.UserToken, null, 'Recognition-only sign-in must not issue a child access token');
     assert.equal(signinJson.data?.RefreshToken, null, 'Recognition-only sign-in must not issue a refresh token');
 
-    // 4. Child ACKs setup
-    const sessionId = guardJson.data?.sessionId || guardJson.sessionId;
+    // 4. The initial pairing response delivers credentials bound to the approved session.
     const activeJson = JSON.parse(activeRes.body);
+    const sessionId = activeJson.data?.sessionId;
     const deviceId = activeJson.data?.childDeviceId;
     const deviceToken = activeJson.data?.token;
     const refreshToken = activeJson.data?.refreshToken;
     assert.ok(deviceId, 'Initial pairing response should identify the enrolled device');
+    assert.equal(sessionId, expectedSessionId, 'Child activation must join the parent-approved session');
     assert.ok(deviceToken, 'Initial pairing session should deliver its session-bound access token');
     assert.ok(refreshToken, 'Initial pairing session should deliver its refresh token');
 

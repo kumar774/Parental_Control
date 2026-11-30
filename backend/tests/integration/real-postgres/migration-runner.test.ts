@@ -474,11 +474,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       // Partially create 0005: create admin_users with is_protected column, function, and index,
       // but omit the critical invariant trigger trg_protect_superadmin
       await testPool.query(`
-        CREATE TABLE IF NOT EXISTS public.admin_users (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          email VARCHAR(255) NOT NULL,
-          is_protected BOOLEAN DEFAULT false NOT NULL
-        );
+        ALTER TABLE public.admin_users ADD COLUMN is_protected BOOLEAN DEFAULT false NOT NULL;
         CREATE UNIQUE INDEX idx_admin_users_single_protected ON public.admin_users (is_protected) WHERE is_protected = true;
         CREATE OR REPLACE FUNCTION protect_superadmin_invariant() RETURNS TRIGGER AS $$
         BEGIN
@@ -639,17 +635,14 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       // Apply all complete prior migrations before simulating partial 0003.
       await applyRecordedMigrationsBefore(testPool, '0003_admin_control_audit_severity.sql');
 
-      // Partially create 0003 schema: create admin_control_audit_logs with severity column,
+      // Partially create 0003 schema: add severity to the table from migration 0002,
       // but omit constraint admin_control_audit_severity_check and index idx_admin_control_audit_severity_created
       const fixtureClient = await testPool.connect();
       try {
         await fixtureClient.query('GRANT CREATE ON SCHEMA public TO parental_migrator;');
         await fixtureClient.query('SET ROLE parental_migrator;');
         await fixtureClient.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32)
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32);
       `);
         await fixtureClient.query('RESET ROLE;');
       } finally {
@@ -695,12 +688,9 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     try {
       await applyRecordedMigrationsBefore(testPool, '0003_admin_control_audit_severity.sql');
 
-      // Create admin_control_audit_logs table WITHOUT the constraint
+      // Add the 0003 column/index to the 0002 table, then put the required constraint on the wrong table.
       await testPool.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32)
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32);
         CREATE INDEX idx_admin_control_audit_severity_created ON public.admin_control_audit_logs(severity);
       `);
 
@@ -757,17 +747,10 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         await fixtureClient.query('GRANT CREATE ON SCHEMA public TO parental_migrator;');
         await fixtureClient.query('SET ROLE parental_migrator;');
         await fixtureClient.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32) NOT NULL DEFAULT 'info',
-          created_at TIMESTAMPTZ DEFAULT NOW(),
-          CONSTRAINT admin_control_audit_severity_check CHECK (severity IN ('info', 'warning', 'critical'))
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32) NOT NULL DEFAULT 'info';
+        ALTER TABLE public.admin_control_audit_logs ADD CONSTRAINT admin_control_audit_severity_check
+          CHECK (severity IN ('info', 'warning', 'critical'));
         CREATE INDEX idx_admin_control_audit_severity_created ON public.admin_control_audit_logs(severity, created_at);
-
-        CREATE TABLE IF NOT EXISTS public.admin_auth_audit_logs (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
-        CREATE TABLE IF NOT EXISTS public.users (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
-        CREATE TABLE IF NOT EXISTS public.child_devices (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
 
       `);
         await fixtureClient.query('RESET ROLE;');
