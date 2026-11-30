@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 07** (Correct `activateByChildCdkey()`) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06 |
-| **Pending Tasks** | TASKS 07–35 (Phases 4 through 11) |
-| **Last Verified Commit SHA** | `f5e2cff49` (Tasks 05 & 06) |
-| **Files Changed in Task 05 & 06** | `backend/src/db/schema/parental-control.ts` |
+| **Current Task ID** | **TASK 08** (Correct parent-side and child-side pairing integration) |
+| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07 |
+| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07 |
+| **Pending Tasks** | TASKS 08–35 (Phases 4 through 11) |
+| **Last Verified Commit SHA** | (Pending commit for Task 07) |
+| **Files Changed in Task 07** | `backend/src/services/enrollment.service.ts`, `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts` |
 | **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Proceed to **TASK 07** (Correct `activateByChildCdkey()` for new, active, unfinished, and explicitly unbound devices). |
+| **Exact Next Action** | Proceed to **TASK 08** (Correct parent-side and child-side pairing integration) and **TASK 09** (Complete secure initial enrollment authorization with permanent binding code). |
 
 ---
 
@@ -32,7 +32,7 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 05**: Review three new database tables (`child_device_restore_credentials`, `child_restore_challenges`, `child_device_consents`). (VERIFIED PASS)
   - [x] **TASK 06**: Preserve necessary session-specific credential tracking (`pairing_session_id` in `child_device_tokens`). (VERIFIED PASS)
 - **Phase 4: Fix Backend Pairing Regressions**
-  - [ ] **TASK 07**: Correct `activateByChildCdkey()` (support new, active, unfinished, and explicitly unbound devices).
+  - [x] **TASK 07**: Correct `activateByChildCdkey()` (support new, active, unfinished, and explicitly unbound devices). (VERIFIED PASS)
   - [ ] **TASK 08**: Correct parent-side and child-side pairing integration.
   - [ ] **TASK 09**: Complete secure initial enrollment authorization with permanent binding code.
   - [ ] **TASK 10**: Correct lost-response and idempotent retry behavior.

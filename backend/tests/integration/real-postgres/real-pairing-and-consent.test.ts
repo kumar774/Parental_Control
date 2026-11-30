@@ -551,18 +551,20 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       assert.equal(foreignList.statusCode, 200);
       assert.equal(JSON.parse(foreignList.body).devices.some((row: { id: string }) => row.id === first.deviceId || row.id === second.deviceId), false);
 
+      // Verify cross-family protection: another family cannot claim an actively bound device
+      const crossFamilyClaim = await app.inject({
+        method: 'POST', url: '/api/v1/child/systems/active',
+        payload: { SN: snSecond, Cdkey: otherCode, Model: 'Family B Phone', Brand: 'Brand' },
+      });
+      assert.equal(crossFamilyClaim.statusCode, 409, 'Another family cannot use its permanent code to claim an actively bound device');
+      assert.equal(JSON.parse(crossFamilyClaim.body).code, 'DEVICE_ALREADY_BOUND');
+
       const removeFirst = await app.inject({ method: 'DELETE', url: `/api/v1/devices/${first.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } });
       assert.equal(removeFirst.statusCode, 200, removeFirst.body);
       const [firstAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, first.deviceId));
       const [secondAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, second.deviceId));
       assert.equal(firstAfter?.isUnpaired, true, `Removed device should be unpaired: ${JSON.stringify(firstAfter)}`);
       assert.equal(secondAfter?.isUnpaired, false, `Removing one child device must not change another device lifecycle: ${JSON.stringify(secondAfter)}`);
-
-      const crossFamilyClaim = await app.inject({
-        method: 'POST', url: '/api/v1/child/systems/active',
-        payload: { SN: snFirst, Cdkey: otherCode, Model: 'Family A Phone', Brand: 'Brand' },
-      });
-      assert.equal(crossFamilyClaim.statusCode, 409, 'Another family cannot use its permanent code to claim this device');
     } finally {
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId));
     }
@@ -661,6 +663,39 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(response.data.valid, true);
     assert.equal(response.data.parentEmail, undefined);
     assert.equal(response.data.parentName, undefined);
+  });
+
+  it('11c. Explicitly unpaired device can re-enroll via permanent code without 409 and with zero duplicate rows', async () => {
+    const sn = `SN-REPAIR-UNPAIRED-${Date.now()}`;
+    const initialPair = await pairChildWithGuard(parentBindingCode, sn, 'Re-pairing Phone');
+
+    // Explicitly unpair the device
+    const revokeRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/devices/${initialPair.deviceId}`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(revokeRes.statusCode, 200);
+
+    // Re-enroll using permanent binding code on /systems/active
+    const reEnrollRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/systems/active',
+      payload: { SN: sn, Cdkey: parentBindingCode, Model: 'Re-pairing Phone', Brand: 'Brand' },
+    });
+    assert.equal(reEnrollRes.statusCode, 200, reEnrollRes.body);
+    const reEnrollJson = JSON.parse(reEnrollRes.body);
+    assert.equal(reEnrollJson.code, 200);
+    assert.equal(reEnrollJson.data.childDeviceId, initialPair.deviceId, 'Must reuse the exact same child device row');
+    assert.ok(reEnrollJson.data.token, 'Must issue fresh access token');
+    assert.ok(reEnrollJson.data.refreshToken, 'Must issue fresh refresh token');
+
+    // Confirm database row count remains exactly 1 (zero duplicate rows)
+    const [deviceCount] = await conn.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(childDevices)
+      .where(eq(childDevices.androidDeviceId, sn));
+    assert.equal(deviceCount?.count, 1, 'Zero duplicate device rows allowed');
   });
 
   it('12. Security Check: Credential Hashes stored at rest, not plaintext', async () => {

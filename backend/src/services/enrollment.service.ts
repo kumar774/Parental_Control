@@ -551,12 +551,19 @@ export async function activateByChildCdkey(params: {
       .limit(1);
 
     if (existingDevice) {
-      if (existingDevice.parentId !== parent!.id && !existingDevice.isUnpaired) {
-        rejectEnrollment(409, 'Device is already bound to another parent account', 'DEVICE_ALREADY_BOUND');
+      if (!existingDevice.isUnpaired) {
+        if (existingDevice.parentId !== parent!.id) {
+          rejectEnrollment(409, 'Device is already bound to another parent account', 'DEVICE_ALREADY_BOUND');
+        }
+        if (existingDevice.bindingCompletedAt !== null) {
+          // Device already has an active, finalized association with this guardian.
+          // Direct to recovery flow rather than allowing silent permanent code overwrite.
+          rejectEnrollment(409, 'This device already has an active association with this guardian.', 'DEVICE_ALREADY_ENROLLED');
+        }
+        // If bindingCompletedAt is null, it is an unfinished/unacknowledged pairing with the same parent.
+        // Fall through to reuse the existing device record and issue/re-issue credentials.
       }
-      // The permanent family code initializes a new association only. Existing rows, including
-      // parent-unpaired rows, must use a fresh parent-created enrollment session.
-      rejectEnrollment(409, 'This device already has an association. Start a new enrollment session.', 'DEVICE_ALREADY_ENROLLED');
+      // If isUnpaired is true, device was explicitly unbound; allow clean re-enrollment.
     }
 
     // Resolve active session for this parent
@@ -586,24 +593,50 @@ export async function activateByChildCdkey(params: {
     const now = new Date();
     let deviceId: string;
 
-    const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
-    const [inserted] = await tx
-      .insert(childDevices)
-      .values({
-        parentId: parent!.id,
-        childName,
-        deviceModel: model || 'Android Device',
-        installationId,
-        androidDeviceId: cleanSn,
-        pairedAt: now,
-        lastSeenAt: now,
-        setupStep: 2,
-        isUnpaired: false,
-        bindingCompletedAt: null,
-      })
-      .returning();
-    if (!inserted) throw new Error('Failed to register child device');
-    deviceId = inserted.id;
+    if (existingDevice) {
+      deviceId = existingDevice.id;
+      const isDifferentParent = existingDevice.parentId !== parent!.id;
+      await tx
+        .update(childDevices)
+        .set({
+          parentId: parent!.id,
+          isUnpaired: false,
+          unpairedAt: null,
+          bindingCompletedAt: null,
+          setupStep: 2,
+          deviceModel: model || existingDevice.deviceModel || 'Android Device',
+          androidDeviceId: cleanSn,
+          installationId,
+          lastSeenAt: now,
+          // Reset family-specific private profile if changing to a different parent
+          ...(isDifferentParent ? {
+            childName: (brand ? `${brand} ` : '') + (model || 'Child Device'),
+            age: null,
+            gender: 'unspecified',
+            childAvatarId: 1,
+          } : {}),
+        })
+        .where(eq(childDevices.id, existingDevice.id));
+    } else {
+      const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
+      const [inserted] = await tx
+        .insert(childDevices)
+        .values({
+          parentId: parent!.id,
+          childName,
+          deviceModel: model || 'Android Device',
+          installationId,
+          androidDeviceId: cleanSn,
+          pairedAt: now,
+          lastSeenAt: now,
+          setupStep: 2,
+          isUnpaired: false,
+          bindingCompletedAt: null,
+        })
+        .returning();
+      if (!inserted) throw new Error('Failed to register child device');
+      deviceId = inserted.id;
+    }
 
     if (session) {
       await tx
