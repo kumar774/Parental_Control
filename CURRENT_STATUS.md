@@ -13,7 +13,7 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 | **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 |
 | **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 (Phase 1–6 complete) |
 | **Pending Tasks** | TASKS 21–35 (Phases 7 through 11) |
-| **Last Verified Commit SHA** | Checkpoint Phase 6 pending git commit |
+| **Last Verified Commit SHA** | `73d081e25` (Phase 6 complete) |
 | **Files Changed in Phase 6** | `backend/src/services/enrollment.service.ts`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/pairing/ConnectToParentScreen.kt`, `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts` |
 | **Remaining Blockers** | Physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
 | **Exact Next Action** | Execute **Phase 7** (Parent Authentication Work, Tasks 21–24). |
