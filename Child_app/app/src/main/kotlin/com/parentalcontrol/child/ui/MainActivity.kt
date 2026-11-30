@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
                         } else null
                     )
                 }
+                var isRecoveryPrompt by rememberSaveable { mutableStateOf(false) }
                 var ackTransientMessage by remember { mutableStateOf<String?>(null) }
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
 
@@ -130,6 +131,9 @@ class MainActivity : ComponentActivity() {
                                         startupNetworkFailure = true
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid -> {
+                                        storage.markPairingRequiresRepair()
+                                        storage.setupStage = SetupStage.NOT_STARTED
+                                        setupStage = SetupStage.NOT_STARTED
                                         associationRevoked = true
                                         paired = false
                                     }
@@ -140,7 +144,9 @@ class MainActivity : ComponentActivity() {
                             // Stage 3: Unpaired / unfinalized device, attempt binding recovery only when no pending ACK
                             val hid = storage.getHardwareId()
                             val recognition = runCatching { client.restoreBinding(hid) }
-                            if (recognition.isFailure) startupNetworkFailure = true
+                            if (recognition.isFailure) {
+                                step = if (storage.hasConsent) 2 else 0
+                            }
                             recognition.getOrNull()?.let { restore ->
                                 val isValidRestore = restore.restored &&
                                     !restore.deviceId.isNullOrBlank() &&
@@ -203,7 +209,8 @@ class MainActivity : ComponentActivity() {
                                         repairMessage = null
                                     }
                                 } else if (restore.recoveryRequired) {
-                                    repairMessage = "This device was previously enrolled. Please use parent recovery code or reconnect from the Parent app."
+                                    isRecoveryPrompt = true
+                                    repairMessage = "This device is currently enrolled with your guardian. To reconnect, please authorize this device from your Parent's app or unbind it from the Parent's app."
                                 }
                             }
                         }
@@ -263,7 +270,17 @@ class MainActivity : ComponentActivity() {
                         splash = true
                         repairMessage = null
                     })
-                    associationRevoked -> RevokedAssociationScreen()
+                    associationRevoked -> RevokedAssociationScreen(
+                        onPairAgain = {
+                            storage.clearPairingSession()
+                            storage.setupStage = SetupStage.NOT_STARTED
+                            associationRevoked = false
+                            paired = false
+                            setupStage = SetupStage.NOT_STARTED
+                            repairMessage = null
+                            step = if (storage.hasConsent) 2 else 0
+                        }
+                    )
                     paired && setupStage != SetupStage.NOT_STARTED -> {
                         if (setupStage != SetupStage.COMPLETED) {
                             BackHandler {
@@ -294,8 +311,16 @@ class MainActivity : ComponentActivity() {
                     repairMessage != null -> {
                         RepairRequiredScreen(
                             message = repairMessage!!,
+                            isRecovery = isRecoveryPrompt,
+                            onRetry = {
+                                repairMessage = null
+                                isRecoveryPrompt = false
+                                startupAttempt++
+                                splash = true
+                            },
                             onPairAgain = {
                                 repairMessage = null
+                                isRecoveryPrompt = false
                                 step = if (storage.hasConsent) 2 else 0
                             }
                         )
@@ -349,13 +374,17 @@ private fun StartupRetryScreen(onRetry: () -> Unit) {
 }
 
 @Composable
-private fun RevokedAssociationScreen() {
+private fun RevokedAssociationScreen(onPairAgain: () -> Unit = {}) {
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Text("Device access removed", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
         Text("The parent account removed this device. Existing device data has been kept.",
             style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
+            Text("Connect to Guardian")
+        }
     }
 }
 
@@ -381,18 +410,37 @@ private fun PendingAckScreen(transientMessage: String?, onRetryNow: () -> Unit) 
 }
 
 @Composable
-private fun RepairRequiredScreen(message: String, onPairAgain: () -> Unit) {
+private fun RepairRequiredScreen(
+    message: String,
+    isRecovery: Boolean = false,
+    onRetry: () -> Unit = {},
+    onPairAgain: () -> Unit = {}
+) {
     Column(
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Pairing Incomplete", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Text(
+            if (isRecovery) "Device Already Enrolled" else "Pairing Incomplete",
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center
+        )
         Spacer(Modifier.height(12.dp))
         Text(message, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
-            Text("Pair Again")
+        if (isRecovery) {
+            Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
+                Text("Check Connection")
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
+                Text("Pair with Another Guardian")
+            }
+        } else {
+            Button(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
+                Text("Pair Again")
+            }
         }
     }
 }

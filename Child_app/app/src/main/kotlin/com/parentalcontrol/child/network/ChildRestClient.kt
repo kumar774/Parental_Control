@@ -152,9 +152,7 @@ class ChildRestClient(
 
     private fun JSONObject.optionalText(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 
-    private fun HttpResponse.backendCode(): String? = runCatching {
-        JSONObject(body).optionalText("code")
-    }.getOrNull()
+    private fun HttpResponse.backendCode(): String? = backendErrorCode()
 
     private fun enrollmentMessage(status: Int) = when (status) {
         400, 404 -> "Check the code in the Parent App and try again."
@@ -645,9 +643,9 @@ class ChildRestClient(
             when (response.code) {
                 200 -> if (JSONObject(response.body).optString("status") == "unpaired") UnpairOutcome.Success
                     else UnpairOutcome.TransientError(response.code, "Could not verify device removal")
-                404, 410 -> UnpairOutcome.TransientError(
+                404, 410 -> UnpairOutcome.AlreadyUnpairedOrRejected(
                     response.code,
-                    "Server could not confirm device removal (HTTP ${response.code})"
+                    "Device already removed or not found on server (HTTP ${response.code})"
                 )
                 401, 403 -> UnpairOutcome.TransientError(
                     response.code,

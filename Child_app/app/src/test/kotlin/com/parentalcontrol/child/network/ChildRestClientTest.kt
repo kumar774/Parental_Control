@@ -340,6 +340,65 @@ class ChildRestClientTest {
         assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.RevokedOrInvalid)
     }
 
+    @Test
+    fun unpairFromServer_handlesStatusCodesCorrectly() = runBlocking {
+        val client = ChildRestClient("https://test.invalid")
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(200, """{"status":"unpaired"}""") }
+        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.Success)
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(404, """{"error":"not_found"}""") }
+        val r404 = client.unpairFromServer("token", "refresh")
+        assertTrue(r404 is UnpairOutcome.AlreadyUnpairedOrRejected)
+        assertEquals(404, (r404 as UnpairOutcome.AlreadyUnpairedOrRejected).statusCode)
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(410, """{"error":"gone"}""") }
+        val r410 = client.unpairFromServer("token", "refresh")
+        assertTrue(r410 is UnpairOutcome.AlreadyUnpairedOrRejected)
+        assertEquals(410, (r410 as UnpairOutcome.AlreadyUnpairedOrRejected).statusCode)
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(401, """{"error":"unauthorized"}""") }
+        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.TransientError)
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(500, """{"error":"internal"}""") }
+        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.TransientError)
+    }
+
+    @Test
+    fun verifyAssociation_expiredAccessTokenRefreshesAndHandlesRevocation() = runBlocking {
+        val (storage, _) = newPairedStorage()
+        val client = ChildRestClient("https://test.invalid")
+
+        // Case 1: Token expired, refresh returns ASSOCIATION_REVOKED -> must return RevokedOrInvalid
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(401, """{"code":"ASSOCIATION_REVOKED","error":"association revoked"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val revokedOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected RevokedOrInvalid but got $revokedOutcome", revokedOutcome is AssociationCheckOutcome.RevokedOrInvalid)
+        assertEquals(401, (revokedOutcome as AssociationCheckOutcome.RevokedOrInvalid).statusCode)
+
+        // Case 2: Token expired, refresh succeeds, setup returns associated -> must return Associated
+        client.requestOverride = { path, _, _, bearerToken, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> {
+                    if (bearerToken == "new_access_token") {
+                        ChildRestClient.HttpResponse(200, """{"status":"associated","deviceId":"11111111-1111-4111-8111-111111111111","parentId":"22222222-2222-4222-8222-222222222222"}""")
+                    } else {
+                        ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                    }
+                }
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(200, """{"deviceToken":"new_access_token","refreshToken":"new_refresh_token"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val successOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected Associated but got $successOutcome", successOutcome is AssociationCheckOutcome.Associated)
+    }
+
     private class InMemoryPrefs : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

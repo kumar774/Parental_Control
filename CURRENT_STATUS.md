@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 12** (Remove profile-name-dependent authentication) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
-| **Pending Tasks** | TASKS 12–35 (Phases 5 through 11) |
-| **Last Verified Commit SHA** | `83a83f303` (Tasks 08–11) |
-| **Files Changed in Tasks 08–11** | `backend/src/services/enrollment.service.ts`, `backend/src/routes/parent/device.routes.ts`, `backend/src/routes/child/child.routes.ts` |
-| **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Proceed to **TASK 12** (Remove profile-name-dependent authentication) and Phase 5 Child Recovery & Navigation tasks. |
+| **Current Task ID** | **TASK 17** (Separate authentication from consent in child lifecycle) |
+| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 |
+| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 (Phase 1–5 complete) |
+| **Pending Tasks** | TASKS 17–35 (Phases 6 through 11) |
+| **Last Verified Commit SHA** | Checkpoint Phase 5 pending git commit |
+| **Files Changed in Phase 5** | `Child_app/app/src/main/kotlin/com/parentalcontrol/child/network/ChildRestClient.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/test/kotlin/com/parentalcontrol/child/network/ChildRestClientTest.kt` |
+| **Remaining Blockers** | Physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
+| **Exact Next Action** | Execute **Phase 6** (Consent, ACK and Association Integrity, Tasks 17–20). |
 
 ---
 
@@ -38,17 +38,11 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 10**: Correct lost-response and idempotent retry behavior. (VERIFIED PASS)
   - [x] **TASK 11**: Centralize device recognition and identifier normalization. (VERIFIED PASS)
 - **Phase 5: Correct Child Recovery and Navigation**
-  - [ ] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`).
-  - [ ] **TASK 13**: Correct authoritative Child startup states.
-  - [ ] **TASK 14**: Remove incorrect "Pair Again" behavior on active associations.
-  - [ ] **TASK 15**: Correct explicit unbind behavior vs transient error.
-  - [ ] **TASK 16**: Verify recovery readiness and permission check routing.
-- **Phase 5: Correct Child Recovery and Navigation**
-  - [ ] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`).
-  - [ ] **TASK 13**: Correct authoritative Child startup states.
-  - [ ] **TASK 14**: Remove incorrect "Pair Again" behavior on active associations.
-  - [ ] **TASK 15**: Correct explicit unbind behavior vs transient error.
-  - [ ] **TASK 16**: Verify recovery readiness and permission check routing.
+  - [x] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`). (VERIFIED PASS)
+  - [x] **TASK 13**: Correct authoritative Child startup states. (VERIFIED PASS)
+  - [x] **TASK 14**: Remove incorrect "Pair Again" behavior on active associations. (VERIFIED PASS)
+  - [x] **TASK 15**: Correct explicit unbind behavior vs transient error. (VERIFIED PASS)
+  - [x] **TASK 16**: Verify recovery readiness and permission check routing. (VERIFIED PASS)
 - **Phase 6: Consent, ACK and Association Integrity**
   - [ ] **TASK 17**: Correct consent lifecycle (separate authentication from consent).
   - [ ] **TASK 18**: Complete session-specific ACK protection.
