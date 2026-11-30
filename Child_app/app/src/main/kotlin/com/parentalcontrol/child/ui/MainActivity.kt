@@ -5,6 +5,12 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.credentials.CredentialManager
+import androidx.credentials.CreateRestoreCredentialRequest
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetRestoreCredentialOption
+import androidx.credentials.exceptions.NoCredentialException
+import androidx.credentials.RestoreCredential
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,6 +41,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = BrandPurple)) {
                 var splash by rememberSaveable { mutableStateOf(true) }
+                var startupAttempt by rememberSaveable { mutableIntStateOf(0) }
+                var startupNetworkFailure by rememberSaveable { mutableStateOf(false) }
+                var associationRevoked by rememberSaveable { mutableStateOf(false) }
                 var step by rememberSaveable { mutableIntStateOf(if (storage.hasConsent) 2 else 0) }
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
                 var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
@@ -50,8 +59,9 @@ class MainActivity : ComponentActivity() {
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(Unit) {
-                    PairAckRetryManager.ackCompletionFlow.collect { result ->
-                        when (result) {
+                    PairAckRetryManager.ackCompletionFlow.collect { completion ->
+                        if (storage.activeSessionId() != completion.sessionId) return@collect
+                        when (val result = completion.result) {
                             AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
                                 pendingAck = false
                                 paired = storage.isPairingFinalized()
@@ -75,8 +85,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(Unit) {
+                LaunchedEffect(startupAttempt) {
                     if (splash) {
+                        startupNetworkFailure = false
+                        associationRevoked = false
                         val client = com.parentalcontrol.child.network.ChildRestClient.instance
                         if (storage.getPendingPairAck() != null) {
                             // Stage 1: If pending ACK exists from a previous or interrupted flow, immediately resume authenticated ACK retry
@@ -116,22 +128,26 @@ class MainActivity : ComponentActivity() {
                             }
                             setupStage = storage.setupStage
                             paired = true
-                            runCatching {
+                            val associationCheck = runCatching {
                                 val outcome = client.verifyAssociation(storage)
-                                if (outcome is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid) {
-                                    storage.clearPairingSession()
-                                    storage.setupStage = SetupStage.NOT_STARTED
-                                    paired = false
-                                    setupStage = SetupStage.NOT_STARTED
-                                    step = if (storage.hasConsent) 2 else 0
-                                    repairMessage = "Device was unpaired or removed by guardian."
+                                when (outcome) {
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.Associated -> Unit
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.TransientError -> {
+                                        startupNetworkFailure = true
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid -> {
+                                        associationRevoked = true
+                                        paired = false
+                                    }
                                 }
                             }
+                            if (associationCheck.isFailure) startupNetworkFailure = true
                         } else {
                             // Stage 3: Unpaired / unfinalized device, attempt binding recovery only when no pending ACK
                             val hid = storage.getHardwareId()
-                            runCatching {
-                                val restore = client.restoreBinding(hid)
+                            val recognition = runCatching { client.restoreBinding(hid) }
+                            if (recognition.isFailure) startupNetworkFailure = true
+                            recognition.getOrNull()?.let { restore ->
                                 val isValidRestore = restore.restored &&
                                     !restore.deviceId.isNullOrBlank() &&
                                     !restore.parentId.isNullOrBlank() &&
@@ -142,7 +158,6 @@ class MainActivity : ComponentActivity() {
                                     (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
                                 if (isValidRestore) {
-                                    storage.acceptPolicy()
                                     if (!restore.sessionId.isNullOrBlank()) {
                                         storage.savePairingSessionWithPendingAck(
                                             deviceId = restore.deviceId!!,
@@ -193,11 +208,68 @@ class MainActivity : ComponentActivity() {
                                         step = 2
                                         repairMessage = null
                                     }
+                                } else if (restore.recoveryRequired) {
+                                    val recovered = try {
+                                        val requestJson = client.restoreCredentialAuthenticationOptions()
+                                        val credentialResponse = CredentialManager.create(this@MainActivity).getCredential(
+                                            this@MainActivity,
+                                            GetCredentialRequest(listOf(GetRestoreCredentialOption(requestJson)))
+                                        )
+                                        val restoreCredential = credentialResponse.credential as? RestoreCredential
+                                            ?: error("No device recovery credential was returned")
+                                        client.verifyRestoreCredentialAuthentication(storage, restoreCredential.authenticationResponseJson)
+                                    } catch (_: NoCredentialException) {
+                                        null
+                                    } catch (_: Exception) {
+                                        startupNetworkFailure = true
+                                        null
+                                    }
+                                    val secureRestore = recovered?.takeIf {
+                                        it.restored && it.consentVerified && it.policyVersion == DeviceStorage.POLICY_VERSION &&
+                                            !it.consentedAt.isNullOrBlank() && storage.isValidUuid(it.deviceId) &&
+                                            storage.isValidUuid(it.parentId) && !it.deviceToken.isNullOrBlank() && !it.refreshToken.isNullOrBlank()
+                                    }
+                                    if (secureRestore != null) {
+                                        storage.restoreVerifiedPolicy(secureRestore.policyVersion!!, secureRestore.consentedAt!!)
+                                        storage.markRestoreCredentialSynced()
+                                        storage.savePairingSession(
+                                            deviceId = secureRestore.deviceId!!,
+                                            deviceToken = secureRestore.deviceToken!!,
+                                            parentId = secureRestore.parentId!!,
+                                            childName = secureRestore.childName ?: "Child",
+                                            refreshToken = secureRestore.refreshToken
+                                        )
+                                        storage.setupStage = SetupStage.STARTED
+                                        setupStage = SetupStage.STARTED
+                                        paired = true
+                                        step = 2
+                                        repairMessage = null
+                                    } else if (!startupNetworkFailure) {
+                                        repairMessage = "This device is already connected, but its secure restore credential is unavailable. Reconnect it from the Parent app to continue."
+                                    }
                                 }
                             }
                         }
                         delay(500)
                         splash = false
+                    }
+                }
+                LaunchedEffect(paired, startupAttempt) {
+                    if (paired && storage.isPairingFinalized() && storage.hasConsent) {
+                        val client = com.parentalcontrol.child.network.ChildRestClient.instance
+                        val consentRecorded = runCatching { client.recordChildConsent(storage) }.getOrDefault(false)
+                        if (consentRecorded && !storage.hasRestoreCredential) {
+                            runCatching {
+                                val optionsJson = client.restoreCredentialRegistrationOptions(storage)
+                                val response = CredentialManager.create(this@MainActivity).createCredential(
+                                    this@MainActivity, CreateRestoreCredentialRequest(optionsJson)
+                                )
+                                val registrationJson = (response as? androidx.credentials.CreateRestoreCredentialResponse)
+                                    ?.responseJson ?: error("Restore credential registration was unavailable")
+                                client.verifyRestoreCredentialRegistration(storage, registrationJson)
+                                storage.markRestoreCredentialSynced()
+                            }
+                        }
                     }
                 }
                 when {
@@ -241,6 +313,12 @@ class MainActivity : ComponentActivity() {
                             pendingAck = false
                         }
                     }
+                    startupNetworkFailure -> StartupRetryScreen(onRetry = {
+                        startupAttempt++
+                        splash = true
+                        repairMessage = null
+                    })
+                    associationRevoked -> RevokedAssociationScreen()
                     paired && setupStage != SetupStage.NOT_STARTED -> {
                         if (setupStage != SetupStage.COMPLETED) {
                             BackHandler {
@@ -309,6 +387,30 @@ private fun CenteredStatus(title: String) {
         Text(title, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(16.dp))
         CircularProgressIndicator()
+    }
+}
+
+@Composable
+private fun StartupRetryScreen(onRetry: () -> Unit) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Connection unavailable", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text("Your device association is saved. Check your connection and retry.",
+            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
+    }
+}
+
+@Composable
+private fun RevokedAssociationScreen() {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Device access removed", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text("The parent account removed this device. Existing device data has been kept.",
+            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
     }
 }
 

@@ -175,5 +175,23 @@ export async function buildApp() {
   // Automatic authentication database maintenance lifecycle
   startAuthMaintenanceScheduler(app);
 
+  // Fastify onClose hook: ensures auth maintenance stops before pool.end()
+  app.addHook('onClose', async () => {
+    const isTestRunner =
+      process.env.NODE_ENV === 'test' ||
+      Boolean(process.env.NODE_TEST_CONTEXT) ||
+      process.env.npm_lifecycle_event === 'test' ||
+      process.argv.some((arg) => arg.includes('test'));
+
+    if (!isTestRunner || process.env.CLOSE_POOL_ON_APP_CLOSE === 'true') {
+      const { pool: dbPool } = await import('./db/index');
+      if (dbPool && !dbPool.ending && !dbPool.ended) {
+        await dbPool.end().catch((err: unknown) => {
+          app.log.warn({ err }, 'Error closing database pool on application shutdown');
+        });
+      }
+    }
+  });
+
   return app;
 }

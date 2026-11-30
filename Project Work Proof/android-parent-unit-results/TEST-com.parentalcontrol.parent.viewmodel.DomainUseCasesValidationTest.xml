@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" tests="12" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:20.077Z" hostname="KUMAR-SHIVA" time="0.075">
+  <properties/>
+  <testcase name="manageGeofences_enforcesMinimum50mRadius" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.009"/>
+  <testcase name="configureWebFilter_validatesUrlDomain" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.005"/>
+  <testcase name="grantBonusTime_requiresPositiveMinutes" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.004"/>
+  <testcase name="setScreenTimeLimit_rejectsNegativeMinutes" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.005"/>
+  <testcase name="authenticateParent_requiresValidEmailAndPasswordLength" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.006"/>
+  <testcase name="getRouteHistory_enforcesStartPrecedesEnd" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.006"/>
+  <testcase name="updateChildProfile_validatesNameAndAge" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.006"/>
+  <testcase name="manageCoParents_validatesEmail" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.007"/>
+  <testcase name="verifyEmailOtp_requiresExact6Digits" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.004"/>
+  <testcase name="sendTelestrationStroke_requiresAtLeastOnePoint" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.006"/>
+  <testcase name="registerKeyword_rejectsBlankKeyword" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.008"/>
+  <testcase name="manageEmergencyContacts_validatesPhoneNumberLength" classname="com.parentalcontrol.parent.viewmodel.DomainUseCasesValidationTest" time="0.007"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

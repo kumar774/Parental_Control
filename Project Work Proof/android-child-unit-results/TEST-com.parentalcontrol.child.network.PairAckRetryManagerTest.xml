@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.child.network.PairAckRetryManagerTest" tests="21" skipped="0" failures="0" errors="0" timestamp="2026-11-30T10:29:43.678Z" hostname="KUMAR-SHIVA" time="0.136">
+  <properties/>
+  <testcase name="testTransientFailure429RetainsPendingAckAndRetries" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.008"/>
+  <testcase name="testTransientFailure503RetainsPendingAckAndRetries" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.006"/>
+  <testcase name="testModernPendingAckWithoutPollingTokenRecoversAndClears" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testTransientVsPermanentStatePreservation" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.007"/>
+  <testcase name="testNoFalseSuccessWhileAcknowledgmentIsPending" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.006"/>
+  <testcase name="testPermanentFailure404NotFoundResetsPairingCredentials" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testTransientNetworkExceptionRetainsPendingAckAndRetries" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.012"/>
+  <testcase name="testSuccessfulAckClearsPendingMarker" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.006"/>
+  <testcase name="testUnpairWith401RetainsPendingUnpairInStorage" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.01"/>
+  <testcase name="testUnpairWith404AlreadyRemovedClearsPendingUnpair" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.014"/>
+  <testcase name="testPermanentFailure401ResetsPairingCredentialsAndMarksRequiresRepair" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testPermanentFailure403ForbiddenResetsPairingCredentials" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testNoPendingAckReturnsNonePendingImmediately" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.004"/>
+  <testcase name="testUnpairWith200SuccessClearsPendingUnpair" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testStalePendingAckDiscardedWhenClearedDuringNetworkCall" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.008"/>
+  <testcase name="testStalePendingAckDiscardedWhenSessionChangedDuringNetworkCall" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.007"/>
+  <testcase name="testForegroundAckProcessRestartBeforeAckRestoresAndConfirms" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testForegroundAckAlreadyAcknowledgedClearsPendingAndPreservesPairing" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.005"/>
+  <testcase name="testUnpairCleanupClearsSessionAndPendingAck" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.001"/>
+  <testcase name="testTransientFailure408RetainsPendingAckAndRetries" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.004"/>
+  <testcase name="testPermanentFailure410ExpiredTokenResetsPairingCredentials" classname="com.parentalcontrol.child.network.PairAckRetryManagerTest" time="0.003"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

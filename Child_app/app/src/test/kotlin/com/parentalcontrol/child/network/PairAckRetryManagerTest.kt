@@ -504,6 +504,7 @@ class PairAckRetryManagerTest {
         assertTrue(storage.isPaired())
         assertEquals(PairingStatus.PAIRED, storage.getSession().status)
         assertEquals("sess-new-2", storage.getPendingPairAck()?.first)
+        assertEquals("sess-new-2", storage.activeSessionId())
         assertEquals("token-new", storage.getSession().deviceToken)
     }
 
@@ -531,6 +532,7 @@ class PairAckRetryManagerTest {
         val stale = result as AckRetryResult.StaleDiscarded
         assertEquals("sess-to-clear", stale.obsoleteSessionId)
         assertNull(stale.currentSessionId)
+        assertEquals("sess-to-clear", storage.activeSessionId())
     }
 
     private class MockSharedPreferences : android.content.SharedPreferences {

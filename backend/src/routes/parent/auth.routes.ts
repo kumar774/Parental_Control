@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import { sql, eq, and, gt, desc } from 'drizzle-orm';
+import { sql, eq, and, or, isNull, gt, desc } from 'drizzle-orm';
 import { db } from '../../db/index';
 import {
   parentUsers,
@@ -44,15 +44,11 @@ export function hashRefreshToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+const LEGACY_OTP_SHA256_CUTOFF = Date.parse('2026-12-31T23:59:59.999Z');
+
 function getOtpSecret(): Buffer {
-  const secret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
-  if (!secret) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('[Security FATAL] ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET is mandatory in production');
-    }
-    return Buffer.from('parental_dev_verification_secret_32b');
-  }
-  return Buffer.from(secret, 'utf8');
+  if (!env.VERIFICATION_OTP_HMAC_KEY) throw new Error('[Security FATAL] VERIFICATION_OTP_HMAC_KEY is not configured');
+  return Buffer.from(env.VERIFICATION_OTP_HMAC_KEY, 'hex');
 }
 
 /**
@@ -70,7 +66,14 @@ export function hashVerificationOtp(otp: string, purpose: string, email: string)
  * Validates OTP against stored hash using constant-time comparison.
  * Verifies server-secret HMAC with constant-time fallback for backward/test compatibility.
  */
-export function isVerificationOtpMatch(providedCode: string, purpose: string, email: string, storedHash: string): boolean {
+export function isVerificationOtpMatch(
+  providedCode: string,
+  purpose: string,
+  email: string,
+  storedHash: string,
+  legacyCreatedAt?: Date,
+  now = Date.now(),
+): boolean {
   if (!providedCode || !storedHash) return false;
   try {
     const secret = getOtpSecret();
@@ -82,13 +85,90 @@ export function isVerificationOtpMatch(providedCode: string, purpose: string, em
       if (crypto.timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(storedHash, 'hex'))) {
         return true;
       }
-      const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
-      return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
+      if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
+        const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
+        return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
+      }
+      return false;
     }
   } catch {
     return false;
   }
   return false;
+}
+
+type OtpPurpose = 'email_verification' | 'password_reset';
+type OtpVerifyResult = 'consumed' | 'invalid' | 'expired' | 'exhausted';
+
+async function replacePendingOtp(args: { parentId: string; email: string; purpose: OtpPurpose; tokenHash: string; expiresAt: Date }) {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'otp-replacement:' + args.purpose + ':' + args.email}, 0))`);
+    await tx.update(parentVerificationTokens)
+      .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
+      .where(and(
+        sql`LOWER(${parentVerificationTokens.email}) = ${args.email}`,
+        eq(parentVerificationTokens.type, args.purpose),
+        eq(parentVerificationTokens.status, 'pending'),
+        eq(parentVerificationTokens.isUsed, false),
+      ));
+    await tx.insert(parentVerificationTokens).values({
+      parentId: args.parentId,
+      email: args.email,
+      tokenHash: args.tokenHash,
+      type: args.purpose,
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 5,
+      isUsed: false,
+      expiresAt: args.expiresAt,
+    });
+  });
+}
+
+async function verifyAndConsumeOtp(
+  email: string,
+  purpose: OtpPurpose,
+  code: string,
+  afterConsume: (tx: any, token: any) => Promise<void>,
+): Promise<OtpVerifyResult> {
+  return db.transaction(async (tx) => {
+    const [token] = await tx.select().from(parentVerificationTokens)
+      .where(and(sql`LOWER(${parentVerificationTokens.email}) = ${email}`, eq(parentVerificationTokens.type, purpose)))
+      .orderBy(desc(parentVerificationTokens.createdAt)).for('update').limit(1);
+    if (!token) return 'invalid';
+    if (token.attempts >= token.maxAttempts) return 'exhausted';
+    if (token.status !== 'pending' || token.isUsed) return 'invalid';
+    const now = new Date();
+    if (token.expiresAt.getTime() <= now.getTime()) return 'expired';
+    if (token.attempts >= token.maxAttempts) return 'exhausted';
+
+    if (!isVerificationOtpMatch(code, purpose, email, token.tokenHash, token.createdAt)) {
+      const nextAttempts = token.attempts + 1;
+      await tx.update(parentVerificationTokens).set({
+        attempts: nextAttempts,
+        ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
+      }).where(and(
+        eq(parentVerificationTokens.id, token.id),
+        eq(parentVerificationTokens.status, 'pending'),
+        eq(parentVerificationTokens.isUsed, false),
+        gt(parentVerificationTokens.expiresAt, now),
+        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
+      ));
+      return nextAttempts >= token.maxAttempts ? 'exhausted' : 'invalid';
+    }
+
+    const [consumed] = await tx.update(parentVerificationTokens).set({ isUsed: true, status: 'consumed', usedAt: now })
+      .where(and(
+        eq(parentVerificationTokens.id, token.id),
+        eq(parentVerificationTokens.status, 'pending'),
+        eq(parentVerificationTokens.isUsed, false),
+        gt(parentVerificationTokens.expiresAt, now),
+        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
+      )).returning({ id: parentVerificationTokens.id });
+    if (!consumed) return 'invalid';
+    await afterConsume(tx, token);
+    return 'consumed';
+  });
 }
 
 /**
@@ -796,7 +876,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     const derivedFullName = parsed.data.fullName.trim();
 
     const tokenJti = tokenPayload.jti || crypto.createHash('sha256').update(parsed.data.completionToken).digest('hex');
-    const tokenKey = `used_completion_token:${tokenJti}`;
+    const tokenKey = `replay:completion_token:${tokenJti}`;
 
     // Atomically consume token, verify account status, and complete profile in a single transaction
     const txResult = await db.transaction(async (tx) => {
@@ -967,17 +1047,32 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       | { ok: true; accessToken: string; refreshToken: string; expiresIn: number }
       | { ok: false; status: number; code?: string; error: string; message: string };
 
-    // Atomic token rotation inside a single database transaction with row locking
+    const [candidate] = await db.select({ id: parentRefreshTokens.id, parentId: parentRefreshTokens.parentId })
+      .from(parentRefreshTokens).where(eq(parentRefreshTokens.tokenHash, tokenHash)).limit(1);
+    if (!candidate) {
+      return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', code: 'INVALID_REFRESH_TOKEN', message: 'Invalid refresh token' });
+    }
+
+    // Lock in parent -> token order. Account suspension uses the same order before revoking sessions.
     const result = await db.transaction<RefreshResult>(async (tx) => {
-      // 1. Lock the token row to eliminate concurrent race conditions
+      const [user] = await tx
+        .select({ id: parentUsers.id, email: parentUsers.email, status: parentUsers.status })
+        .from(parentUsers)
+        .where(eq(parentUsers.id, candidate.parentId))
+        .for('update')
+        .limit(1);
+      if (!user || user.status !== 'active') {
+        return { ok: false, status: 403, code: 'ACCOUNT_SUSPENDED', error: 'Forbidden', message: 'Account suspended. Please contact support.' };
+      }
+
       const [record] = await tx
         .select()
         .from(parentRefreshTokens)
-        .where(eq(parentRefreshTokens.tokenHash, tokenHash))
+        .where(and(eq(parentRefreshTokens.id, candidate.id), eq(parentRefreshTokens.tokenHash, tokenHash)))
         .for('update')
         .limit(1);
 
-      if (!record) {
+      if (!record || record.parentId !== user.id) {
         return {
           ok: false,
           status: 401,
@@ -986,28 +1081,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           message: 'Invalid refresh token',
         };
       }
-
-      // 2. Account status check: if account is suspended, immediately reject with HTTP 403
-      const [user] = await tx
-        .select({
-          id: parentUsers.id,
-          email: parentUsers.email,
-          status: parentUsers.status,
-        })
-        .from(parentUsers)
-        .where(eq(parentUsers.id, record.parentId))
-        .limit(1);
-
-      if (!user || user.status === 'suspended') {
-        return {
-          ok: false,
-          status: 403,
-          code: 'ACCOUNT_SUSPENDED',
-          error: 'Forbidden',
-          message: 'Account suspended. Please contact support.',
-        };
-      }
-
 
       // 3. Token reuse detection: if a revoked token is presented, compromise is suspected
       if (record.isRevoked) {
@@ -1021,7 +1094,10 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           .where(
             and(
               eq(parentRefreshTokens.parentId, record.parentId),
-              eq(parentRefreshTokens.isRevoked, false)
+              or(
+                eq(parentRefreshTokens.isRevoked, false),
+                isNull(parentRefreshTokens.revokedAt)
+              )
             )
           );
 
@@ -1114,6 +1190,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
   /**
    * POST /logout
    * Revokes the provided refresh token.
+   * Idempotent: If token is already revoked, preserves the original revoked_at timestamp.
    */
   app.post('/logout', async (request, reply) => {
     const parsed = logoutSchema.safeParse(request.body);
@@ -1126,7 +1203,15 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           revokedAt: sql`NOW()`,
           updatedAt: sql`NOW()`,
         })
-        .where(eq(parentRefreshTokens.tokenHash, tokenHash));
+        .where(
+          and(
+            eq(parentRefreshTokens.tokenHash, tokenHash),
+            or(
+              eq(parentRefreshTokens.isRevoked, false),
+              isNull(parentRefreshTokens.revokedAt)
+            )
+          )
+        );
     }
 
     return reply.send({
@@ -1188,29 +1273,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     const rawCode = crypto.randomInt(100000, 1000000).toString();
     const tokenHash = hashVerificationOtp(rawCode, 'password_reset', normalizedEmail);
 
-    // Invalidate any previous unused password_reset tokens for this email to enforce single active code
-    await db
-      .update(parentVerificationTokens)
-      .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
-      .where(
-        and(
-          sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-          eq(parentVerificationTokens.type, 'password_reset'),
-          eq(parentVerificationTokens.isUsed, false)
-        )
-      );
-
-    // Persist hashed OTP in PostgreSQL table
-    await db.insert(parentVerificationTokens).values({
-      parentId: user.id,
-      email: normalizedEmail,
-      tokenHash,
-      type: 'password_reset',
-      status: 'pending',
-      attempts: 0,
-      maxAttempts: 5,
-      isUsed: false,
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000), // 15 minutes
+    await replacePendingOtp({
+      parentId: user.id, email: normalizedEmail, purpose: 'password_reset', tokenHash,
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
     });
 
     // Actually dispatch email via operational transport or emailService. Do not claim success unless delivered.
@@ -1285,168 +1350,36 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
 
-    const [user] = await db
-      .select({ id: parentUsers.id, status: parentUsers.status })
-      .from(parentUsers)
-      .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
-      .limit(1);
-
-    if (!user) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid or expired verification code',
-      });
-    }
-
-    if (user.status === 'suspended') {
-      return reply.status(403).send({
-        statusCode: 403,
-        error: 'Forbidden',
-        message: 'Account suspended. Please contact support.',
-      });
-    }
-
-    // Query latest active password_reset token from PostgreSQL
-    const [tokenRecord] = await db
-      .select()
-      .from(parentVerificationTokens)
-      .where(
-        and(
-          sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-          eq(parentVerificationTokens.type, 'password_reset'),
-          gt(parentVerificationTokens.expiresAt, new Date())
-        )
-      )
-      .orderBy(desc(parentVerificationTokens.createdAt))
-      .limit(1);
-
-    if (!tokenRecord) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid or expired verification code',
-      });
-    }
-
-    // Brute-force protection: check attempt count or invalidated status
-    if (tokenRecord.status === 'invalidated' || tokenRecord.attempts >= tokenRecord.maxAttempts) {
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        message: 'Maximum verification attempts exceeded. Please request a new code.',
-      });
-    }
-
-    if (tokenRecord.isUsed) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid or expired verification code',
-      });
-    }
-
-    if (!isVerificationOtpMatch(codeProvided, 'password_reset', normalizedEmail, tokenRecord.tokenHash)) {
-      // Atomic increment in database with condition attempts < maxAttempts to prevent concurrent race condition bypass
-      const [updatedRecord] = await db
-        .update(parentVerificationTokens)
-        .set({
-          attempts: sql`${parentVerificationTokens.attempts} + 1`,
-        })
-        .where(
-          and(
-            eq(parentVerificationTokens.id, tokenRecord.id),
-            sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`
-          )
-        )
-        .returning({
-          attempts: parentVerificationTokens.attempts,
-          maxAttempts: parentVerificationTokens.maxAttempts,
-        });
-
-      if (!updatedRecord || updatedRecord.attempts >= updatedRecord.maxAttempts) {
-        await db
-          .update(parentVerificationTokens)
-          .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
-          .where(eq(parentVerificationTokens.id, tokenRecord.id));
-
-        return reply.status(429).send({
-          statusCode: 429,
-          error: 'Too Many Requests',
-          message: 'Maximum verification attempts exceeded. Please request a new code.',
-        });
-      }
-
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Invalid or expired verification code',
-      });
-    }
-
     const newPasswordHash = await hashPassword(parsed.data.newPassword);
-
+    let verification: OtpVerifyResult;
     try {
-      await db.transaction(async (tx) => {
-        // 1. Mark verification token as consumed atomically with attempt limit guard
-        const [usedToken] = await tx
-          .update(parentVerificationTokens)
-          .set({
-            isUsed: true,
-            status: 'consumed',
-            usedAt: sql`NOW()`,
-          })
-          .where(
-            and(
-              eq(parentVerificationTokens.id, tokenRecord.id),
-              eq(parentVerificationTokens.isUsed, false),
-              sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`
-            )
-          )
-          .returning({ id: parentVerificationTokens.id });
-
-        if (!usedToken) {
-          throw new Error('VERIFICATION_ATTEMPTS_EXCEEDED_OR_USED');
+      verification = await verifyAndConsumeOtp(normalizedEmail, 'password_reset', codeProvided, async (tx, token) => {
+        const [currentUser] = await tx.select({ id: parentUsers.id, status: parentUsers.status })
+          .from(parentUsers).where(eq(parentUsers.id, token.parentId)).for('update').limit(1);
+        if (!currentUser || currentUser.status !== 'active') {
+          throw new Error(currentUser?.status === 'suspended' ? 'OTP_ACCOUNT_SUSPENDED' : 'OTP_ACCOUNT_UNAVAILABLE');
         }
-
-        // 2. Update user password
-        await tx
-          .update(parentUsers)
-          .set({
-            passwordHash: newPasswordHash,
-            updatedAt: sql`NOW()`,
-          })
-          .where(eq(parentUsers.id, user.id));
-
-        // 3. Atomically revoke all active refresh tokens for this user
-        await tx
-          .update(parentRefreshTokens)
-          .set({
-            isRevoked: true,
-            revokedAt: sql`NOW()`,
-            updatedAt: sql`NOW()`,
-          })
-          .where(
-            and(
-              eq(parentRefreshTokens.parentId, user.id),
-              eq(parentRefreshTokens.isRevoked, false)
-            )
-          );
+        const now = new Date();
+        await tx.update(parentUsers).set({ passwordHash: newPasswordHash, updatedAt: now })
+          .where(eq(parentUsers.id, currentUser.id));
+        await tx.update(parentRefreshTokens).set({ isRevoked: true, revokedAt: now, updatedAt: now })
+          .where(and(eq(parentRefreshTokens.parentId, currentUser.id), or(eq(parentRefreshTokens.isRevoked, false), isNull(parentRefreshTokens.revokedAt))));
       });
-    } catch (txErr: any) {
-      if (txErr.message === 'VERIFICATION_ATTEMPTS_EXCEEDED_OR_USED') {
-        return reply.status(429).send({
-          statusCode: 429,
-          error: 'Too Many Requests',
-          message: 'Maximum verification attempts exceeded. Please request a new code.',
-        });
-      }
-      throw txErr;
+    } catch (error: any) {
+      if (error.message === 'OTP_ACCOUNT_SUSPENDED') return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
+      if (error.message === 'OTP_ACCOUNT_UNAVAILABLE') return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid or expired verification code' });
+      throw error;
     }
-
-    return reply.send({
-      statusCode: 200,
-      message: 'Your guardian account password has been reset successfully.',
+    if (verification === 'consumed') {
+      return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
+    }
+    if (verification === 'exhausted') {
+      return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Maximum verification attempts exceeded. Please request a new code.' });
+    }
+    return reply.status(verification === 'expired' ? 400 : 401).send({
+      statusCode: verification === 'expired' ? 400 : 401,
+      error: verification === 'expired' ? 'Bad Request' : 'Unauthorized',
+      message: 'Invalid or expired verification code',
     });
   });
 
@@ -1515,32 +1448,13 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    // Invalidate any previous unused email_verification tokens for this email to enforce single active code
-    await db
-      .update(parentVerificationTokens)
-      .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
-      .where(
-        and(
-          sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-          eq(parentVerificationTokens.type, 'email_verification'),
-          eq(parentVerificationTokens.isUsed, false)
-        )
-      );
-
     // Cryptographically secure fresh 6-digit verification code with server-secret HMAC
     const rawCode = crypto.randomInt(100000, 1000000).toString();
     const tokenHash = hashVerificationOtp(rawCode, 'email_verification', normalizedEmail);
 
-    await db.insert(parentVerificationTokens).values({
-      parentId: user.id,
-      email: normalizedEmail,
-      tokenHash,
-      type: 'email_verification',
-      status: 'pending',
-      attempts: 0,
-      maxAttempts: 5,
-      isUsed: false,
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
+    await replacePendingOtp({
+      parentId: user.id, email: normalizedEmail, purpose: 'email_verification', tokenHash,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
     try {
@@ -1613,138 +1527,27 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
 
-    // Query latest email verification token strictly for the specified account email
-    const [tokenRecord] = await db
-      .select()
-      .from(parentVerificationTokens)
-      .where(
-        and(
-          sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-          eq(parentVerificationTokens.type, 'email_verification')
-        )
-      )
-      .orderBy(desc(parentVerificationTokens.createdAt))
-      .limit(1);
-
-    if (!tokenRecord) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid or expired verification token',
-      });
-    }
-
-    // Check brute-force attempt limits or invalidated status
-    if (tokenRecord.status === 'invalidated' || tokenRecord.attempts >= tokenRecord.maxAttempts) {
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        message: 'Maximum verification attempts exceeded. Please request a new verification code.',
-      });
-    }
-
-    // Check expiry
-    if (new Date(tokenRecord.expiresAt).getTime() <= Date.now()) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Verification token has expired. Please request a new verification code.',
-      });
-    }
-
-    if (tokenRecord.isUsed) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid or expired verification token',
-      });
-    }
-
-    // Compare hash with server-secret HMAC and timing-safe comparison
-    if (!isVerificationOtpMatch(codeProvided, 'email_verification', normalizedEmail, tokenRecord.tokenHash)) {
-      // Atomic increment in database to eliminate concurrent race conditions
-      const [updatedRecord] = await db
-        .update(parentVerificationTokens)
-        .set({
-          attempts: sql`${parentVerificationTokens.attempts} + 1`,
-        })
-        .where(
-          and(
-            eq(parentVerificationTokens.id, tokenRecord.id),
-            sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`
-          )
-        )
-        .returning({
-          attempts: parentVerificationTokens.attempts,
-          maxAttempts: parentVerificationTokens.maxAttempts,
-        });
-
-      if (!updatedRecord || updatedRecord.attempts >= updatedRecord.maxAttempts) {
-        await db
-          .update(parentVerificationTokens)
-          .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
-          .where(eq(parentVerificationTokens.id, tokenRecord.id));
-
-        return reply.status(429).send({
-          statusCode: 429,
-          error: 'Too Many Requests',
-          message: 'Maximum verification attempts exceeded. Please request a new verification code.',
-        });
-      }
-
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Invalid verification token',
-      });
-    }
-
+    let verification: OtpVerifyResult;
     try {
-      await db.transaction(async (tx) => {
-        // Atomic single-use marking guarded against concurrent attempt exhaustion
-        const [usedToken] = await tx
-          .update(parentVerificationTokens)
-          .set({
-            isUsed: true,
-            status: 'consumed',
-            usedAt: sql`NOW()`,
-          })
-          .where(
-            and(
-              eq(parentVerificationTokens.id, tokenRecord.id),
-              eq(parentVerificationTokens.isUsed, false),
-              sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`
-            )
-          )
-          .returning({ id: parentVerificationTokens.id });
-
-        if (!usedToken) {
-          throw new Error('VERIFICATION_ATTEMPTS_EXCEEDED_OR_USED');
-        }
-
-        await tx
-          .update(parentUsers)
-          .set({
-            emailVerified: true,
-            status: 'active',
-            updatedAt: sql`NOW()`,
-          })
-          .where(eq(parentUsers.id, tokenRecord.parentId));
+      verification = await verifyAndConsumeOtp(normalizedEmail, 'email_verification', codeProvided, async (tx, token) => {
+        const [currentUser] = await tx.select({ id: parentUsers.id, status: parentUsers.status })
+          .from(parentUsers).where(eq(parentUsers.id, token.parentId)).for('update').limit(1);
+        if (!currentUser || currentUser.status === 'suspended') throw new Error('OTP_ACCOUNT_SUSPENDED');
+        await tx.update(parentUsers).set({ emailVerified: true, status: 'active', updatedAt: new Date() })
+          .where(eq(parentUsers.id, currentUser.id));
       });
-    } catch (txErr: any) {
-      if (txErr.message === 'VERIFICATION_ATTEMPTS_EXCEEDED_OR_USED') {
-        return reply.status(429).send({
-          statusCode: 429,
-          error: 'Too Many Requests',
-          message: 'Maximum verification attempts exceeded. Please request a new verification code.',
-        });
-      }
-      throw txErr;
+    } catch (error: any) {
+      if (error.message === 'OTP_ACCOUNT_SUSPENDED') return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
+      throw error;
     }
-
-    return reply.send({
-      statusCode: 200,
-      message: 'Email verified successfully',
+    if (verification === 'consumed') return reply.send({ statusCode: 200, message: 'Email verified successfully' });
+    if (verification === 'exhausted') {
+      return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Maximum verification attempts exceeded. Please request a new verification code.' });
+    }
+    return reply.status(400).send({
+      statusCode: 400,
+      error: 'Bad Request',
+      message: verification === 'expired' ? 'Verification token has expired. Please request a new verification code.' : 'Invalid verification token',
     });
   });
 

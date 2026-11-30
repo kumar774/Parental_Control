@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" tests="5" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:19.456Z" hostname="KUMAR-SHIVA" time="0.077">
+  <properties/>
+  <testcase name="testLogout_preservesHasCompletedOnboarding_andRoutesToLogin" classname="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" time="0.075"/>
+  <testcase name="testPendingEmail_doesNotTrapStartup_routesToLoginWhenOnboardingCompleted" classname="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" time="0.001"/>
+  <testcase name="testAuthenticatedUser_bypassesBothWelcomeAndLogin" classname="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" time="0.0"/>
+  <testcase name="testFirstLaunch_unauthenticated_routesToWelcomeCarousel" classname="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" time="0.0"/>
+  <testcase name="testCompleteOnboarding_persistsFlag_andSubsequentLaunchRoutesToLogin" classname="com.parentalcontrol.parent.navigation.WelcomeOnboardingPersistenceTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

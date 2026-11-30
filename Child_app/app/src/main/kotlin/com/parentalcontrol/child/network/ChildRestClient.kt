@@ -167,6 +167,8 @@ class ChildRestClient(
 
     data class RestoredBindingResult(
         val restored: Boolean,
+        val state: String? = null,
+        val recoveryRequired: Boolean = false,
         val deviceId: String? = null,
         val parentId: String? = null,
         val childName: String? = null,
@@ -174,6 +176,9 @@ class ChildRestClient(
         val parentEmail: String? = null,
         val deviceToken: String? = null,
         val refreshToken: String? = null,
+        val consentVerified: Boolean = false,
+        val policyVersion: String? = null,
+        val consentedAt: String? = null,
         val sessionId: String? = null,
         val message: String? = null
     )
@@ -261,21 +266,32 @@ class ChildRestClient(
         if (result.code in 200..299) {
             val json = JSONObject(result.body)
             val data = json.optJSONObject("data") ?: json
+            val state = data.optionalText("state")
+            val recoveryRequired = data.optBoolean("recoveryRequired", state == "recovery_required")
             val isBound = data.optBoolean("IsGuardBind", data.optBoolean("restored", false))
             if (isBound) {
+                val deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken")
+                val refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken")
                 return@withContext RestoredBindingResult(
-                    restored = true,
+                    restored = !deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank(),
+                    state = state,
+                    recoveryRequired = recoveryRequired,
                     deviceId = data.optionalText("UserId") ?: data.optionalText("deviceId"),
                     parentId = data.optionalText("GuardUserId") ?: data.optionalText("parentId"),
                     childName = data.optionalText("GuardUserName") ?: data.optionalText("childName"),
                     setupStep = 4,
                     parentEmail = data.optionalText("GuardUserName") ?: data.optionalText("parentEmail"),
-                    deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken"),
-                    refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken"),
+                    deviceToken = deviceToken,
+                    refreshToken = refreshToken,
                     sessionId = data.optionalText("SessionId") ?: data.optionalText("sessionId")
                 )
             } else {
-                return@withContext RestoredBindingResult(restored = false, message = "Device not bound")
+                return@withContext RestoredBindingResult(
+                    restored = false,
+                    state = state,
+                    recoveryRequired = recoveryRequired,
+                    message = if (recoveryRequired) "Parent authorization is required to recover this device." else "Device not bound"
+                )
             }
         }
         val legacyResult = executeRequest("/api/v1/child/device/restore-binding", "POST", body.toString())
@@ -283,7 +299,13 @@ class ChildRestClient(
             val json = JSONObject(legacyResult.body)
             val restored = json.optBoolean("restored", false)
             if (!restored) {
-                return@withContext RestoredBindingResult(restored = false, message = json.optString("message"))
+                val state = json.optionalText("state")
+                return@withContext RestoredBindingResult(
+                    restored = false,
+                    state = state,
+                    recoveryRequired = json.optBoolean("recoveryRequired", state == "recovery_required"),
+                    message = json.optString("message")
+                )
             }
             return@withContext RestoredBindingResult(
                 restored = true,
@@ -297,6 +319,54 @@ class ChildRestClient(
             )
         }
         RestoredBindingResult(restored = false, message = result.body)
+    }
+
+    suspend fun restoreCredentialRegistrationOptions(storage: DeviceStorage): String = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("brand", Build.BRAND)
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("androidDeviceId", storage.getHardwareId())
+        }
+        val response = authenticated(storage, "/api/v1/child/restore-credential/registration-options", body.toString())
+        if (response.code !in 200..299) throw IOException("Could not prepare device recovery credential")
+        response.body
+    }
+
+    suspend fun verifyRestoreCredentialRegistration(storage: DeviceStorage, responseJson: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("brand", Build.BRAND)
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("androidDeviceId", storage.getHardwareId())
+            put("response", JSONObject(responseJson))
+        }
+        val response = authenticated(storage, "/api/v1/child/restore-credential/registration-verify", body.toString())
+        if (response.code !in 200..299) throw IOException("Could not save device recovery credential")
+    }
+
+    suspend fun restoreCredentialAuthenticationOptions(): String = withContext(Dispatchers.IO) {
+        val response = executeRequest("/api/v1/child/restore-credential/authentication-options", "POST", "{}")
+        if (response.code !in 200..299) throw IOException("Secure device recovery is unavailable")
+        response.body
+    }
+
+    suspend fun verifyRestoreCredentialAuthentication(storage: DeviceStorage, responseJson: String): RestoredBindingResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("brand", Build.BRAND)
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("androidDeviceId", storage.getHardwareId())
+            put("response", JSONObject(responseJson))
+        }
+        val response = executeRequest("/api/v1/child/restore-credential/authentication-verify", "POST", body.toString())
+        if (response.code !in 200..299) return@withContext RestoredBindingResult(restored = false, recoveryRequired = true, state = "recovery_required")
+        val json = JSONObject(response.body)
+        RestoredBindingResult(
+            restored = json.optBoolean("restored"), state = json.optString("state"),
+            deviceId = json.optionalText("deviceId"), parentId = json.optionalText("parentId"),
+            childName = json.optionalText("childName"), setupStep = json.optInt("setupStep"),
+            deviceToken = json.optionalText("deviceToken"), refreshToken = json.optionalText("refreshToken"),
+            consentVerified = json.optBoolean("consentVerified"), policyVersion = json.optionalText("policyVersion"),
+            consentedAt = json.optionalText("consentedAt")
+        )
     }
 
     suspend fun parentDownloadUrl(): String? = withContext(Dispatchers.IO) {
@@ -366,6 +436,20 @@ class ChildRestClient(
         } catch (e: Exception) {
             AssociationCheckOutcome.TransientError(null, e.localizedMessage ?: "Network unavailable.")
         }
+    }
+
+    suspend fun recordChildConsent(storage: DeviceStorage): Boolean = withContext(Dispatchers.IO) {
+        check(storage.hasConsent) { "Child must accept the policy before recording consent" }
+        val response = authenticated(
+            storage,
+            "/api/v1/child/consent",
+            JSONObject().put("policyVersion", DeviceStorage.POLICY_VERSION).toString()
+        )
+        if (response.code !in 200..299) return@withContext false
+        val json = JSONObject(response.body)
+        json.optBoolean("consentVerified") &&
+            json.optionalText("policyVersion") == DeviceStorage.POLICY_VERSION &&
+            !json.optionalText("consentedAt").isNullOrBlank()
     }
 
     suspend fun checkAssociation(storage: DeviceStorage): Boolean =

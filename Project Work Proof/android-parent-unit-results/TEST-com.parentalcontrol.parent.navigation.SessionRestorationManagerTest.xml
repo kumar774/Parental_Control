@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" tests="25" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:18.630Z" hostname="KUMAR-SHIVA" time="0.817">
+  <properties/>
+  <testcase name="testExpiredAccessToken_RefreshSucceeds_ButSubsequentVerifyFails_ReturnsExpiredOrInvalid" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.451"/>
+  <testcase name="testEmptyAccessToken_ReturnsExpiredOrInvalidImmediately" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.016"/>
+  <testcase name="testConfigurationChange_ProtectedScreen_DoesNotRequireReverification" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.012"/>
+  <testcase name="testExpiredAccessToken_SuccessfulTokenRefresh_ReturnsAuthenticated" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.017"/>
+  <testcase name="testRefresh_Http403Unknown_ReturnsNetworkUnavailable_PreservesSession" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.037"/>
+  <testcase name="testInitialVerify401_RefreshRequest408Or429_ReturnsNetworkUnavailableWithoutLogout" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.019"/>
+  <testcase name="testExpiredAccessToken_FailedTokenRefresh_ReturnsExpiredOrInvalid" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.019"/>
+  <testcase name="testInitialVerify_Http403PermissionDeniedContactSupport_DoesNotTreatAsSuspended" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.01"/>
+  <testcase name="testRefreshSuccessful_SecondVerificationNetworkFailure_ReturnsNetworkUnavailableWithoutLogout" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.012"/>
+  <testcase name="testRefreshFailure_Http403AccountSuspended_ReturnsExpiredOrInvalid" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.015"/>
+  <testcase name="testAuthScreen_DoesNotRequireRestorationVerification" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.019"/>
+  <testcase name="testInitialVerify401_RefreshRequestIOException_ReturnsNetworkUnavailableWithoutLogout" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.011"/>
+  <testcase name="testProcessDeath_ProtectedScreen_RequiresVerification" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.005"/>
+  <testcase name="testProcessDeath_NetworkUnavailable_KeepsCredentialsWithoutVerificationFlag" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.014"/>
+  <testcase name="testProcessDeath_ExpiredSession_ReturnsExpiredAndMarksProcessInvalidated" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.015"/>
+  <testcase name="testExpiredAccessToken_NoRefreshToken_ReturnsExpiredOrInvalid" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.017"/>
+  <testcase name="testInitialVerify_Http403EmailNotVerified_ReturnsUnverifiedEmail" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.012"/>
+  <testcase name="testProcessDeath_ValidSession_RestoresAndMarksProcessVerified" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.012"/>
+  <testcase name="testUnverifiedEmail_ReturnsUnverifiedEmail" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.01"/>
+  <testcase name="testInitialVerify401_RefreshRequestTimeoutOr5xx_ReturnsNetworkUnavailableWithoutLogout" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.014"/>
+  <testcase name="testValidAccessToken_ReturnsAuthenticated" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.017"/>
+  <testcase name="testRefreshFailure_Http403EmailNotVerified_ReturnsUnverifiedEmail" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.016"/>
+  <testcase name="testInitialVerify_Http403Unknown_ReturnsNetworkUnavailable_DoesNotTreatAsSuspended" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.01"/>
+  <testcase name="testNetworkUnavailableDuringSessionVerification_ReturnsNetworkUnavailableWithoutInvalidating" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.012"/>
+  <testcase name="testInitialVerify_Http403AccountSuspended_ReturnsExpiredOrInvalid" classname="com.parentalcontrol.parent.navigation.SessionRestorationManagerTest" time="0.014"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

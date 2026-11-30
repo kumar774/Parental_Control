@@ -13,7 +13,7 @@ import {
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, parentConsents, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, pairingSessions, parentConsents, childDeviceTokens, childDeviceRestoreCredentials, parentUsers } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 const deviceQuerySchema = z.object({
@@ -227,6 +227,9 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
   app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth,parentPairStatusRateLimiter]},async (request,reply) => {
     if (!z.string().uuid().safeParse(request.params.sessionId).success) return reply.code(400).send({message:'Invalid session'});
     return db.transaction(async tx => {
+      const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, request.parentUser!.id), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!activeParent) return reply.code(403).send({ message: 'Guardian account is inactive' });
       let [s] = await tx.select().from(pairingSessions).where(and(eq(pairingSessions.id,request.params.sessionId),
         eq(pairingSessions.parentId,request.parentUser!.id))).for('update');
       if (!s) return reply.code(404).send({message:'Enrollment unavailable'});
@@ -395,14 +398,16 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     const parent = request.parentUser!;
 
     return db.transaction(async (tx) => {
-      const [device] = await tx
+      const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, parent.id), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!activeParent) return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Guardian account is inactive' });
+      const [deviceSnapshot] = await tx
         .select({ id: childDevices.id, parentId: childDevices.parentId })
         .from(childDevices)
         .where(eq(childDevices.id, deviceId))
-        .for('update')
         .limit(1);
 
-      if (!device) {
+      if (!deviceSnapshot) {
         return reply.status(404).send({
           statusCode: 404,
           error: 'Not Found',
@@ -410,12 +415,25 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         });
       }
 
-      if (device.parentId !== parent.id) {
+      if (deviceSnapshot.parentId !== parent.id) {
         return reply.status(403).send({
           statusCode: 403,
           error: 'Forbidden',
           message: 'Access denied: you do not own this device',
         });
+      }
+
+      // Pairing and retirement lock sessions before device rows; keep the same order here.
+      await tx.select({ id: pairingSessions.id }).from(pairingSessions)
+        .where(and(eq(pairingSessions.childDeviceId, deviceSnapshot.id), inArray(pairingSessions.status, ['pending', 'connecting'])))
+        .orderBy(desc(pairingSessions.createdAt)).for('update');
+      const [device] = await tx.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
+        .from(childDevices).where(eq(childDevices.id, deviceSnapshot.id)).for('update').limit(1);
+      if (!device || device.parentId !== parent.id) {
+        return reply.status(409).send({ statusCode: 409, error: 'Conflict', message: 'Device association changed during removal.' });
+      }
+      if (device.isUnpaired) {
+        return reply.status(200).send({ statusCode: 200, status: 'unpaired', message: 'Device already removed', deviceId: device.id });
       }
 
       // 1. Revoke all active credentials for device (preserving historical revocation reasons)
@@ -427,6 +445,9 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
           revocationReason: 'parent_removed',
         })
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
+      await tx.update(childDeviceRestoreCredentials)
+        .set({ isRevoked: true, revokedAt: new Date() })
+        .where(and(eq(childDeviceRestoreCredentials.childDeviceId, device.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
 
       // 2. Mark device as unpaired
       await tx

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" tests="12" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:18.561Z" hostname="KUMAR-SHIVA" time="0.056">
+  <properties/>
+  <testcase name="pendingEnrollmentAndConsumedResumeDoNotOpenDashboardWithoutAChild" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.015"/>
+  <testcase name="scenario3_resumePendingAdditionalDeviceEnrollment" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.002"/>
+  <testcase name="scenario8_authenticatedBack_neverExposesLogin" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.001"/>
+  <testcase name="scenario5_existingChildRemainsVisibleAndSelected" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.001"/>
+  <testcase name="scenario10_accountSwitching_doesNotExposeAnotherParentsDevices" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.0"/>
+  <testcase name="scenario1_existingChild_plus_pairing_back_returnsToDashboard" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.023"/>
+  <testcase name="scenario6_meTab_back_returnsToDeviceTab" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.001"/>
+  <testcase name="scenario7_deviceTab_back_returnsFalseForExitBehavior" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.001"/>
+  <testcase name="scenario2_dashboardDoesNotAutoReopenPairingAfterBack" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.0"/>
+  <testcase name="scenario9_logout_preventsAuthenticatedDashboardRestoration" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.0"/>
+  <testcase name="scenario11_appRestart_restoresUnfinishedSetupOnNewAccount_withoutBypassingConsent" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.002"/>
+  <testcase name="scenario4_cancelAdditionalDeviceEnrollment_clearsPendingBannerAndKeepsExistingChild" classname="com.parentalcontrol.parent.navigation.DashboardOnboardingNavigationTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -5,7 +5,7 @@ import { eq, sql } from 'drizzle-orm';
 import { buildApp } from '../../../src/app';
 import { db, pool } from '../../../src/db/index';
 import { adminUsers, adminSessions, adminAuthAuditLogs } from '../../../src/db/schema/admin-auth';
-import { parentUsers, childDevices, adminControlAuditLogs, parentRefreshTokens } from '../../../src/db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, childDeviceRestoreCredentials, adminControlAuditLogs, parentRefreshTokens } from '../../../src/db/schema/parental-control';
 import { generateRandomToken, sha256, hashPassword } from '../../../src/utils/crypto-vault';
 import { setHealthProbeOverridesForTest, probePostgres, probeRedis } from '../../../src/services/health-probe.service';
 import { setControlAuditOverrideForTest } from '../../../src/routes/admin/dashboard.routes';
@@ -1203,6 +1203,17 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
       lastSeenAt: new Date(),
       bindingCompletedAt: new Date(),
     });
+    const childRefreshHash = crypto.createHash('sha256').update(`active-child-refresh-${childDeviceId}`).digest('hex');
+    await db.insert(childDeviceTokens).values({
+      deviceId: childDeviceId, parentId: parentAuthTestId, refreshTokenHash: childRefreshHash,
+      currentJti: crypto.randomUUID(), expiresAt: new Date(Date.now() + 86400000),
+    });
+    const restoreCredentialId = `restore-${crypto.randomUUID()}`;
+    await db.insert(childDeviceRestoreCredentials).values({
+      childDeviceId, parentId: parentAuthTestId, credentialId: restoreCredentialId,
+      userHandle: crypto.randomUUID(), publicKey: Buffer.from('synthetic-public-key').toString('base64'),
+      deviceBrand: 'Google', deviceModel: 'Pixel 8', androidDeviceId: 'synthetic-device-id',
+    });
 
     // 16a. Parent logs in via FastifyRestClient login endpoint
     const resLoginActive = await readyApp!.inject({
@@ -1377,6 +1388,11 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
       },
     });
     assert.equal(resSuspend.statusCode, 200);
+    const [childTokenAfterSuspend] = await db.select().from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, childDeviceId));
+    const [restoreCredentialAfterSuspend] = await db.select().from(childDeviceRestoreCredentials).where(eq(childDeviceRestoreCredentials.credentialId, restoreCredentialId));
+    assert.equal(childTokenAfterSuspend.isRevoked, true);
+    assert.equal(childTokenAfterSuspend.revocationReason, 'parent_suspended');
+    assert.equal(restoreCredentialAfterSuspend.isRevoked, true);
 
     // 16e. The PREVIOUSLY ISSUED token is immediately rejected on /api/v1/auth/me with HTTP 403 Forbidden
     const resMeSuspended = await readyApp!.inject({

@@ -125,7 +125,6 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
 
                 if (isValidNewEnrollment) {
                     showConfirmDialog = false
-                    storage.acceptPolicy()
 
                     // Atomic storage of pairing session + pending ACK
                     storage.savePairingSessionWithPendingAck(
@@ -162,7 +161,6 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     } else if (result.alreadyConnected && !result.deviceToken.isNullOrBlank() && !result.deviceId.isNullOrBlank()) {
                         // Direct authenticated recovery via guardian permanent binding code
                         showConfirmDialog = false
-                        storage.acceptPolicy()
                         storage.clearPendingPairAck()
                         storage.savePairingSession(
                             deviceId = result.deviceId!!,
@@ -186,7 +184,6 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                             (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
                         if (isRestoreValid) {
-                            storage.acceptPolicy()
                             if (!restore.sessionId.isNullOrBlank()) {
                                 storage.savePairingSessionWithPendingAck(
                                     deviceId = restore.deviceId!!,
@@ -225,7 +222,11 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                             }
                         } else {
                             // Do NOT report false success or advance setup without valid credentials
-                            error = "Device is recognized, but local credentials are missing. Please complete pairing with parent."
+                            error = if (restore.recoveryRequired) {
+                                "This device is already connected, but secure recovery is needed before setup can continue."
+                            } else {
+                                "Device is recognized, but local credentials are missing. Please complete pairing with parent."
+                            }
                         }
                     }
                 } else {
@@ -247,8 +248,9 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     BackHandler { back() }
 
     LaunchedEffect(Unit) {
-        PairAckRetryManager.ackCompletionFlow.collect { outcome ->
-            when (outcome) {
+        PairAckRetryManager.ackCompletionFlow.collect { completion ->
+            if (storage.activeSessionId() != completion.sessionId) return@collect
+            when (val outcome = completion.result) {
                 AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
                     if (storage.isPairingFinalized()) {
                         storage.setupStage = SetupStage.STARTED
@@ -299,7 +301,6 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
                     if (isRestoreValid) {
-                        storage.acceptPolicy()
                         if (!restore.sessionId.isNullOrBlank()) {
                             storage.savePairingSessionWithPendingAck(
                                 deviceId = restore.deviceId!!,

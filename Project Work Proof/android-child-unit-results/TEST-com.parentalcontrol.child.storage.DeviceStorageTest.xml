@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.child.storage.DeviceStorageTest" tests="22" skipped="0" failures="0" errors="0" timestamp="2026-11-30T10:29:43.826Z" hostname="KUMAR-SHIVA" time="0.239">
+  <properties/>
+  <testcase name="testClearPairingSessionResetsToUnpaired" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.004"/>
+  <testcase name="testCorruptNonUuidParentIdTriggersRepairState" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.014"/>
+  <testcase name="consentAndPendingEnrollmentSurviveStorageRecreation" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.07"/>
+  <testcase name="testPendingPairAckPersistenceAndClear" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.008"/>
+  <testcase name="testMissingRefreshTokenTriggersRepairState" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.053"/>
+  <testcase name="testLegacySetupStartedBooleanMigratesToStartedStage" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.002"/>
+  <testcase name="testClearPairingSessionRetainsPendingUnpairUntilConfirmed" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="testCorruptNonUuidDeviceIdTriggersRepairState" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.003"/>
+  <testcase name="enrollmentCannotStartBeforeConsent" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.002"/>
+  <testcase name="testBlankRefreshTokenTriggersRepairState" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="testSavePairingSessionWithPendingAckAtomic" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.002"/>
+  <testcase name="testSavePairingSessionPersistsCorrectlyWithValidUUIDs" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.0"/>
+  <testcase name="testAtomicSavePairingSessionWithPendingAckWithoutPollingToken" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="testPendingUnpairPersistenceAndClear" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="testMissingDeviceTokenTriggersRepairState" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="credentialPersistenceAtomicallyReplacesPendingChallengeWithReceipt" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.002"/>
+  <testcase name="testPendingPairAckPersistenceWithoutPollingToken" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.026"/>
+  <testcase name="testUpdateTokensPersistsNewTokens" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.011"/>
+  <testcase name="testSetupStageLifecycleAndRestartRestoration" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.006"/>
+  <testcase name="testInitialStateIsUnpaired" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.007"/>
+  <testcase name="verifiedConsentRestoreRejectsUnknownPolicyVersion" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.001"/>
+  <testcase name="verifiedConsentRestoreKeepsBackendTimestampAndPolicyVersion" classname="com.parentalcontrol.child.storage.DeviceStorageTest" time="0.005"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.viewmodel.RulesViewModelTest" tests="3" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:20.356Z" hostname="KUMAR-SHIVA" time="0.042">
+  <properties/>
+  <testcase name="loadRules_subscribesToScreenTimeAndWebFilter" classname="com.parentalcontrol.parent.viewmodel.RulesViewModelTest" time="0.017"/>
+  <testcase name="toggleSafeSearch_updatesState" classname="com.parentalcontrol.parent.viewmodel.RulesViewModelTest" time="0.012"/>
+  <testcase name="setDailyLimit_updatesConfigLimit" classname="com.parentalcontrol.parent.viewmodel.RulesViewModelTest" time="0.012"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

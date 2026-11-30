@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.pairing.DevicePairingContractTest" tests="14" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:19.545Z" hostname="KUMAR-SHIVA" time="0.135">
+  <properties/>
+  <testcase name="testMissingOrMalformedExpiresAtRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.042"/>
+  <testcase name="approvalAndTerminalStatesDoNotExposeABindingCode" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.002"/>
+  <testcase name="testConfirmPairingRejectsInvalidUuidOrCode" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.043"/>
+  <testcase name="testPairingSuccessHandlerEnforcesSingleConsumptionAndSessionMatch" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <testcase name="testExactChildGeneratedPayloadAccepted" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.011"/>
+  <testcase name="testWrongVersionPayloadRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <testcase name="testNonJsonPlainStringRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.0"/>
+  <testcase name="testInvalidCodeOrMalformedSessionIdRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <testcase name="manualCodeIsPermanentAndValidatesNineDigits" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <testcase name="testValidResultRequiresNonNullSessionIdAndExpiresAt" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <testcase name="testMalformedJsonOrMissingSessionIdRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.003"/>
+  <testcase name="testWrongTypePayloadRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.003"/>
+  <testcase name="testFormatNineDigitCode" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.021"/>
+  <testcase name="testExpiredChildPayloadRejected" classname="com.parentalcontrol.parent.pairing.DevicePairingContractTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

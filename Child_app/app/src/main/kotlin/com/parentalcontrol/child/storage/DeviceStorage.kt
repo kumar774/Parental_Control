@@ -83,10 +83,25 @@ class DeviceStorage internal constructor(
             .commit())
     }
 
+    fun restoreVerifiedPolicy(policyVersion: String, consentedAt: String) {
+        require(policyVersion == POLICY_VERSION)
+        val parsedAt = java.time.Instant.parse(consentedAt)
+        require(parsedAt.toEpochMilli() <= System.currentTimeMillis() + 300_000)
+        val hid = if (appContext != null) getHardwareUuid() else (installationId ?: return)
+        check(prefs.edit().putString("policy", policyVersion)
+            .putString("acceptedAt", parsedAt.toString())
+            .putString("installation", hid).commit())
+    }
+
     val installationId: String? get() = prefs.getString("installation", null) ?: appContext?.let { getHardwareUuid() }
     val acceptedAt: String? get() = prefs.getString("acceptedAt", null)
     val hasConsent: Boolean get() = prefs.getString("policy", null) == POLICY_VERSION &&
         acceptedAt != null && installationId != null
+
+    val hasRestoreCredential: Boolean get() = prefs.getBoolean("restore_credential_synced", false)
+    fun markRestoreCredentialSynced() {
+        check(prefs.edit().putBoolean("restore_credential_synced", true).commit())
+    }
 
     var setupStage: SetupStage
         get() {
@@ -145,12 +160,14 @@ class DeviceStorage internal constructor(
         return !value.isNullOrBlank() && uuidRegex.matches(value)
     }
 
+    @Synchronized
     fun savePairingSession(
         deviceId: String,
         deviceToken: String,
         parentId: String,
         childName: String,
-        refreshToken: String? = null
+        refreshToken: String? = null,
+        sessionId: String? = null
     ) {
         val editor = prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .putString(KEY_DEVICE_ID, deviceId)
@@ -163,6 +180,8 @@ class DeviceStorage internal constructor(
         if (!refreshToken.isNullOrBlank()) {
             editor.putString(KEY_REFRESH_TOKEN, refreshToken)
         }
+        if (!sessionId.isNullOrBlank()) editor.putString(KEY_ACTIVE_SESSION_ID, sessionId)
+        else editor.remove(KEY_ACTIVE_SESSION_ID)
         check(editor.commit())
     }
 
@@ -228,6 +247,7 @@ class DeviceStorage internal constructor(
         return isPaired() && getPendingPairAck() == null
     }
 
+    @Synchronized
     fun savePairingSessionWithPendingAck(
         deviceId: String,
         deviceToken: String,
@@ -244,6 +264,7 @@ class DeviceStorage internal constructor(
             .putString(KEY_CHILD_NAME, childName)
             .putString(KEY_STATUS, PairingStatus.PAIRED.name)
             .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
+            .putString(KEY_ACTIVE_SESSION_ID, sessionId)
             .putString(KEY_PENDING_ACK_SESSION_ID, sessionId)
 
         if (!pollingToken.isNullOrBlank()) {
@@ -258,6 +279,7 @@ class DeviceStorage internal constructor(
         check(editor.commit())
     }
 
+    @Synchronized
     fun clearPairingSession() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt")
@@ -270,6 +292,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_PAIRED_AT)
             .remove(KEY_PENDING_ACK_SESSION_ID)
             .remove(KEY_PENDING_ACK_POLLING_TOKEN)
+            .remove(KEY_ACTIVE_SESSION_ID)
             .apply()
     }
 
@@ -278,6 +301,7 @@ class DeviceStorage internal constructor(
      * upon terminal ACK rejection or corrupted session discovery so the child device does not
      * remain falsely paired.
      */
+    @Synchronized
     fun markPairingRequiresRepair() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt")
@@ -291,8 +315,9 @@ class DeviceStorage internal constructor(
             .apply()
     }
 
+    @Synchronized
     fun savePendingPairAck(sessionId: String, pollingToken: String? = null) {
-        val editor = prefs.edit().putString(KEY_PENDING_ACK_SESSION_ID, sessionId)
+        val editor = prefs.edit().putString(KEY_PENDING_ACK_SESSION_ID, sessionId).putString(KEY_ACTIVE_SESSION_ID, sessionId)
         if (!pollingToken.isNullOrBlank()) {
             editor.putString(KEY_PENDING_ACK_POLLING_TOKEN, pollingToken)
         } else {
@@ -301,6 +326,7 @@ class DeviceStorage internal constructor(
         editor.apply()
     }
 
+    @Synchronized
     fun getPendingPairAck(): Pair<String, String?>? {
         val sid = prefs.getString(KEY_PENDING_ACK_SESSION_ID, null)
         val token = prefs.getString(KEY_PENDING_ACK_POLLING_TOKEN, null)
@@ -312,11 +338,33 @@ class DeviceStorage internal constructor(
         return if (!sid.isNullOrBlank()) sid else null
     }
 
+    @Synchronized
     fun clearPendingPairAck() {
         check(prefs.edit()
             .remove(KEY_PENDING_ACK_SESSION_ID)
             .remove(KEY_PENDING_ACK_POLLING_TOKEN)
             .commit())
+    }
+
+    @Synchronized
+    fun activeSessionId(): String? = prefs.getString(KEY_ACTIVE_SESSION_ID, null)
+
+    @Synchronized
+    fun isPendingAckSession(sessionId: String): Boolean =
+        prefs.getString(KEY_PENDING_ACK_SESSION_ID, null) == sessionId
+
+    @Synchronized
+    fun clearPendingPairAckIfSessionMatches(sessionId: String): Boolean {
+        if (prefs.getString(KEY_PENDING_ACK_SESSION_ID, null) != sessionId) return false
+        check(prefs.edit().remove(KEY_PENDING_ACK_SESSION_ID).remove(KEY_PENDING_ACK_POLLING_TOKEN).commit())
+        return true
+    }
+
+    @Synchronized
+    fun markPairingRequiresRepairIfPendingSessionMatches(sessionId: String): Boolean {
+        if (prefs.getString(KEY_PENDING_ACK_SESSION_ID, null) != sessionId) return false
+        markPairingRequiresRepair()
+        return true
     }
 
     fun markPendingUnpair(deviceId: String, deviceToken: String, refreshToken: String? = null) {
@@ -371,6 +419,7 @@ class DeviceStorage internal constructor(
         const val KEY_PAIRED_AT = "paired_at_epoch_ms"
         const val KEY_PENDING_ACK_SESSION_ID = "pending_ack_session_id"
         const val KEY_PENDING_ACK_POLLING_TOKEN = "pending_ack_polling_token"
+        const val KEY_ACTIVE_SESSION_ID = "active_pairing_session_id"
         const val KEY_PENDING_UNPAIR_DEVICE_ID = "pending_unpair_device_id"
         const val KEY_PENDING_UNPAIR_DEVICE_TOKEN = "pending_unpair_device_token"
         const val KEY_PENDING_UNPAIR_REFRESH_TOKEN = "pending_unpair_refresh_token"

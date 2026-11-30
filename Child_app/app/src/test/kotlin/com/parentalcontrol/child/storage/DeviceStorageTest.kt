@@ -52,6 +52,21 @@ class DeviceStorageTest {
         assertEquals(installation, deviceStorage.installationId)
     }
 
+    @Test
+    fun verifiedConsentRestoreKeepsBackendTimestampAndPolicyVersion() {
+        deviceStorage.acceptPolicy()
+        val backendTimestamp = "2024-04-03T02:01:00Z"
+        deviceStorage.restoreVerifiedPolicy(DeviceStorage.POLICY_VERSION, backendTimestamp)
+        assertEquals(backendTimestamp, deviceStorage.acceptedAt)
+        assertTrue(deviceStorage.hasConsent)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun verifiedConsentRestoreRejectsUnknownPolicyVersion() {
+        deviceStorage.acceptPolicy()
+        deviceStorage.restoreVerifiedPolicy("unknown", "2024-04-03T02:01:00Z")
+    }
+
     @Test(expected = IllegalStateException::class)
     fun enrollmentCannotStartBeforeConsent() {
         deviceStorage.saveEnrollment(Enrollment(UUID.randomUUID().toString(), null))

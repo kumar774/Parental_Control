@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { and, count, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, childDeviceRestoreCredentials, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
@@ -549,8 +549,21 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
 
     // 5. Fail-closed state mutation & mandatory audit logging
     try {
+      let statusChangedConcurrently = false;
+      let parentDisappeared = false;
       await db.transaction(async (tx) => {
-        // Update user status
+        const [lockedParent] = await tx.select({ id: parentUsers.id, status: parentUsers.status })
+          .from(parentUsers).where(eq(parentUsers.id, parent.id)).for('update').limit(1);
+        if (!lockedParent) {
+          parentDisappeared = true;
+          return;
+        }
+        if (lockedParent.status === targetStatus) {
+          statusChangedConcurrently = true;
+          return;
+        }
+
+        // The parent row lock serializes suspension with parent/child token rotation and recovery.
         await tx
           .update(parentUsers)
           .set({
@@ -574,6 +587,12 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
                 eq(parentRefreshTokens.isRevoked, false)
               )
             );
+          await tx.update(childDeviceTokens)
+            .set({ isRevoked: true, revokedAt: sql`NOW()`, revocationReason: 'parent_suspended' })
+            .where(and(eq(childDeviceTokens.parentId, parent.id), eq(childDeviceTokens.isRevoked, false)));
+          await tx.update(childDeviceRestoreCredentials)
+            .set({ isRevoked: true, revokedAt: sql`NOW()` })
+            .where(and(eq(childDeviceRestoreCredentials.parentId, parent.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
         }
 
         // Record mandatory audit within transaction boundary
@@ -601,6 +620,8 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           });
         }
       });
+      if (parentDisappeared) return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Parent account not found' });
+      if (statusChangedConcurrently) return reply.status(409).send({ statusCode: 409, error: 'Conflict', message: `Parent account is already ${targetStatus}` });
     } catch (err: any) {
       app.log.error({ err: err?.message, parentId, targetStatus }, 'Parent account status mutation failed');
       return reply.status(500).send({

@@ -203,6 +203,39 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'constraint', table: 'users', name: 'users_binding_code_format_check' },
     { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_per_parent' },
   ],
+  '0017_child_device_restore_credentials.sql': [
+    { type: 'table', name: 'child_device_restore_credentials' },
+    { type: 'table', name: 'child_restore_challenges' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'child_device_id' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'parent_id' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'credential_id' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'public_key' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_brand' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_model' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'android_device_id' },
+    { type: 'column', table: 'child_restore_challenges', name: 'challenge' },
+    { type: 'column', table: 'child_restore_challenges', name: 'purpose' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_device_active' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_user_handle' },
+    { type: 'index', table: 'child_restore_challenges', name: 'idx_child_restore_challenges_expiry' },
+    { type: 'table_privilege', table: 'child_device_restore_credentials', role: 'parental_admin', privilege: 'SELECT' },
+    { type: 'table_privilege', table: 'child_restore_challenges', role: 'parental_admin', privilege: 'UPDATE' },
+  ],
+  '0018_child_token_pairing_session.sql': [
+    { type: 'column', table: 'child_device_tokens', name: 'pairing_session_id', isNullable: 'YES' },
+    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_pairing_session' },
+    { type: 'table_privilege', table: 'child_device_tokens', role: 'parental_admin', privilege: 'UPDATE' },
+  ],
+  '0019_child_device_consent.sql': [
+    { type: 'table', name: 'child_device_consents' },
+    { type: 'column', table: 'child_device_consents', name: 'child_device_id' },
+    { type: 'column', table: 'child_device_consents', name: 'policy_version' },
+    { type: 'column', table: 'child_device_consents', name: 'consented_at' },
+    { type: 'constraint', table: 'child_device_consents', name: 'child_device_consents_device_policy_unique' },
+    { type: 'index', table: 'child_device_consents', name: 'idx_child_device_consents_device' },
+    { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'SELECT' },
+    { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'INSERT' },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {
@@ -384,34 +417,26 @@ export async function isMigrationRetiredSatisfied(
   retiringMigration: string,
   appliedSet: Set<string>
 ): Promise<boolean> {
-  if (appliedSet.has(retiringMigration)) {
+  const authoritativeSuccessors: Record<string, string[]> = {
+    '0015_pairing_architecture_and_cleanup.sql': [
+      '0016_complete_pairing_lifecycle_and_cleanup.sql',
+    ],
+  };
+  const acceptedRecords = [retiringMigration, ...(authoritativeSuccessors[retiringMigration] ?? [])];
+  if (acceptedRecords.some((name) => appliedSet.has(name))) {
     return true;
   }
   try {
     const trackingCheck = await client.query(
-      `SELECT 1 FROM public.schema_migrations WHERE name = $1 LIMIT 1;`,
-      [retiringMigration]
+      `SELECT name FROM public.schema_migrations WHERE name = ANY($1::text[]) LIMIT 1;`,
+      [acceptedRecords]
     );
     if (trackingCheck.rows.length > 0) {
-      appliedSet.add(retiringMigration);
+      appliedSet.add(trackingCheck.rows[0].name);
       return true;
     }
   } catch {
     // schema_migrations may not be queryable yet in rare bootstrap cases
-  }
-
-  if (retiringMigration === '0015_pairing_architecture_and_cleanup.sql') {
-    const colCheck = await client.query(
-      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'child_devices' AND column_name = 'android_device_id' LIMIT 1;`
-    );
-    return colCheck.rows.length > 0;
-  }
-
-  if (retiringMigration === '0016_complete_pairing_lifecycle_and_cleanup.sql') {
-    const conCheck = await client.query(
-      `SELECT 1 FROM pg_constraint WHERE conname = 'users_binding_code_format_check' LIMIT 1;`
-    );
-    return conCheck.rows.length > 0;
   }
 
   return false;
@@ -541,9 +566,7 @@ export async function runMigrations(customClient?: any) {
     // Never mark a migration as applied if it is missing guaranteed objects.
     // If a migration is partially present, fail closed with a clear FATAL error.
     for (const [scriptName, guarantees] of Object.entries(MIGRATION_GUARANTEES)) {
-      if (appliedSet.has(scriptName)) {
-        continue;
-      }
+      const recordedApplied = appliedSet.has(scriptName);
 
       let passedCount = 0;
       const missingObjects: string[] = [];
@@ -585,6 +608,7 @@ export async function runMigrations(customClient?: any) {
       }
 
       if (passedCount === guarantees.length && guarantees.length > 0) {
+        if (recordedApplied) continue;
         // All guaranteed schema objects are present in the database.
         // Record as legitimately baselined in schema_migrations.
         await client.query(
@@ -592,11 +616,11 @@ export async function runMigrations(customClient?: any) {
           [scriptName]
         );
         appliedSet.add(scriptName);
-      } else if ((passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
+      } else if (recordedApplied || (passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
         // Incomplete / partial migration state detected!
         // Never mark as completed; fail closed.
         throw new Error(
-          `[Migration Runner FATAL] Incomplete schema detected for ${scriptName}: ` +
+          `[Migration Runner FATAL] ${recordedApplied ? 'Recorded migration schema drift' : 'Incomplete schema detected'} for ${scriptName}: ` +
           `${passedCount}/${guarantees.length} guaranteed schema objects exist. ` +
           `Missing: ${missingObjects.join(', ')}. ` +
           (partialNameMatches.length > 0 ? `Partial catalog conflicts: ${partialNameMatches.join(', ')}. ` : '') +

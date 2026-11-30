@@ -93,6 +93,20 @@ export const childDevices = pgTable(
   ]
 );
 
+export const childDeviceConsents = pgTable(
+  'child_device_consents',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    childDeviceId: uuid('child_device_id').notNull().references(() => childDevices.id, { onDelete: 'cascade' }),
+    policyVersion: varchar('policy_version', { length: 32 }).notNull(),
+    consentedAt: timestamp('consented_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('child_device_consents_device_policy_unique').on(table.childDeviceId, table.policyVersion),
+    index('idx_child_device_consents_device').on(table.childDeviceId),
+  ]
+);
+
 /**
  * Child Device Tokens.
  * Implements full credential lifecycle: rotating refresh token hashes, short-lived JWT jti tracking,
@@ -106,6 +120,7 @@ export const childDeviceTokens = pgTable(
     deviceId: uuid('device_id')
       .notNull()
       .references(() => childDevices.id, { onDelete: 'cascade' }),
+    pairingSessionId: uuid('pairing_session_id'),
     parentId: uuid('parent_id')
       .notNull()
       .references(() => parentUsers.id, { onDelete: 'cascade' }),
@@ -121,9 +136,52 @@ export const childDeviceTokens = pgTable(
   },
   (table) => [
     index('idx_child_device_tokens_device').on(table.deviceId),
+    index('idx_child_device_tokens_pairing_session').on(table.pairingSessionId),
     index('idx_child_device_tokens_hash').on(table.refreshTokenHash),
     index('idx_child_device_tokens_jti').on(table.currentJti),
   ]
+);
+
+/** System-managed WebAuthn restore credentials for silent recovery after app reinstall/data clear. */
+export const childDeviceRestoreCredentials = pgTable(
+  'child_device_restore_credentials',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    childDeviceId: uuid('child_device_id').notNull().references(() => childDevices.id, { onDelete: 'cascade' }),
+    parentId: uuid('parent_id').notNull().references(() => parentUsers.id, { onDelete: 'cascade' }),
+    credentialId: text('credential_id').notNull().unique(),
+    userHandle: text('user_handle').notNull(),
+    publicKey: text('public_key').notNull(),
+    signatureCounter: bigint('signature_counter', { mode: 'number' }).notNull().default(0),
+    transports: jsonb('transports').$type<string[]>().notNull().default([]),
+    deviceBrand: varchar('device_brand', { length: 64 }).notNull(),
+    deviceModel: varchar('device_model', { length: 255 }).notNull(),
+    androidDeviceId: varchar('android_device_id', { length: 128 }).notNull(),
+    isRevoked: boolean('is_revoked').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_child_restore_credentials_device_active').on(table.childDeviceId, table.createdAt),
+    index('idx_child_restore_credentials_user_handle').on(table.userHandle),
+  ],
+);
+
+/** Short-lived one-use challenges shared across backend instances through PostgreSQL. */
+export const childRestoreChallenges = pgTable(
+  'child_restore_challenges',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    challenge: varchar('challenge', { length: 128 }).notNull().unique(),
+    purpose: varchar('purpose', { length: 20 }).notNull(),
+    childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'cascade' }),
+    parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_child_restore_challenges_expiry').on(table.expiresAt)],
 );
 
 /**

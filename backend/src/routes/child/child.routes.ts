@@ -2,13 +2,14 @@ import crypto from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
-import { eq, and, inArray, sql } from 'drizzle-orm';
+import { eq, and, inArray, sql, desc } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, childDeviceConsents, childDeviceRestoreCredentials, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
 import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey } from '../../services/enrollment.service';
+import { completeRestoreAuthentication, completeRestoreRegistration, createRestoreAuthenticationOptions, createRestoreRegistrationOptions } from '../../services/child-restore-credential.service';
 
 const childPairSessionRateLimiter = createParentRateLimiter({
   windowSeconds: 3600,
@@ -156,6 +157,51 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     status:'associated',deviceId:request.childDevice!.id,parentId:request.childDevice!.parentId,
   }));
 
+  app.post('/consent', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
+    const parsed = z.object({ policyVersion: z.literal('v1.0') }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ message: 'Unsupported child policy version' });
+    const device = request.childDevice!;
+    return db.transaction(async (tx) => {
+      const [parent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, device.parentId), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!parent) return reply.code(403).send({ message: 'Parent account is no longer active' });
+      const [activeDevice] = await tx.select({ id: childDevices.id })
+        .from(childDevices).where(and(eq(childDevices.id, device.id), eq(childDevices.parentId, device.parentId), eq(childDevices.isUnpaired, false)))
+        .for('update').limit(1);
+      if (!activeDevice) return reply.code(403).send({ message: 'Device association is no longer active' });
+      await tx.insert(childDeviceConsents).values({ childDeviceId: device.id, policyVersion: parsed.data.policyVersion })
+        .onConflictDoNothing({ target: [childDeviceConsents.childDeviceId, childDeviceConsents.policyVersion] });
+      const [consent] = await tx.select({ policyVersion: childDeviceConsents.policyVersion, consentedAt: childDeviceConsents.consentedAt })
+        .from(childDeviceConsents).where(and(eq(childDeviceConsents.childDeviceId, device.id), eq(childDeviceConsents.policyVersion, parsed.data.policyVersion))).limit(1);
+      if (!consent) throw new Error('Child consent receipt could not be stored');
+      return { consentVerified: true, policyVersion: consent.policyVersion, consentedAt: consent.consentedAt.toISOString() };
+    });
+  });
+
+  const restoreDeviceMetadata = z.object({
+    brand: z.string().trim().min(1).max(64),
+    model: z.string().trim().min(1).max(255),
+    androidDeviceId: z.string().trim().min(4).max(128),
+  });
+  app.post('/restore-credential/registration-options', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
+    const metadata = restoreDeviceMetadata.safeParse(request.body);
+    if (!metadata.success) return reply.code(400).send({ message: 'Invalid device metadata' });
+    const device = request.childDevice!;
+    return createRestoreRegistrationOptions(device.id, device.parentId, metadata.data.brand, metadata.data.model, metadata.data.androidDeviceId);
+  });
+  app.post('/restore-credential/registration-verify', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
+    const parsed = restoreDeviceMetadata.extend({ response: z.record(z.unknown()) }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ message: 'Invalid restore credential response' });
+    const device = request.childDevice!;
+    return completeRestoreRegistration(device.id, device.parentId, parsed.data as any);
+  });
+  app.post('/restore-credential/authentication-options', { preHandler: [childPairAttemptRateLimiter] }, async () => createRestoreAuthenticationOptions());
+  app.post('/restore-credential/authentication-verify', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
+    const parsed = restoreDeviceMetadata.extend({ response: z.record(z.unknown()) }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ message: 'Invalid restore credential response' });
+    return completeRestoreAuthentication(parsed.data as any);
+  });
+
   /**
    * POST /api/v1/child/refresh-token
    * Rotating refresh credential exchange:
@@ -184,16 +230,35 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     const tokenHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
 
     try {
+      const [candidate] = await db.select({ id: childDeviceTokens.id, deviceId: childDeviceTokens.deviceId, parentId: childDeviceTokens.parentId })
+        .from(childDeviceTokens).where(eq(childDeviceTokens.refreshTokenHash, tokenHash)).limit(1);
+      if (!candidate) {
+        return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', code: 'REFRESH_TOKEN_INVALID', message: 'Invalid or already rotated refresh token' });
+      }
+
       const result = await db.transaction(async (tx) => {
-        // 1. SELECT ... FOR UPDATE on token record to lock row against concurrent rotation
+        // Lock in association order: parent -> device -> token. Unpair/removal and restore use
+        // the same order, preventing token-first deadlocks and serializing suspension with rotation.
+        const [parent] = await tx.select({ status: parentUsers.status }).from(parentUsers)
+          .where(eq(parentUsers.id, candidate.parentId)).for('update').limit(1);
+        if (!parent || parent.status !== 'active') {
+          return { error: 'Parent account is suspended or inactive', status: 403, code: 'PARENT_INACTIVE' };
+        }
+
+        const [device] = await tx.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
+          .from(childDevices).where(eq(childDevices.id, candidate.deviceId)).for('update').limit(1);
+        if (!device || device.parentId !== candidate.parentId || device.isUnpaired) {
+          return { error: 'Device has been unpaired from parent account', status: 401, code: 'ASSOCIATION_REVOKED' };
+        }
+
         const [tokenRecord] = await tx
           .select()
           .from(childDeviceTokens)
-          .where(eq(childDeviceTokens.refreshTokenHash, tokenHash))
+          .where(and(eq(childDeviceTokens.id, candidate.id), eq(childDeviceTokens.refreshTokenHash, tokenHash)))
           .for('update')
           .limit(1);
 
-        if (!tokenRecord) {
+        if (!tokenRecord || tokenRecord.deviceId !== device.id || tokenRecord.parentId !== candidate.parentId) {
           return { error: 'Invalid or already rotated refresh token', status: 401, code: 'REFRESH_TOKEN_INVALID' };
         }
 
@@ -222,28 +287,6 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             status: 401,
             code: isRecentRotation ? 'REFRESH_TOKEN_ROTATION_RACE' : 'REFRESH_TOKEN_REVOKED',
           };
-        }
-
-        // Verify device state
-        const [device] = await tx
-          .select({ id: childDevices.id, isUnpaired: childDevices.isUnpaired })
-          .from(childDevices)
-          .where(eq(childDevices.id, tokenRecord.deviceId))
-          .limit(1);
-
-        if (!device || device.isUnpaired) {
-          return { error: 'Device has been unpaired from parent account', status: 401, code: 'ASSOCIATION_REVOKED' };
-        }
-
-        // Verify parent state
-        const [parent] = await tx
-          .select({ status: parentUsers.status })
-          .from(parentUsers)
-          .where(eq(parentUsers.id, tokenRecord.parentId))
-          .limit(1);
-
-        if (!parent || parent.status !== 'active') {
-          return { error: 'Parent account is suspended or inactive', status: 403, code: 'PARENT_INACTIVE' };
         }
 
         // Conditional update ensures exactly 1 row transitioned from isRevoked = false to true
@@ -297,6 +340,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         await tx.insert(childDeviceTokens).values({
           deviceId: tokenRecord.deviceId,
           parentId: tokenRecord.parentId,
+          pairingSessionId: tokenRecord.pairingSessionId,
           refreshTokenHash: newRefreshTokenHash,
           currentJti: newJti,
           isRevoked: false,
@@ -396,16 +440,18 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
     return db.transaction(async (tx) => {
       let targetDeviceId: string | null = null;
+      let candidateTokenId: string | null = null;
+      let candidateParentId: string | null = null;
+      let candidateWasRefresh = false;
 
-      // 1. Try Bearer access token authentication with row lock
+      // Read a candidate first; lock session -> device -> token below, matching removal/ACK order.
       if (authHeader && authHeader.startsWith('Bearer ')) {
         const token = authHeader.substring(7);
         try {
           const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ChildDeviceJwtPayload;
           if (decoded?.deviceId && decoded?.role === 'child' && decoded?.jti) {
-            // Verify current token inside transaction with row lock
-            const [tokenRecord] = await tx
-              .select()
+            const [candidate] = await tx
+              .select({ id: childDeviceTokens.id, deviceId: childDeviceTokens.deviceId, parentId: childDeviceTokens.parentId, isRevoked: childDeviceTokens.isRevoked })
               .from(childDeviceTokens)
               .where(
                 and(
@@ -414,11 +460,12 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
                   eq(childDeviceTokens.isRevoked, false)
                 )
               )
-              .for('update')
               .limit(1);
 
-            if (tokenRecord) {
-              targetDeviceId = decoded.deviceId;
+            if (candidate) {
+              targetDeviceId = candidate.deviceId;
+              candidateTokenId = candidate.id;
+              candidateParentId = candidate.parentId;
             }
           }
         } catch (_e) {
@@ -426,11 +473,11 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         }
       }
 
-      // 2. If not authenticated via access token, try refresh token authentication inside transaction with row lock
+      // Refresh-token lookup also stays read-only until the session/device rows are locked.
       if (!targetDeviceId && bodyRefreshToken) {
         const tokenHash = crypto.createHash('sha256').update(bodyRefreshToken).digest('hex');
-        const [tokenRecord] = await tx
-          .select()
+        const [candidate] = await tx
+          .select({ id: childDeviceTokens.id, deviceId: childDeviceTokens.deviceId, parentId: childDeviceTokens.parentId, isRevoked: childDeviceTokens.isRevoked, revocationReason: childDeviceTokens.revocationReason })
           .from(childDeviceTokens)
           .where(
             and(
@@ -438,23 +485,13 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
               sql`${childDeviceTokens.expiresAt} > NOW()`
             )
           )
-          .for('update')
           .limit(1);
 
-        if (tokenRecord) {
-          if (!tokenRecord.isRevoked) {
-            targetDeviceId = tokenRecord.deviceId;
-          } else if (tokenRecord.revocationReason === 'child_unpair') {
-            // Idempotent retry: only accept if the device is currently in the unpaired state
-            const [devCheck] = await tx
-              .select({ isUnpaired: childDevices.isUnpaired })
-              .from(childDevices)
-              .where(eq(childDevices.id, tokenRecord.deviceId))
-              .limit(1);
-            if (devCheck?.isUnpaired) {
-              targetDeviceId = tokenRecord.deviceId;
-            }
-          }
+        if (candidate && (!candidate.isRevoked || candidate.revocationReason === 'child_unpair')) {
+          targetDeviceId = candidate.deviceId;
+          candidateTokenId = candidate.id;
+          candidateParentId = candidate.parentId;
+          candidateWasRefresh = true;
         }
       }
 
@@ -465,6 +502,11 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           message: 'Authentication required to unpair device (valid access token or refresh token required)',
         });
       }
+
+      // Pairing ACK and retirement lock session rows before the device row.
+      await tx.select({ id: pairingSessions.id }).from(pairingSessions)
+        .where(and(eq(pairingSessions.childDeviceId, targetDeviceId), inArray(pairingSessions.status, ['pending', 'connecting'])))
+        .orderBy(desc(pairingSessions.createdAt)).for('update');
 
       const [device] = await tx
         .select()
@@ -481,14 +523,27 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
+      const [tokenRecord] = await tx.select().from(childDeviceTokens)
+        .where(and(eq(childDeviceTokens.id, candidateTokenId!), eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.parentId, candidateParentId!)))
+        .for('update').limit(1);
+      if (!tokenRecord) {
+        return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Authentication required to unpair device' });
+      }
+
       // Idempotent: if device already unpaired, return explicit unpair status
       if (device.isUnpaired) {
+        if (!candidateWasRefresh || !tokenRecord.isRevoked || tokenRecord.revocationReason !== 'child_unpair') {
+          return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Device association was removed by its parent' });
+        }
         return reply.status(200).send({
           statusCode: 200,
           status: 'unpaired',
           message: 'Device already unpaired',
           deviceId: device.id,
         });
+      }
+      if (tokenRecord.isRevoked) {
+        return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Device credentials have been revoked' });
       }
 
       // 1. Revoke all active credentials for device (preserving historical revocation reasons)
@@ -500,6 +555,9 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           revocationReason: 'child_unpair',
         })
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
+      await tx.update(childDeviceRestoreCredentials)
+        .set({ isRevoked: true, revokedAt: new Date() })
+        .where(and(eq(childDeviceRestoreCredentials.childDeviceId, device.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
 
       // 2. Mark device record as unpaired
       await tx

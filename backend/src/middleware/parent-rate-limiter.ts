@@ -2,21 +2,38 @@ import { FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import { db } from '../db';
 import { sql } from 'drizzle-orm';
-import { env } from '../config/env';
+import { env, KNOWN_DEV_RATE_LIMIT_KEY } from '../config/env';
 
-function getRateLimitHmacKey(): Buffer {
-  const keyHex = env.IDENTIFIER_RATE_LIMIT_KEY;
+export function getRateLimitHmacKey(): Buffer {
+  const keyHex =
+    process.env.IDENTIFIER_RATE_LIMIT_KEY !== undefined
+      ? process.env.IDENTIFIER_RATE_LIMIT_KEY
+      : env.IDENTIFIER_RATE_LIMIT_KEY;
   if (!keyHex) {
-    if (isProductionRateLimiting()) {
+    if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
       throw new Error('[Security FATAL] IDENTIFIER_RATE_LIMIT_KEY is mandatory in production');
     }
     return Buffer.from('development_rate_limit_hmac_key_32b');
   }
+
+  if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
+    if (keyHex.toLowerCase() === KNOWN_DEV_RATE_LIMIT_KEY.toLowerCase()) {
+      throw new Error(
+        '[Security FATAL] IDENTIFIER_RATE_LIMIT_KEY cannot use known development default key in production'
+      );
+    }
+    if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) {
+      throw new Error(
+        '[Security FATAL] IDENTIFIER_RATE_LIMIT_KEY must be a valid 64-character hex string (32 bytes) in production'
+      );
+    }
+  }
+
   return Buffer.from(keyHex, 'hex');
 }
 
-function hashRateLimitIdentifier(domain: string, val: string): string {
-  const secret = getRateLimitHmacKey();
+export function hashRateLimitIdentifier(domain: string, val: string, keyBuffer?: Buffer): string {
+  const secret = keyBuffer || getRateLimitHmacKey();
   return crypto.createHmac('sha256', secret).update(`${domain}:${val}`).digest('hex').slice(0, 32);
 }
 
@@ -218,42 +235,136 @@ export const parentResendVerificationRateLimiter = createParentRateLimiter({
   prefix: 'rl:parent:resend-verification',
 });
 
-export async function resetParentRateLimitsForTest(): Promise<void> {
-  memoryStore.clear();
+export const FORBIDDEN_TEST_DATABASES = new Set([
+  'parental_control_db',
+  'parental_control_admin_db',
+  'parental_control_prod_db',
+  'parental_control_staging_db',
+  'postgres',
+  'template0',
+  'template1',
+]);
 
-  // Safety gate: strictly prohibited in production mode
+function getDatabaseNameFromUrl(urlStr: string): string {
+  try {
+    const parsed = new URL(urlStr);
+    return decodeURIComponent(parsed.pathname.slice(1)).toLowerCase();
+  } catch {
+    const cleaned = urlStr.split('?')[0]?.split('#')[0] || '';
+    const lastSlash = cleaned.lastIndexOf('/');
+    return lastSlash >= 0 ? cleaned.slice(lastSlash + 1).toLowerCase() : '';
+  }
+}
+
+/**
+ * Validates whether the current environment is connected to an explicitly verified,
+ * isolated disposable test database.
+ */
+export function isExplicitVerifiedTestDatabase(): boolean {
+  if (process.env.NODE_ENV !== 'test') {
+    return false;
+  }
+
+  const databaseUrl = process.env.DATABASE_URL || '';
+  const dbName = getDatabaseNameFromUrl(databaseUrl);
+  const lowerUrl = databaseUrl.toLowerCase();
+
+  if (FORBIDDEN_TEST_DATABASES.has(dbName)) {
+    return false;
+  }
+
+  if (
+    lowerUrl.includes('parental_control_admin_db') ||
+    lowerUrl.includes('production') ||
+    lowerUrl.includes('staging') ||
+    lowerUrl.includes('prod')
+  ) {
+    return false;
+  }
+
+  const isPgMem = Boolean((process as any)[Symbol.for('pg-mem.test-engine')]);
+  if (isPgMem) {
+    return true;
+  }
+
+  const verifiedRunId = (process as any)[Symbol.for('parental-control.real-postgres.preflight')];
+  const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
+
+  if (verifiedRunId && expectedRunId && verifiedRunId === expectedRunId) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Resets in-memory rate-limiter state only. 100% safe, never executes SQL statements.
+ */
+export function resetParentRateLimitsMemoryForTest(): void {
+  memoryStore.clear();
+}
+
+/**
+ * Resets rate-limit state for test suites with fail-closed database protection:
+ * - Always clears the in-memory store.
+ * - Strictly rejects production environments with a Security Violation.
+ * - Explicitly rejects protected databases (e.g. parental_control_admin_db, production, staging).
+ * - Only executes SQL deletion if the target is positively verified as an isolated disposable test database.
+ * - Preserves replay prevention markers (replay:*) and only prunes rate limit keys (rl:*).
+ */
+export async function resetParentRateLimitsForTest(options?: {
+  requireDatabaseReset?: boolean;
+}): Promise<void> {
+  // 1. Always reset memory-only state safely
+  resetParentRateLimitsMemoryForTest();
+
+  // 2. Production safety gate
   if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
     throw new Error('[Security Violation] resetParentRateLimitsForTest called in production environment');
   }
 
-  // If pointing to development or protected database, only clear memoryStore without touching DB
   const databaseUrl = process.env.DATABASE_URL || '';
-  if (
-    databaseUrl.includes('parental_control_admin_db') ||
-    databaseUrl.includes('production') ||
-    databaseUrl.includes('prod')
-  ) {
+  const dbName = getDatabaseNameFromUrl(databaseUrl);
+  const lowerUrl = databaseUrl.toLowerCase();
+  const isForbidden =
+    FORBIDDEN_TEST_DATABASES.has(dbName) ||
+    lowerUrl.includes('parental_control_admin_db') ||
+    lowerUrl.includes('production') ||
+    lowerUrl.includes('staging') ||
+    lowerUrl.includes('prod');
+
+  if (isForbidden) {
+    if (options?.requireDatabaseReset) {
+      throw new Error(
+        '[Database Safety Violation] Destructive resetParentRateLimitsForTest rejected: target is a protected database.'
+      );
+    }
+    // Fail closed: do not execute SQL deletion against protected or development databases
     return;
   }
 
-  const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
-  const verifiedRunId = (process as any)[Symbol.for('parental-control.real-postgres.preflight')];
-
-  // If real-postgres preflight harness is active, enforce verified run ID match
-  if (verifiedRunId) {
-    if (!expectedRunId || verifiedRunId !== expectedRunId) {
+  // 3. Positive verification of disposable test database preflight
+  if (!isExplicitVerifiedTestDatabase()) {
+    if (options?.requireDatabaseReset) {
       throw new Error(
         '[Database Safety Violation] Destructive resetParentRateLimitsForTest rejected: target is not verified as a disposable test database.'
       );
     }
+    // Fail closed: without verified disposable test database preflight, do not execute SQL deletion
+    return;
   }
 
   try {
     if (db && typeof (db as any).execute === 'function') {
-      await db.execute(sql`DELETE FROM parent_rate_limits WHERE "key" NOT LIKE 'rl:replay:%'`);
+      await db.execute(
+        sql`DELETE FROM parent_rate_limits WHERE "key" LIKE 'rl:%' AND "key" NOT LIKE 'replay:%' AND "key" NOT LIKE 'used_completion_token:%'`
+      );
     }
   } catch (err: any) {
-    if (err.message?.includes('Database Safety Violation') || err.message?.includes('Security Violation')) {
+    if (
+      err.message?.includes('Database Safety Violation') ||
+      err.message?.includes('Security Violation')
+    ) {
       throw err;
     }
     // Swallow undefined table error (42P01) or mock errors during unit test runs

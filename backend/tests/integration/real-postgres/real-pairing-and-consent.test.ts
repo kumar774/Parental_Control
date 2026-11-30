@@ -16,11 +16,13 @@ import {
   systemAppSettings,
   childDevices,
   childDeviceTokens,
+  childDeviceConsents,
+  childDeviceRestoreCredentials,
 } from '../../../src/db/schema/parental-control';
 import { eq, and, sql, inArray } from 'drizzle-orm';
 import { setGoogleTokenVerifierForTest } from '../../../src/services/google-auth.service';
 import { resetAppSettingsForTest } from '../../../src/services/app-settings.service';
-import { retireExpiredUnacknowledgedSession } from '../../../src/services/enrollment.service';
+import { ackChildWithDeviceAuth, retireExpiredUnacknowledgedSession } from '../../../src/services/enrollment.service';
 
 describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
   let conn: VerifiedDbConnection;
@@ -167,6 +169,46 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
 
     assert.ok(row);
     assert.equal(row.consentType, 'parental_supervision');
+  });
+
+  it('1a. Child policy acceptance is separate, authenticated, and keeps the original server timestamp', async () => {
+    await conn.db.insert(parentConsents).values({ parentId: testParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' })
+      .onConflictDoNothing();
+    const pair = await pairChildWithGuard(parentBindingCode, `SN-CHILD-CONSENT-${Date.now()}`, 'Consent Phone');
+    const headers = { authorization: `Bearer ${pair.deviceToken}` };
+    const first = await app.inject({ method: 'POST', url: '/api/v1/child/consent', headers, payload: { policyVersion: 'v1.0' } });
+    assert.equal(first.statusCode, 200, first.body);
+    const firstJson = JSON.parse(first.body);
+    assert.equal(firstJson.consentVerified, true);
+    const [stored] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pair.deviceId));
+    assert.ok(stored);
+    assert.equal(firstJson.consentedAt, stored.consentedAt.toISOString());
+
+    const repeated = await app.inject({ method: 'POST', url: '/api/v1/child/consent', headers, payload: { policyVersion: 'v1.0' } });
+    assert.equal(repeated.statusCode, 200, repeated.body);
+    assert.equal(JSON.parse(repeated.body).consentedAt, stored.consentedAt.toISOString(), 'Retry must not fabricate a newer acceptance time');
+    const unsupported = await app.inject({ method: 'POST', url: '/api/v1/child/consent', headers, payload: { policyVersion: 'future-version' } });
+    assert.equal(unsupported.statusCode, 400);
+  });
+
+  it('1b. Missing parent consent rejects initial child binding without creating an association', async () => {
+    const otherParentId = crypto.randomUUID();
+    const otherEmail = `no-consent-${Date.now()}@example.com`;
+    const otherCode = crypto.randomInt(100000000, 1000000000).toString();
+    const sn = `SN-NO-CONSENT-${Date.now()}`;
+    await conn.db.insert(parentUsers).values({ id: otherParentId, email: otherEmail, bindingCode: otherCode, status: 'active', emailVerified: true });
+    try {
+      const response = await app.inject({
+        method: 'POST', url: '/api/v1/child/systems/active',
+        payload: { SN: sn, Cdkey: otherCode, Model: 'Consent Phone', Brand: 'Brand' },
+      });
+      assert.equal(response.statusCode, 403);
+      assert.equal(JSON.parse(response.body).code, 'GUARDIAN_AUTHORIZATION_REQUIRED');
+      const [count] = await conn.db.select({ count: sql<number>`count(*)::int` }).from(childDevices).where(eq(childDevices.androidDeviceId, sn));
+      assert.equal(count?.count, 0);
+    } finally {
+      await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId));
+    }
   });
 
   it('2. Google Sign-In two-step profile completion flow with real database', async () => {
@@ -467,7 +509,57 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.ok(devices.length >= 2, 'Parent must own both active devices');
   });
 
-  it('11. Hardware-bound auto-restore restores active bound device', async () => {
+  it('10a. Child profile persists, devices stay independent, and another family cannot read or claim them', async () => {
+    const otherParentId = crypto.randomUUID();
+    const otherEmail = `family-isolation-${Date.now()}@example.com`;
+    const otherCode = crypto.randomInt(100000000, 1000000000).toString();
+    const snFirst = `SN-FAMILY-A-${Date.now()}`;
+    const snSecond = `SN-FAMILY-B-${Date.now()}`;
+    const otherParentToken = jwt.sign(
+      { userId: otherParentId, email: otherEmail, role: 'parent', emailVerified: true },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: '1h' },
+    );
+    await conn.db.insert(parentUsers).values({ id: otherParentId, email: otherEmail, bindingCode: otherCode, status: 'active', emailVerified: true });
+    await conn.db.insert(parentConsents).values({ parentId: otherParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' });
+    try {
+      const first = await pairChildWithGuard(parentBindingCode, snFirst, 'Family A Phone');
+      const second = await pairChildWithGuard(parentBindingCode, snSecond, 'Family B Phone');
+
+      const step3 = await app.inject({ method: 'PUT', url: `/api/v1/devices/${first.deviceId}/setup`, headers: { authorization: `Bearer ${testParentAccessToken}` }, payload: { setupStep: 3 } });
+      assert.equal(step3.statusCode, 200, step3.body);
+      const step4 = await app.inject({ method: 'PUT', url: `/api/v1/devices/${first.deviceId}/setup`, headers: { authorization: `Bearer ${testParentAccessToken}` }, payload: { setupStep: 4, nickname: 'Child Profile', age: 11, gender: 'unspecified', childAvatarId: 2 } });
+      assert.equal(step4.statusCode, 200, step4.body);
+      const [profile] = await conn.db.select().from(childDevices).where(eq(childDevices.id, first.deviceId));
+      assert.equal(profile?.childName, 'Child Profile');
+      assert.equal(profile?.age, 11);
+      assert.equal(profile?.childAvatarId, 2);
+      assert.equal(profile?.isUnpaired, false);
+
+      const foreignGet = await app.inject({ method: 'GET', url: `/api/v1/devices/${first.deviceId}`, headers: { authorization: `Bearer ${otherParentToken}` } });
+      assert.equal(foreignGet.statusCode, 403);
+      const foreignList = await app.inject({ method: 'GET', url: '/api/v1/devices', headers: { authorization: `Bearer ${otherParentToken}` } });
+      assert.equal(foreignList.statusCode, 200);
+      assert.equal(JSON.parse(foreignList.body).devices.some((row: { id: string }) => row.id === first.deviceId || row.id === second.deviceId), false);
+
+      const crossFamilyClaim = await app.inject({
+        method: 'POST', url: '/api/v1/child/systems/active',
+        payload: { SN: snFirst, Cdkey: otherCode, Model: 'Family A Phone', Brand: 'Brand' },
+      });
+      assert.equal(crossFamilyClaim.statusCode, 409, 'Another family cannot use its permanent code to claim this device');
+
+      const removeFirst = await app.inject({ method: 'DELETE', url: `/api/v1/devices/${first.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } });
+      assert.equal(removeFirst.statusCode, 200, removeFirst.body);
+      const [firstAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, first.deviceId));
+      const [secondAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, second.deviceId));
+      assert.equal(firstAfter?.isUnpaired, true);
+      assert.equal(secondAfter?.isUnpaired, false, 'Removing one child device must not change another device lifecycle');
+    } finally {
+      await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId));
+    }
+  });
+
+  it('11. Recognized bound device without trusted credentials returns recovery_required without issuing credentials', async () => {
     const sn = `SN-RESTORE-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Restore Phone');
 
@@ -478,9 +570,88 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
-    // Security invariant: Hardware recognition identifies bound device without re-issuing credentials
+    // Hardware identifiers recognize the association but do not authorize credential recovery.
     assert.equal(restoreJson.restored, false);
-    assert.equal(restoreJson.deviceId, pair.deviceId);
+    assert.equal(restoreJson.state, 'recovery_required');
+    assert.equal(restoreJson.recoveryRequired, true);
+    assert.equal(restoreJson.deviceId, undefined, 'Unauthenticated recognition must not expose internal device IDs');
+    assert.equal(restoreJson.parentId, undefined);
+    assert.equal(restoreJson.parentEmail, undefined);
+    assert.equal(restoreJson.childName, undefined);
+    assert.equal(restoreJson.deviceToken, undefined);
+    assert.equal(restoreJson.refreshToken, undefined);
+
+    const signinRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device-users/signin',
+      payload: { sn },
+    });
+    assert.equal(signinRes.statusCode, 200);
+    const signinJson = JSON.parse(signinRes.body);
+    assert.equal(signinJson.data.state, 'recovery_required');
+    assert.equal(signinJson.data.recoveryRequired, true);
+    assert.equal(signinJson.data.UserToken, null);
+    assert.equal(signinJson.data.RefreshToken, null);
+    assert.equal(signinJson.data.UserId, undefined);
+    assert.equal(signinJson.data.GuardUserId, undefined);
+    assert.equal(signinJson.data.GuardUserName, undefined);
+
+    const repeatedSignin = await app.inject({ method: 'POST', url: '/api/v1/child/device-users/signin', payload: { sn } });
+    assert.equal(JSON.parse(repeatedSignin.body).data.recoveryRequired, true);
+
+    const bindingCodeReuse = await app.inject({
+      method: 'POST', url: '/api/v1/child/systems/active',
+      payload: { SN: sn, Cdkey: parentBindingCode, Model: 'Restore Phone', Brand: 'TestBrand' },
+    });
+    assert.equal(bindingCodeReuse.statusCode, 409);
+    assert.equal(JSON.parse(bindingCodeReuse.body).code, 'DEVICE_ALREADY_ENROLLED');
+
+    const [activeTokens] = await conn.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(childDeviceTokens)
+      .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
+    assert.equal(activeTokens?.count, 1, 'Repeated recovery recognition must not rotate or revoke the current credential');
+
+    const [sameDeviceCount] = await conn.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(childDevices)
+      .where(eq(childDevices.androidDeviceId, sn));
+    assert.equal(sameDeviceCount?.count, 1, 'Recovery recognition must not create a duplicate child device');
+  });
+
+  it('11a. Parent-revoked device cannot enter the recovery flow', async () => {
+    const sn = `SN-REVOKED-RECOVERY-${Date.now()}`;
+    const pair = await pairChildWithGuard(parentBindingCode, sn, 'Revoked Recovery Phone');
+    const revokeRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/devices/${pair.deviceId}`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(revokeRes.statusCode, 200, revokeRes.body);
+
+    const restoreRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/restore-binding',
+      payload: { hardwareId: sn },
+    });
+    assert.equal(restoreRes.statusCode, 200);
+    const restoreJson = JSON.parse(restoreRes.body);
+    assert.equal(restoreJson.restored, false);
+    assert.notEqual(restoreJson.state, 'recovery_required');
+    assert.equal(restoreJson.deviceToken, undefined);
+    assert.equal(restoreJson.refreshToken, undefined);
+  });
+
+  it('11b. Unauthenticated pairing-code probe returns no family information', async () => {
+    const probe = await app.inject({
+      method: 'POST', url: '/api/v1/child/systems/probe', payload: { Cdkey: parentBindingCode },
+    });
+    assert.equal(probe.statusCode, 200);
+    const response = JSON.parse(probe.body);
+    assert.deepEqual(Object.keys(response.data).sort(), ['valid']);
+    assert.equal(response.data.valid, true);
+    assert.equal(response.data.parentEmail, undefined);
+    assert.equal(response.data.parentName, undefined);
   });
 
   it('12. Security Check: Credential Hashes stored at rest, not plaintext', async () => {
@@ -527,6 +698,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       .values({
         parentId: testParentId,
         status: 'connecting',
+        childDeviceId: pair.deviceId,
         claimedAt: new Date(Date.now() - 25 * 60 * 60 * 1000), // 25h ago
       })
       .returning();
@@ -549,5 +721,103 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       .from(childDevices)
       .where(eq(childDevices.id, pair.deviceId));
     assert.equal(boundDevice.isUnpaired, false, 'Permanently bound device must never be unpaired by session retirement');
+  });
+
+  it('15. Retiring a provisional association revokes only its session credentials and is idempotent', async () => {
+    const sn = `SN-SESSION-RETIRE-${Date.now()}`;
+    const pair = await pairChildWithGuard(parentBindingCode, sn, 'Retirement Phone');
+    const [completedCredential] = await conn.db.select().from(childDeviceTokens)
+      .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false))).limit(1);
+    assert.ok(completedCredential);
+
+    // Simulate a newer provisional enrollment for the same device row. Historical ACK rows must not block its retirement.
+    await conn.db.update(childDevices).set({ bindingCompletedAt: null }).where(eq(childDevices.id, pair.deviceId));
+    const [provisionalSession] = await conn.db.insert(pairingSessions).values({
+      parentId: testParentId,
+      childDeviceId: pair.deviceId,
+      status: 'connecting',
+      claimedAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+    }).returning();
+    const provisionalHash = crypto.createHash('sha256').update(`provisional-${provisionalSession.id}`).digest('hex');
+    const [provisionalCredential] = await conn.db.insert(childDeviceTokens).values({
+      deviceId: pair.deviceId,
+      parentId: testParentId,
+      pairingSessionId: provisionalSession.id,
+      refreshTokenHash: provisionalHash,
+      currentJti: crypto.randomUUID(),
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    }).returning();
+
+    await conn.db.transaction(async (tx) => {
+      await retireExpiredUnacknowledgedSession(tx as any, provisionalSession);
+    });
+    const [retiredCredential] = await conn.db.select().from(childDeviceTokens).where(eq(childDeviceTokens.id, provisionalCredential.id));
+    const [preservedCredential] = await conn.db.select().from(childDeviceTokens).where(eq(childDeviceTokens.id, completedCredential.id));
+    const [retiredDevice] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
+    assert.equal(retiredDevice.isUnpaired, true);
+    assert.equal(retiredCredential.isRevoked, true);
+    assert.equal(retiredCredential.revocationReason, 'enrollment_expired');
+    assert.equal(preservedCredential.isRevoked, false, 'Completed association credential history must remain active and untouched');
+
+    await conn.db.transaction(async (tx) => {
+      await retireExpiredUnacknowledgedSession(tx as any, provisionalSession);
+    });
+    const [credentialAfterRetry] = await conn.db.select().from(childDeviceTokens).where(eq(childDeviceTokens.id, provisionalCredential.id));
+    assert.equal(credentialAfterRetry.revokedAt?.getTime(), retiredCredential.revokedAt?.getTime(), 'Repeated retirement must not rewrite revocation history');
+  });
+
+  it('16. An obsolete ACK cannot finalize a newer session and duplicate ACK retries remain idempotent', async () => {
+    const pair = await pairChildWithGuard(parentBindingCode, `SN-STALE-ACK-${Date.now()}`, 'ACK Isolation Phone');
+    await conn.db.update(childDevices).set({ bindingCompletedAt: null }).where(eq(childDevices.id, pair.deviceId));
+    const now = Date.now();
+    const [oldSession] = await conn.db.insert(pairingSessions).values({
+      parentId: testParentId, childDeviceId: pair.deviceId, status: 'connecting', claimedAt: new Date(now - 60000), createdAt: new Date(now - 60000),
+    }).returning();
+    const [currentSession] = await conn.db.insert(pairingSessions).values({
+      parentId: testParentId, childDeviceId: pair.deviceId, status: 'connecting', claimedAt: new Date(now - 30000), createdAt: new Date(now - 30000),
+    }).returning();
+
+    await assert.rejects(
+      ackChildWithDeviceAuth(pair.deviceId, testParentId, oldSession.id),
+      (error: any) => error.errorCode === 'ENROLLMENT_STALE_SESSION',
+    );
+    const [deviceAfterOldAck] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
+    assert.equal(deviceAfterOldAck.bindingCompletedAt, null, 'Old ACK must not finalize the current device association');
+
+    const duplicateAck = await Promise.all([
+      ackChildWithDeviceAuth(pair.deviceId, testParentId, currentSession.id),
+      ackChildWithDeviceAuth(pair.deviceId, testParentId, currentSession.id),
+    ]);
+    assert.equal(duplicateAck.length, 2);
+    const [oldAfter] = await conn.db.select().from(pairingSessions).where(eq(pairingSessions.id, oldSession.id));
+    const [currentAfter] = await conn.db.select().from(pairingSessions).where(eq(pairingSessions.id, currentSession.id));
+    const [deviceAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
+    assert.equal(oldAfter.status, 'connecting');
+    assert.equal(currentAfter.status, 'paired');
+    assert.ok(currentAfter.acknowledgedAt);
+    assert.ok(deviceAfter.bindingCompletedAt);
+  });
+
+  it('17. Parent removal and child unpair serialize without leaving active session or restore credentials', async () => {
+    const pair = await pairChildWithGuard(parentBindingCode, `SN-UNPAIR-RACE-${Date.now()}`, 'Unpair Race Phone');
+    const [restoreCredential] = await conn.db.insert(childDeviceRestoreCredentials).values({
+      childDeviceId: pair.deviceId, parentId: testParentId, credentialId: `race-${crypto.randomUUID()}`,
+      userHandle: crypto.randomUUID(), publicKey: Buffer.from('synthetic-public-key').toString('base64'),
+      deviceBrand: 'Brand', deviceModel: 'Unpair Race Phone', androidDeviceId: `SN-UNPAIR-RACE-${Date.now()}`,
+    }).returning();
+
+    const [parentRemoval, childUnpair] = await Promise.all([
+      app.inject({ method: 'DELETE', url: `/api/v1/devices/${pair.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } }),
+      app.inject({ method: 'POST', url: '/api/v1/child/unpair', headers: { authorization: `Bearer ${pair.deviceToken}` }, payload: {} }),
+    ]);
+    assert.ok([200, 401].includes(childUnpair.statusCode), childUnpair.body);
+    assert.equal(parentRemoval.statusCode, 200, parentRemoval.body);
+    const [device] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
+    const [activeTokens] = await conn.db.select({ count: sql<number>`count(*)::int` }).from(childDeviceTokens)
+      .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
+    const [credentialAfter] = await conn.db.select().from(childDeviceRestoreCredentials).where(eq(childDeviceRestoreCredentials.id, restoreCredential.id));
+    assert.equal(device.isUnpaired, true);
+    assert.equal(activeTokens?.count, 0);
+    assert.equal(credentialAfter.isRevoked, true);
   });
 });

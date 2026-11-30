@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.viewmodel.LiveMapViewModelTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:20.245Z" hostname="KUMAR-SHIVA" time="0.099">
+  <properties/>
+  <testcase name="loadRouteHistory_populatesWaypoints" classname="com.parentalcontrol.parent.viewmodel.LiveMapViewModelTest" time="0.033"/>
+  <testcase name="createGeofence_addsToZoneList" classname="com.parentalcontrol.parent.viewmodel.LiveMapViewModelTest" time="0.051"/>
+  <testcase name="triggerSiren_updatesSirenState" classname="com.parentalcontrol.parent.viewmodel.LiveMapViewModelTest" time="0.01"/>
+  <testcase name="startTracking_subscribesToLocationAndSpeed" classname="com.parentalcontrol.parent.viewmodel.LiveMapViewModelTest" time="0.004"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
