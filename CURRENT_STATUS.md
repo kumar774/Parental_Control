@@ -13,7 +13,7 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 | **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
 | **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
 | **Pending Tasks** | TASKS 12–35 (Phases 5 through 11) |
-| **Last Verified Commit SHA** | (Pending commit for Tasks 08–11) |
+| **Last Verified Commit SHA** | `83a83f303` (Tasks 08–11) |
 | **Files Changed in Tasks 08–11** | `backend/src/services/enrollment.service.ts`, `backend/src/routes/parent/device.routes.ts`, `backend/src/routes/child/child.routes.ts` |
 | **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
 | **Exact Next Action** | Proceed to **TASK 12** (Remove profile-name-dependent authentication) and Phase 5 Child Recovery & Navigation tasks. |
