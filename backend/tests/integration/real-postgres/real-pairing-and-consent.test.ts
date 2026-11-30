@@ -551,18 +551,18 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       assert.equal(foreignList.statusCode, 200);
       assert.equal(JSON.parse(foreignList.body).devices.some((row: { id: string }) => row.id === first.deviceId || row.id === second.deviceId), false);
 
+      const removeFirst = await app.inject({ method: 'DELETE', url: `/api/v1/devices/${first.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } });
+      assert.equal(removeFirst.statusCode, 200, removeFirst.body);
+      const [firstAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, first.deviceId));
+      const [secondAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, second.deviceId));
+      assert.equal(firstAfter?.isUnpaired, true, `Removed device should be unpaired: ${JSON.stringify(firstAfter)}`);
+      assert.equal(secondAfter?.isUnpaired, false, `Removing one child device must not change another device lifecycle: ${JSON.stringify(secondAfter)}`);
+
       const crossFamilyClaim = await app.inject({
         method: 'POST', url: '/api/v1/child/systems/active',
         payload: { SN: snFirst, Cdkey: otherCode, Model: 'Family A Phone', Brand: 'Brand' },
       });
       assert.equal(crossFamilyClaim.statusCode, 409, 'Another family cannot use its permanent code to claim this device');
-
-      const removeFirst = await app.inject({ method: 'DELETE', url: `/api/v1/devices/${first.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } });
-      assert.equal(removeFirst.statusCode, 200, removeFirst.body);
-      const [firstAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, first.deviceId));
-      const [secondAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, second.deviceId));
-      assert.equal(firstAfter?.isUnpaired, true);
-      assert.equal(secondAfter?.isUnpaired, false, 'Removing one child device must not change another device lifecycle');
     } finally {
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId));
     }
