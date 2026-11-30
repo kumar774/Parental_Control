@@ -19,7 +19,7 @@ The Child app attempts Android restore-credential recovery at startup when the b
 - Current branch: `feat/onboarding-auth-pairing`.
 - Pushed branch head before CI workflow fix: `89278b561465ee36237e8716689e656f622ccdcd`.
 - GitHub Actions run #307: Frontend CI PASS; Backend CI FAIL at fresh PostgreSQL migration preflight because the CI job manually applied migrations 0000–0016 without recording them in `schema_migrations`, so migration 0004's retired index was misdiagnosed as partial drift. Android CI PASS; backend typecheck and unit/mock suite PASS.
-- CI workflow now records exactly the migrations applied by its bootstrap step; this local correction awaits push and rerun.
+- Ledger correction is pushed as 6597c931bad1e16d00526e9b5532843d48c92264. Run #309 passed Frontend and Android and backend unit/mock checks, then failed at migration 0018 because a preexisting UPDATE grant was counted as a partially applied migration. Migration 0018 now checks only its new column and index; correction awaits push and rerun.
 
 ## Change status
 

@@ -224,7 +224,6 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
   '0018_child_token_pairing_session.sql': [
     { type: 'column', table: 'child_device_tokens', name: 'pairing_session_id', isNullable: 'YES' },
     { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_pairing_session' },
-    { type: 'table_privilege', table: 'child_device_tokens', role: 'parental_admin', privilege: 'UPDATE' },
   ],
   '0019_child_device_consent.sql': [
     { type: 'table', name: 'child_device_consents' },
