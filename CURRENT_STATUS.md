@@ -13,7 +13,7 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 | **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 |
 | **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 (Phase 1–5 complete) |
 | **Pending Tasks** | TASKS 17–35 (Phases 6 through 11) |
-| **Last Verified Commit SHA** | Checkpoint Phase 5 pending git commit |
+| **Last Verified Commit SHA** | `578417505` (Phase 5 complete) |
 | **Files Changed in Phase 5** | `Child_app/app/src/main/kotlin/com/parentalcontrol/child/network/ChildRestClient.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/test/kotlin/com/parentalcontrol/child/network/ChildRestClientTest.kt` |
 | **Remaining Blockers** | Physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
 | **Exact Next Action** | Execute **Phase 6** (Consent, ACK and Association Integrity, Tasks 17–20). |
