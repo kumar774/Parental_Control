@@ -212,7 +212,7 @@ jobs:
           SMTP_SECURE: "false"
           SMTP_FROM: "noreply@parentalcontrol.local"
           ENCRYPTION_MASTER_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-          IDENTIFIER_RATE_LIMIT_KEY: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+          IDENTIFIER_RATE_LIMIT_KEY: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
         run: npm run test:real-pg
 
   frontend:

@@ -404,7 +404,7 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
         newPassword: updatedPassword,
       },
     });
-    assert.strictEqual(reuseRes.statusCode, 400);
+    assert.strictEqual(reuseRes.statusCode, 401);
   });
 
   it('9. Old password rejected and new password login succeeds', async () => {

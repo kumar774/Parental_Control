@@ -24,3 +24,8 @@ The Child app attempts Android restore-credential recovery at startup when the b
 ## Change status
 
 Implementation changes for Tasks 10–22 are present in the working tree. Final real-Postgres proof, physical phone evidence, final CI, cross-component audit, commit SHA, and push status remain pending until documented in the proof report.
+
+- Commit b5f6708b256bd8fc4d577159b9156aac2f2d5f08 was pushed. Runs #310/#311 passed migration setup and reached genuine PostgreSQL tests; failures exposed an outdated pairing fixture token source and a known development HMAC key in the production-mode CI test. Both fixes are local and await push/re-run.
+
+## 2026-11-30 continuation addendum
+The current remote branch remains at b5f6708b256bd8fc4d577159b9156aac2f2d5f08; GitHub run #311 is the failing run for that SHA. Its backend failures were reproduced from the workflow logs. This working tree contains uncommitted fixes to migration-runner test counts and real prerequisite migration setup, the recognition-only signin fixture, invalid/replayed OTP expected status, and the CI limiter test key. Backend `npm run typecheck` and esbuild transpilation of all four edited real-Postgres test files pass; these do not count as genuine PostgreSQL runtime proof.

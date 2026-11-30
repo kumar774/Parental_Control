@@ -3,7 +3,7 @@
 Run date: 2026-11-30 (Asia/Kolkata)  
 Branch: `feat/onboarding-auth-pairing`
 
-CI verified commit sequence: #307 (89278b561465ee36237e8716689e656f622ccdcd) exposed the missing bootstrap migration ledger; #309 (6597c931bad1e16d00526e9b5532843d48c92264) verified that fix but found the preexisting UPDATE grant in 0018 guarantees caused a false partial-migration result. The CI ledger fix is in place; 0018 now checks only its new column and index, and the correction awaits another run.
+CI verified commit sequence: #307 (89278b561465ee36237e8716689e656f622ccdcd) found the missing bootstrap migration ledger; #309 (6597c931bad1e16d00526e9b5532843d48c92264) verified that fix and found a preexisting grant counted as partial migration state. #310/#311 (b5f6708b256bd8fc4d577159b9156aac2f2d5f08) passed migration setup and reached genuine PostgreSQL tests, which exposed an outdated pairing fixture and a known development HMAC key in the production-mode test. Both corrections are local and await another run.
 
 ## Local checks
 
@@ -26,7 +26,7 @@ CI verified commit sequence: #307 (89278b561465ee36237e8716689e656f622ccdcd) exp
 - Genuine PostgreSQL pairing, recovery, migration-upgrade, maintenance behavior, and sanitized before/after database evidence: NOT TESTED. The real-Postgres runner requires an explicit disposable loopback `DATABASE_URL`; it rejected `.env` fallback. No development database was accessed.
 - Physical Android runtime and screenshots: NOT TESTED. `adb devices -l` showed no Tailscale-connected phone. APK build success is not runtime proof.
 - WebAuthn restore on the actual Android Credential Manager/provider and recovery across clear-data/reinstall: NOT TESTED. Production relying-party DNS and Android signing-certificate origins must also be configured.
-- GitHub Actions run #309: FAIL. Frontend CI PASS; Android CI PASS; backend typecheck and unit/mock suite PASS; genuine PostgreSQL migration preflight failed at the 0018 preexisting-grant issue. Run URL: https://github.com/kumar774/Parental_Control/actions/runs/46407416080.
+- GitHub Actions runs #310/#311: FAIL. Frontend CI PASS; Android CI PASS; backend typecheck, unit/mock, and migration setup PASS. Real PostgreSQL tests failed because their fixture read credentials from recognition-only signin and because the production-mode limiter test used a known development key. Run #311: https://github.com/kumar774/Parental_Control/actions/runs/46408204454.
 
 ## Task evidence summary
 
@@ -46,16 +46,19 @@ Tasks 10–20 have implementation and local regression evidence, but PostgreSQL-
 | 17 | PARTIAL | Parent auth routes/config | OTP key separation, cutoff, atomic transaction and unit coverage included; PostgreSQL races not run. |
 | 18 | PARTIAL | Enrollment retirement, migration 0018, real-PG regression cases | Session-scoped retirement and idempotence implemented; genuine DB suite not run. |
 | 19 | PARTIAL | Enrollment/auth/device/admin lock ordering | Backend typecheck and 160/160 backend tests pass; multi-connection PostgreSQL race proof pending. |
-| 20 | PARTIAL | Migration runner/tests and CI bootstrap | 2/2 tracking unit tests pass. CI run #309 confirmed the ledger fix and found a shared grant incorrectly counted as 0018-specific state; its guarantee was narrowed and awaits rerun. |
-| 21 | PARTIAL | Real-Postgres pairing/consent tests | Modern cases added for consent, ownership, recovery, ACK and unpair races; suite not run against PostgreSQL. |
+| 20 | PARTIAL | Migration runner/tests and CI bootstrap | 2/2 tracking unit tests pass; CI migration setup passed through all 20 migrations on runs #310/#311. |
+| 21 | PARTIAL | Real-Postgres pairing/consent tests | CI executed the suite, exposing fixture assumptions about removed token issuance; tests now use initial session credentials and explicitly check recognition-only responses return no tokens. Awaiting rerun. |
 | 22 | PARTIAL | E2E maintenance behavior/harness | Required behavioral cases added; disposable database unavailable, so none are claimed as runtime passes. |
 | 23 | NOT TESTED | Isolated E2E harness | `real-postgres-preflight.log` proves runner stopped before database access because explicit `DATABASE_URL` was missing. |
 | 24 | NOT TESTED | Parent/Child debug APKs | APK builds pass; no phone in `adb devices -l`, so no installation, runtime flow, or screenshots. |
-| 25 | PARTIAL | Branch `feat/onboarding-auth-pairing` | Commit 6597c931bad1e16d00526e9b5532843d48c92264 pushed; run #309 has Frontend and Android PASS, backend PostgreSQL preflight FAIL. Latest migration guarantee correction awaits push and SHA-matched CI rerun. |
+| 25 | PARTIAL | Branch `feat/onboarding-auth-pairing` | Commit b5f6708b256bd8fc4d577159b9156aac2f2d5f08 pushed; runs #310/#311 have Frontend and Android PASS, backend real-PostgreSQL tests FAIL. Latest test fixes await push and SHA-matched CI rerun. |
 | 26 | PARTIAL | Cross-component code and configuration | Backend/Admin typecheck, unit suites, and builds pass; PostgreSQL and physical compatibility evidence pending. |
 | 27 | PASS | Four root continuity documents | `PROJECT_CONTEXT.md`, `CURRENT_STATUS.md`, `PENDING_ISSUES.md`, `DEVELOPMENT_HISTORY.md` created. |
-| 28 | PARTIAL | This evidence report | Task-by-task statuses and test evidence documented; final SHA, CI URL, and device/DB evidence remain pending. |
+| 28 | PARTIAL | This evidence report | Task-by-task statuses and evidence documented; final SHA-matched CI and device/DB evidence remain pending. |
 
 ## Security interpretation of Task 10
 
 Exact Android ID, brand, and model checks confirm consistency with the stored row. Those identifiers are not secret cryptographic proof, so they are not used alone to issue bearer tokens. Existing-device restore uses the Android discoverable restore credential and server-side WebAuthn verification; normal successful recovery has no parent approval or pairing-code step. Missing proof fails closed. Successful restore returns the original device row and routes to the existing permission-check/setup screen after authoritative consent validation.
+
+## Continuation checkpoint (2026-11-30)
+Run #311 on remote SHA `b5f6708b256bd8fc4d577159b9156aac2f2d5f08` has Frontend and Android PASS and Backend FAIL. The working tree has corrective changes for the specific real-Postgres failures from that run. Backend typecheck and integration-test transpilation pass; no claim is made yet that the corrected real-Postgres suite passes. These changes have not been pushed or re-run in CI.

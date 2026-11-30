@@ -119,12 +119,18 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(signinRes.statusCode, 200, signinRes.body);
     const signinJson = JSON.parse(signinRes.body);
+    assert.equal(signinJson.data?.UserToken, null, 'Recognition-only sign-in must not issue a child access token');
+    assert.equal(signinJson.data?.RefreshToken, null, 'Recognition-only sign-in must not issue a refresh token');
 
     // 4. Child ACKs setup
     const sessionId = guardJson.data?.sessionId || guardJson.sessionId;
-    const deviceId = signinJson.data?.UserId || signinJson.deviceId;
-    const deviceToken = signinJson.data?.UserToken || signinJson.deviceToken;
-    const refreshToken = signinJson.data?.RefreshToken || signinJson.refreshToken;
+    const activeJson = JSON.parse(activeRes.body);
+    const deviceId = activeJson.data?.childDeviceId;
+    const deviceToken = activeJson.data?.token;
+    const refreshToken = activeJson.data?.refreshToken;
+    assert.ok(deviceId, 'Initial pairing response should identify the enrolled device');
+    assert.ok(deviceToken, 'Initial pairing session should deliver its session-bound access token');
+    assert.ok(refreshToken, 'Initial pairing session should deliver its refresh token');
 
     const ackRes = await app.inject({
       method: 'POST',

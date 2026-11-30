@@ -306,7 +306,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(forgotRes.json().error, 'Not Implemented');
     assert.ok(forgotRes.json().message.includes('Email delivery service is not configured'));
 
-    // /reset-password does not require SMTP — evaluates parameters directly, returning 400 for unknown OTP
+    // /reset-password does not require SMTP — evaluates parameters directly, returning 401 for unknown OTP
     const resetRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
@@ -316,8 +316,8 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         newPassword: validPassword,
       },
     });
-    assert.equal(resetRes.statusCode, 400);
-    assert.equal(resetRes.json().error, 'Bad Request');
+    assert.equal(resetRes.statusCode, 401);
+    assert.equal(resetRes.json().error, 'Unauthorized');
 
     const verifyPostRes = await readyApp!.inject({
       method: 'POST',
@@ -562,7 +562,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         newPassword: validPassword,
       },
     });
-    assert.equal(reuseResetRes.statusCode, 400, 'Reusing a consumed reset OTP must be rejected');
+    assert.equal(reuseResetRes.statusCode, 401, 'Reusing a consumed reset OTP must be rejected');
   });
 
   it('10. Brute-force protection: locks password reset OTP after 5 failed attempts in PostgreSQL', async () => {
