@@ -17,7 +17,9 @@ The Child app attempts Android restore-credential recovery at startup when the b
 - Physical Android runtime: NOT TESTED; Tailscale ADB reported no connected devices.
 - Real PostgreSQL integration/E2E: NOT TESTED; no explicit isolated `DATABASE_URL` was configured. The harness refused `.env` fallback, and no development database was accessed.
 - Current branch: `feat/onboarding-auth-pairing`.
-- Local implementation commit: `38a01adfe464ed1d054f9e54c18864a46b226bfa` (push and SHA-matched CI status pending).
+- Pushed branch head before CI workflow fix: `89278b561465ee36237e8716689e656f622ccdcd`.
+- GitHub Actions run #307: Frontend CI PASS; Backend CI FAIL at fresh PostgreSQL migration preflight because the CI job manually applied migrations 0000–0016 without recording them in `schema_migrations`, so migration 0004's retired index was misdiagnosed as partial drift. Android CI PASS; backend typecheck and unit/mock suite PASS.
+- CI workflow now records exactly the migrations applied by its bootstrap step; this local correction awaits push and rerun.
 
 ## Change status
 

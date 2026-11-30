@@ -149,6 +149,35 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0015_pairing_architecture_and_cleanup.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0016_complete_pairing_lifecycle_and_cleanup.sql
 
+          # These migration files were applied directly above. Record only those exact
+          # files so the migration runner can distinguish retired schema objects from
+          # an incomplete migration on its following real-PostgreSQL pass.
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test <<'SQL'
+          CREATE TABLE public.schema_migrations (
+            id SERIAL PRIMARY KEY,
+            name VARCHAR(255) NOT NULL UNIQUE,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          INSERT INTO public.schema_migrations (name) VALUES
+            ('0000_fast_yellow_claw.sql'),
+            ('0001_audit_prune_function.sql'),
+            ('0002_admin_dashboard_hybrid.sql'),
+            ('0003_admin_control_audit_severity.sql'),
+            ('0004_parental_admin_user_status_update.sql'),
+            ('0005_protected_superadmin.sql'),
+            ('0006_parent_full_name.sql'),
+            ('0007_parent_verification_tokens.sql'),
+            ('0008_system_smtp_settings.sql'),
+            ('0009_pairing_and_app_settings.sql'),
+            ('0010_pairing_security_and_consent.sql'),
+            ('0011_child_device_tokens_and_lifecycle.sql'),
+            ('0012_mutual_enrollment.sql'),
+            ('0013_enrollment_lifecycle_and_concurrency.sql'),
+            ('0014_permanent_binding_code_and_association.sql'),
+            ('0015_pairing_architecture_and_cleanup.sql'),
+            ('0016_complete_pairing_lifecycle_and_cleanup.sql');
+          SQL
+
       - name: Post-Migration Grant Test Admin Privileges (Superuser Step)
         working-directory: backend
         run: |
