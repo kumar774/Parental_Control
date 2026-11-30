@@ -17,6 +17,7 @@ The Child app attempts Android restore-credential recovery at startup when the b
 - Physical Android runtime: NOT TESTED; Tailscale ADB reported no connected devices.
 - Real PostgreSQL integration/E2E: NOT TESTED; no explicit isolated `DATABASE_URL` was configured. The harness refused `.env` fallback, and no development database was accessed.
 - Current branch: `feat/onboarding-auth-pairing`.
+- Local implementation commit: `38a01adfe464ed1d054f9e54c18864a46b226bfa` (push and SHA-matched CI status pending).
 
 ## Change status
 

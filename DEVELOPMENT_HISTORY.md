@@ -8,6 +8,7 @@
 - Added session-scoped token retirement and migration tracking checks; added behavioral PostgreSQL maintenance coverage and expanded pairing/recovery/concurrency regression cases.
 - Aligned high-contention operations around parent/device/session/token lock order and revocation on suspension/unbind.
 - Verified backend typecheck and both Android debug unit-test/APK build commands. Real PostgreSQL, physical runtime, final CI, commit, and push evidence remain pending as recorded in `CURRENT_STATUS.md` and `Project Work Proof/phase-3-9-verification.md`.
+- Local implementation commit created: `38a01adfe464ed1d054f9e54c18864a46b226bfa`; push and final CI are not yet confirmed.
 
 ## Prior work
 

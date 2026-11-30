@@ -3,6 +3,8 @@
 Run date: 2026-11-30 (Asia/Kolkata)  
 Branch: `feat/onboarding-auth-pairing`
 
+Local implementation commit before this documentation follow-up: `38a01adfe464ed1d054f9e54c18864a46b226bfa`. The final pushed SHA and its CI run are reported after GitHub verification.
+
 ## Local checks
 
 | Check | Result | Evidence |
