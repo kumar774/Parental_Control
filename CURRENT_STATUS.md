@@ -1,37 +1,81 @@
-# Current Status
+# Current Status & Task Ledger
 
 Last updated: 2026-11-30 (Asia/Kolkata)
+Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
-## Task 10 recovery decision
+---
 
-The Child app attempts Android restore-credential recovery at startup when the backend recognizes an existing association and local credentials are absent. Successful cryptographic proof restores credentials for the original device association, validates the stored parent and child consent, and routes to `InitialSetupScreen` (the existing Permission Check Page). Android ID, brand, and model must match the recorded device metadata exactly. Those identifiers alone do not authorize token issuance. If no restore credential is available, the app fails closed and shows a recovery-required message; it does not ask for a pairing code or silently mint credentials.
+## 1. Task Ledger
 
-## Verification performed in this continuation
+| Field | Value |
+|---|---|
+| **Current Task ID** | **TASK 01** (Audit complete Codex changeset & cleanup planning) |
+| **Completed Tasks** | TASK 01 |
+| **Verified Tasks** | TASK 01 |
+| **Pending Tasks** | TASKS 02–35 (Phases 2 through 11) |
+| **Last Verified Commit SHA** | `a05046aec765fea3706b0e86dd832b59994e020` |
+| **Files Changed in Task 01** | `CURRENT_STATUS.md` |
+| **Remaining Blockers** | None for architecture planning; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
+| **Exact Next Action** | Proceed to **TASK 02** (Enforce original pairing requirements) and **TASK 03** (Recovery technology decision & architecture specification). |
 
-- Backend `npm run typecheck`: PASS.
-- Backend `npm test`: PASS, 160/160; safety preflight PASS, 22/22.
-- Parent `gradlew testDebugUnitTest assembleDebug`: PASS.
-- Child `gradlew testDebugUnitTest assembleDebug`: PASS.
-- Admin panel typecheck, tests (41/41), and production build: PASS.
-- `git diff --check`: PASS (Git emitted only CRLF conversion notices).
-- Physical Android runtime: NOT TESTED; Tailscale ADB reported no connected devices.
-- Real PostgreSQL integration/E2E: NOT TESTED; no explicit isolated `DATABASE_URL` was configured. The harness refused `.env` fallback, and no development database was accessed.
-- Current branch: `feat/onboarding-auth-pairing`.
-- Pushed branch head before CI workflow fix: `89278b561465ee36237e8716689e656f622ccdcd`.
-- GitHub Actions run #307: Frontend CI PASS; Backend CI FAIL at fresh PostgreSQL migration preflight because the CI job manually applied migrations 0000–0016 without recording them in `schema_migrations`, so migration 0004's retired index was misdiagnosed as partial drift. Android CI PASS; backend typecheck and unit/mock suite PASS.
-- Ledger correction is pushed as 6597c931bad1e16d00526e9b5532843d48c92264. Run #309 passed Frontend and Android and backend unit/mock checks, then failed at migration 0018 because a preexisting UPDATE grant was counted as a partially applied migration. Migration 0018 now checks only its new column and index; correction awaits push and rerun.
+---
 
-## Change status
+## 2. Phase-by-Phase Execution Plan & Status
 
-Implementation changes for Tasks 10–22 are present in the working tree. Final real-Postgres proof, physical phone evidence, final CI, cross-component audit, commit SHA, and push status remain pending until documented in the proof report.
+- **Phase 1: Audit and Safe Cleanup Planning**
+  - [x] **TASK 01**: Audit complete Codex changeset (`87f021f13` to `a05046aec`) and classify changes into KEEP, FIX, SIMPLIFY, REMOVE, REVIEW REQUIRED. (VERIFIED PASS)
+- **Phase 2: Restore Original Approved Pairing Architecture**
+  - [ ] **TASK 02**: Enforce original pairing requirements (existing device recognition, zero duplicate device/pairing rows, navigate to Permission Check Page).
+  - [ ] **TASK 03**: Correct recovery technology decision (replace brittle WebAuthn with session-proof Case A and parent-authorized Case B fallback).
+- **Phase 3: Remove Unnecessary Code and Database Structures**
+  - [ ] **TASK 04**: Review and safely remove unnecessary restore implementation (`child-restore-credential.service.ts`, `@simplewebauthn/server`).
+  - [ ] **TASK 05**: Review three new database tables (`child_device_restore_credentials`, `child_restore_challenges`, `child_device_consents`).
+  - [ ] **TASK 06**: Preserve necessary session-specific credential tracking (`pairing_session_id` in `child_device_tokens`).
+- **Phase 4: Fix Backend Pairing Regressions**
+  - [ ] **TASK 07**: Correct `activateByChildCdkey()` (support new, active, unfinished, and explicitly unbound devices).
+  - [ ] **TASK 08**: Correct parent-side and child-side pairing integration.
+  - [ ] **TASK 09**: Complete secure initial enrollment authorization with permanent binding code.
+  - [ ] **TASK 10**: Correct lost-response and idempotent retry behavior.
+  - [ ] **TASK 11**: Centralize device recognition and identifier normalization.
+- **Phase 5: Correct Child Recovery and Navigation**
+  - [ ] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`).
+  - [ ] **TASK 13**: Correct authoritative Child startup states.
+  - [ ] **TASK 14**: Remove incorrect "Pair Again" behavior on active associations.
+  - [ ] **TASK 15**: Correct explicit unbind behavior vs transient error.
+  - [ ] **TASK 16**: Verify recovery readiness and permission check routing.
+- **Phase 6: Consent, ACK and Association Integrity**
+  - [ ] **TASK 17**: Correct consent lifecycle (separate authentication from consent).
+  - [ ] **TASK 18**: Complete session-specific ACK protection.
+  - [ ] **TASK 19**: Complete abandoned enrollment retirement.
+  - [ ] **TASK 20**: Complete cross-component concurrency protection.
+- **Phase 7: Complete Remaining Parent Authentication Work**
+  - [ ] **TASK 21**: Preserve three approved authentication tables (`parent_rate_limits`, `parent_refresh_tokens`, `parent_verification_tokens`).
+  - [ ] **TASK 22**: Complete rate-limit migration and key rotation.
+  - [ ] **TASK 23**: Correct retention approval issues (formalize 30d refresh, 48h OTP with owner sign-off).
+  - [ ] **TASK 24**: Complete OTP key transition.
+- **Phase 8: Simplify Maintenance and Configuration**
+  - [ ] **TASK 25**: Audit and simplify enlarged auth maintenance service.
+  - [ ] **TASK 26**: Remove unnecessary mandatory configuration (`CHILD_RESTORE_RP_ID`, `CHILD_RESTORE_ANDROID_ORIGINS`).
+- **Phase 9: Fix Test Coverage and Migration Verification**
+  - [ ] **TASK 27**: Correct changed cross-family integration test.
+  - [ ] **TASK 28**: Verify migration runner and safe schema evolution.
+  - [ ] **TASK 29**: Consolidate or execute security E2E harness.
+  - [ ] **TASK 30**: Audit changed tests for weakened assertions.
+- **Phase 10: Actual Database and Android Acceptance Testing**
+  - [ ] **TASK 31**: Verify exact database behavior with sanitized evidence.
+  - [ ] **TASK 32**: Physical Android verification over Tailscale ADB.
+- **Phase 11: Final Verification and Delivery**
+  - [ ] **TASK 33**: Complete applicable CI verification.
+  - [ ] **TASK 34**: Final independent sub-agent audit.
+  - [ ] **TASK 35**: Update project continuity files and provide concise final delivery report.
 
-- Commit b5f6708b256bd8fc4d577159b9156aac2f2d5f08 was pushed. Runs #310/#311 passed migration setup and reached genuine PostgreSQL tests; failures exposed an outdated pairing fixture token source and a known development HMAC key in the production-mode CI test. Both fixes are local and await push/re-run.
+---
 
-## 2026-11-30 continuation addendum
-The current remote branch remains at b5f6708b256bd8fc4d577159b9156aac2f2d5f08; GitHub run #311 is the failing run for that SHA. Its backend failures were reproduced from the workflow logs. This working tree contains uncommitted fixes to migration-runner test counts and real prerequisite migration setup, the recognition-only signin fixture, invalid/replayed OTP expected status, and the CI limiter test key. Backend `npm run typecheck` and esbuild transpilation of all four edited real-Postgres test files pass; these do not count as genuine PostgreSQL runtime proof.
-## Run #313 follow-up
-Run #313 for d4ad986e5a82e2b2923975d17e34c6704dfe0d7b passed Frontend and Android CI, but Backend CI failed on four migration test fixtures (they duplicated tables already created by prerequisite migrations or omitted a base column) and pairing tests that created a second hardware-binding session. The local follow-up changes now adapt partial migration fixtures against the real prior schema and use the authenticated parent-created session in the pairing helper. These changes are uncommitted; backend typecheck, real-PostgreSQL test transpilation, and diff check pass. Genuine PostgreSQL rerun is pending.
-## Run #315 and timestamp fix
-Run #315 on `e9765b452f7fb327bb7bc46ba11e44bff7f33865` passed Frontend and Android; migration tests also passed after the fixture repair, but pairing ACK cases failed with `ENROLLMENT_STALE_SESSION`. Diagnosis: the current session timestamp was read as a JavaScript Date (millisecond precision) and compared to PostgreSQL's microsecond timestamp, allowing the row to compare newer than itself. `ackChildWithDeviceAuth` now compares against the exact database timestamp in a subquery and explicitly excludes the current row. Backend typecheck and `npm test` exit 0; DB safety preflight is 22/22. This production-code correction is local and awaits a SHA-matched genuine PostgreSQL rerun.
-## Run #317 follow-up
-Run #317 on `401edda232d9f35690340b572c4fe81dfc6e3f09` passed Frontend, Android, migration, and pairing flows except the obsolete-ACK test, whose fixture inserted two simultaneous `connecting` sessions and violated the intended one-active-session unique index. The local correction uses a canceled old session plus one active newer session; ACK now reports `ENROLLMENT_STALE_SESSION` when a newer session exists even if the old row has already been canceled. Local backend typecheck, full `npm test`, real-Postgres test transpilation, diff check, and safety preflight 22/22 pass; genuine PostgreSQL rerun is pending.
+## 3. Test Baseline at Inception
+
+- Backend `npm run typecheck`: **PASS (0 errors)**
+- Backend `npm test`: **PASS (160/160 tests, 37 suites)**
+- Database safety preflight: **PASS (22/22 tests)**
+- Parent Android unit tests: **PASS (77/77 tests, BUILD SUCCESSFUL)**
+- Child Android unit tests: **PASS (55/55 tests, BUILD SUCCESSFUL)**
+- Admin Panel unit tests: **PASS (41/41 tests)**
