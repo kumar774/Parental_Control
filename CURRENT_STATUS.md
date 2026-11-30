@@ -13,7 +13,7 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 | **Completed Tasks** | TASKS 01, 02, 03, 04 |
 | **Verified Tasks** | TASKS 01, 02, 03, 04 |
 | **Pending Tasks** | TASKS 05–35 (Phases 3 through 11) |
-| **Last Verified Commit SHA** | (Pending commit for Task 04) |
+| **Last Verified Commit SHA** | `36fd77f19` (Task 04) |
 | **Files Changed in Task 04** | `backend/src/routes/child/child.routes.ts`, `backend/src/config/env.ts`, `backend/.env.example`, `backend/package.json`, `backend/package-lock.json`, `backend/tests/unit/superadmin-security-hardening.test.ts`, `Child_app/app/build.gradle.kts`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/network/ChildRestClient.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/storage/DeviceStorage.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, deleted `child-restore-credential.service.ts` and `child-restore-metadata.test.ts` |
 | **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
 | **Exact Next Action** | Proceed to **TASK 05** (Review three new database tables) and **TASK 06** (Preserve necessary session-specific credential tracking). |
