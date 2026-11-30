@@ -215,10 +215,8 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
 
 export async function restoreBinding(hardwareId: string, _deviceBrand?: string, _deviceModel?: string, installationId?: string) {
   const cleanSn = hardwareId.trim();
-  const targetId = installationId || (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn)
-    ? cleanSn : getDeterministicInstallationId(cleanSn));
   const [device] = await db.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired, bindingCompletedAt: childDevices.bindingCompletedAt })
-    .from(childDevices).where(and(or(eq(childDevices.installationId, targetId), eq(childDevices.androidDeviceId, cleanSn)), eq(childDevices.isUnpaired, false))).limit(1);
+    .from(childDevices).where(and(matchDeviceIdentifierCondition(cleanSn, installationId), eq(childDevices.isUnpaired, false))).limit(1);
   if (!device) return { restored: false, state: 'new_device', recoveryRequired: false };
   const [parent] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, device.parentId)).limit(1);
   if (!parent || parent.status !== 'active') return { restored: false, state: 'revoked', recoveryRequired: false };
@@ -310,6 +308,23 @@ export function getDeterministicInstallationId(sn: string): string {
   return javaNameUUIDFromBytes(input);
 }
 
+export function matchDeviceIdentifierCondition(cleanSn: string, installationId?: string) {
+  const deterministicId = getDeterministicInstallationId(cleanSn);
+  const targetId = installationId || (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn) ? cleanSn : deterministicId);
+  const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+  const rawAndroidId = cleanSn.startsWith('AnID') ? cleanSn.replace(/^AnID/, '') : cleanSn;
+  const prefixedAndroidId = cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`;
+
+  return or(
+    eq(childDevices.installationId, targetId),
+    eq(childDevices.installationId, deterministicId),
+    eq(childDevices.installationId, legacyRawMd5),
+    eq(childDevices.androidDeviceId, cleanSn),
+    eq(childDevices.androidDeviceId, rawAndroidId),
+    eq(childDevices.androidDeviceId, prefixedAndroidId)
+  );
+}
+
 export async function bindDeviceByHardware(params: {
   sn: string;
   brand?: string;
@@ -323,7 +338,6 @@ export async function bindDeviceByHardware(params: {
 
   const cleanSn = sn.trim();
   const installationId = getDeterministicInstallationId(cleanSn);
-  const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 
   return db.transaction(async tx => {
     const [parent] = await tx
@@ -341,14 +355,7 @@ export async function bindDeviceByHardware(params: {
     const [existingSnapshot] = await tx
       .select()
       .from(childDevices)
-      .where(
-        or(
-          eq(childDevices.installationId, installationId),
-          eq(childDevices.installationId, legacyRawMd5),
-          eq(childDevices.androidDeviceId, cleanSn),
-          eq(childDevices.androidDeviceId, cleanSn.startsWith('AnID') ? cleanSn.replace(/^AnID/, '') : cleanSn)
-        )
-      )
+      .where(matchDeviceIdentifierCondition(cleanSn, installationId))
       .limit(1);
 
     if (existingSnapshot && !existingSnapshot.isUnpaired && existingSnapshot.parentId !== parent.id) {
@@ -379,12 +386,7 @@ export async function bindDeviceByHardware(params: {
     const [existingDevice] = await tx
       .select()
       .from(childDevices)
-      .where(or(
-        eq(childDevices.installationId, installationId),
-        eq(childDevices.installationId, legacyRawMd5),
-        eq(childDevices.androidDeviceId, cleanSn),
-        eq(childDevices.androidDeviceId, cleanSn.startsWith('AnID') ? cleanSn.replace(/^AnID/, '') : cleanSn),
-      ))
+      .where(matchDeviceIdentifierCondition(cleanSn, installationId))
       .for('update')
       .limit(1);
     if (existingDevice && !existingDevice.isUnpaired && existingDevice.parentId !== parent.id) {
@@ -534,20 +536,12 @@ export async function activateByChildCdkey(params: {
 
     const installationId = getDeterministicInstallationId(cleanSn);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'child-installation:' + installationId}, 0))`);
-    const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 
     // Check if this device is ALREADY fully bound and finalized BEFORE touching sessions
     const [existingDevice] = await tx
       .select()
       .from(childDevices)
-      .where(
-        or(
-          eq(childDevices.installationId, installationId),
-          eq(childDevices.installationId, legacyRawMd5),
-          eq(childDevices.androidDeviceId, cleanSn),
-          eq(childDevices.androidDeviceId, cleanSn.startsWith('AnID') ? cleanSn.replace(/^AnID/, '') : cleanSn)
-        )
-      )
+      .where(matchDeviceIdentifierCondition(cleanSn, installationId))
       .limit(1);
 
     if (existingDevice) {
@@ -715,17 +709,12 @@ export async function deviceUsersSignin(params: {
 }) {
   const cleanSn = params.sn?.trim();
   if (!cleanSn) rejectEnrollment(400, 'Valid SN is required', 'INVALID_SN');
-  const targetInstallationId = params.installationId || (
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn)
-      ? cleanSn
-      : getDeterministicInstallationId(cleanSn)
-  );
   const [device] = await db.select({
     id: childDevices.id,
     parentId: childDevices.parentId,
     bindingCompletedAt: childDevices.bindingCompletedAt,
   }).from(childDevices).where(and(
-    or(eq(childDevices.installationId, targetInstallationId), eq(childDevices.androidDeviceId, cleanSn)),
+    matchDeviceIdentifierCondition(cleanSn, params.installationId),
     eq(childDevices.isUnpaired, false),
   )).limit(1);
   if (!device) {

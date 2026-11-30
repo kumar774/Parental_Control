@@ -140,6 +140,9 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     async (request, reply) => {
       const parentId = request.parentUser!.id;
       const { sessionId } = request.params;
+      if (!z.string().uuid().safeParse(sessionId).success) {
+        return reply.code(400).send({ statusCode: 400, message: 'Invalid session ID' });
+      }
 
       const [session] = await db
         .select()
@@ -166,6 +169,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
 
         const onPaired = (data: { deviceId: string; childName?: string }) => {
           if (timer) clearTimeout(timer);
+          request.raw.removeListener('close', onClose);
           const name = data.childName || 'Child Device';
           resolve({
             status: 'paired',
@@ -175,11 +179,18 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
           });
         };
 
+        const onClose = () => {
+          if (timer) clearTimeout(timer);
+          pairingEventBus.removeListener(eventName, onPaired);
+        };
+
         const eventName = `paired:${sessionId}`;
         pairingEventBus.once(eventName, onPaired);
+        request.raw.once('close', onClose);
 
         timer = setTimeout(() => {
           pairingEventBus.removeListener(eventName, onPaired);
+          request.raw.removeListener('close', onClose);
           resolve({
             status: 'waiting',
           });

@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 08** (Correct parent-side and child-side pairing integration) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07 |
-| **Pending Tasks** | TASKS 08–35 (Phases 4 through 11) |
-| **Last Verified Commit SHA** | `95d25cac2` (Task 07) |
-| **Files Changed in Task 07** | `backend/src/services/enrollment.service.ts`, `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts` |
+| **Current Task ID** | **TASK 12** (Remove profile-name-dependent authentication) |
+| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
+| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 |
+| **Pending Tasks** | TASKS 12–35 (Phases 5 through 11) |
+| **Last Verified Commit SHA** | (Pending commit for Tasks 08–11) |
+| **Files Changed in Tasks 08–11** | `backend/src/services/enrollment.service.ts`, `backend/src/routes/parent/device.routes.ts`, `backend/src/routes/child/child.routes.ts` |
 | **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Proceed to **TASK 08** (Correct parent-side and child-side pairing integration) and **TASK 09** (Complete secure initial enrollment authorization with permanent binding code). |
+| **Exact Next Action** | Proceed to **TASK 12** (Remove profile-name-dependent authentication) and Phase 5 Child Recovery & Navigation tasks. |
 
 ---
 
@@ -33,10 +33,16 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 06**: Preserve necessary session-specific credential tracking (`pairing_session_id` in `child_device_tokens`). (VERIFIED PASS)
 - **Phase 4: Fix Backend Pairing Regressions**
   - [x] **TASK 07**: Correct `activateByChildCdkey()` (support new, active, unfinished, and explicitly unbound devices). (VERIFIED PASS)
-  - [ ] **TASK 08**: Correct parent-side and child-side pairing integration.
-  - [ ] **TASK 09**: Complete secure initial enrollment authorization with permanent binding code.
-  - [ ] **TASK 10**: Correct lost-response and idempotent retry behavior.
-  - [ ] **TASK 11**: Centralize device recognition and identifier normalization.
+  - [x] **TASK 08**: Correct parent-side and child-side pairing integration. (VERIFIED PASS)
+  - [x] **TASK 09**: Complete secure initial enrollment authorization with permanent binding code. (VERIFIED PASS)
+  - [x] **TASK 10**: Correct lost-response and idempotent retry behavior. (VERIFIED PASS)
+  - [x] **TASK 11**: Centralize device recognition and identifier normalization. (VERIFIED PASS)
+- **Phase 5: Correct Child Recovery and Navigation**
+  - [ ] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`).
+  - [ ] **TASK 13**: Correct authoritative Child startup states.
+  - [ ] **TASK 14**: Remove incorrect "Pair Again" behavior on active associations.
+  - [ ] **TASK 15**: Correct explicit unbind behavior vs transient error.
+  - [ ] **TASK 16**: Verify recovery readiness and permission check routing.
 - **Phase 5: Correct Child Recovery and Navigation**
   - [ ] **TASK 12**: Remove profile-name-dependent authentication (`restoreDeviceMetadataMatches`).
   - [ ] **TASK 13**: Correct authoritative Child startup states.
