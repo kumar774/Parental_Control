@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 21** (Preserve three approved authentication tables) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 (Phase 1–6 complete) |
-| **Pending Tasks** | TASKS 21–35 (Phases 7 through 11) |
-| **Last Verified Commit SHA** | `73d081e25` (Phase 6 complete) |
-| **Files Changed in Phase 6** | `backend/src/services/enrollment.service.ts`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/pairing/ConnectToParentScreen.kt`, `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts` |
-| **Remaining Blockers** | Physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Execute **Phase 7** (Parent Authentication Work, Tasks 21–24). |
+| **Current Task ID** | **TASK 31** (Verify exact database behavior with sanitized evidence) |
+| **Completed Tasks** | TASKS 01–30 |
+| **Verified Tasks** | TASKS 01–30 (Phases 1 through 9 complete) |
+| **Pending Tasks** | TASKS 31–35 (Phases 10 & 11) |
+| **Last Verified Commit SHA** | Phase 9 verified (pending checkpoint commit) |
+| **Files Changed in Phase 9** | `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts`, `backend/tests/integration/real-postgres/real-auth-maintenance.test.ts`, deleted `backend/tests/e2e-security/` |
+| **Remaining Blockers** | None for DB verification; physical device access for Android runtime verification (Vivo I2220 over Tailscale). |
+| **Exact Next Action** | Execute **Phase 10** (Tasks 31 & 32: Database and Physical Android Acceptance Testing). |
 
 ---
 
@@ -57,10 +57,10 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 25**: Audit and simplify enlarged auth maintenance service. (VERIFIED PASS)
   - [x] **TASK 26**: Remove unnecessary mandatory configuration (`CHILD_RESTORE_RP_ID`, `CHILD_RESTORE_ANDROID_ORIGINS`). (VERIFIED PASS)
 - **Phase 9: Fix Test Coverage and Migration Verification**
-  - [ ] **TASK 27**: Correct changed cross-family integration test.
-  - [ ] **TASK 28**: Verify migration runner and safe schema evolution.
-  - [ ] **TASK 29**: Consolidate or execute security E2E harness.
-  - [ ] **TASK 30**: Audit changed tests for weakened assertions.
+  - [x] **TASK 27**: Correct changed cross-family integration test. (VERIFIED PASS)
+  - [x] **TASK 28**: Verify migration runner and safe schema evolution. (VERIFIED PASS)
+  - [x] **TASK 29**: Consolidate or execute security E2E harness. (VERIFIED PASS)
+  - [x] **TASK 30**: Audit changed tests for weakened assertions. (VERIFIED PASS)
 - **Phase 10: Actual Database and Android Acceptance Testing**
   - [ ] **TASK 31**: Verify exact database behavior with sanitized evidence.
   - [ ] **TASK 32**: Physical Android verification over Tailscale ADB.

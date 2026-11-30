@@ -570,6 +570,117 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     }
   });
 
+  it('10b. Cross-family device claim rejection and reassignment lifecycle after explicit unpair', async () => {
+    const foreignParentId = crypto.randomUUID();
+    const foreignEmail = `foreign-parent-${Date.now()}@example.com`;
+    const foreignCode = crypto.randomInt(100000000, 1000000000).toString();
+    const foreignParentToken = jwt.sign(
+      { userId: foreignParentId, email: foreignEmail, role: 'parent', emailVerified: true },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: '1h' },
+    );
+    const sn = `SN-REASSIGN-${Date.now()}`;
+
+    // Seed foreign parent account with consent
+    await conn.db.insert(parentUsers).values({
+      id: foreignParentId,
+      email: foreignEmail,
+      bindingCode: foreignCode,
+      status: 'active',
+      emailVerified: true,
+    });
+    await conn.db.insert(parentConsents).values({
+      parentId: foreignParentId,
+      consentType: 'parental_supervision',
+      policyVersion: 'v1.0',
+    });
+
+    try {
+      // 1. Initial pairing under original parent (Family 1)
+      const initialPair = await pairChildWithGuard(parentBindingCode, sn, 'Family 1 Phone');
+      assert.ok(initialPair.deviceId);
+
+      // Verify original parent can query device
+      const originalQueryBefore = await app.inject({
+        method: 'GET',
+        url: `/api/v1/devices/${initialPair.deviceId}`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(originalQueryBefore.statusCode, 200);
+
+      // 2. Foreign family (Family 2) attempts to claim actively bound device -> rejected with 409
+      const activeClaimAttempt = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/systems/active',
+        payload: { SN: sn, Cdkey: foreignCode, Model: 'Family 2 Hijack Attempt', Brand: 'Brand' },
+      });
+      assert.equal(activeClaimAttempt.statusCode, 409);
+      assert.equal(JSON.parse(activeClaimAttempt.body).code, 'DEVICE_ALREADY_BOUND');
+
+      // 3. Explicit unbind by original parent -> succeeds
+      const unbindRes = await app.inject({
+        method: 'DELETE',
+        url: `/api/v1/devices/${initialPair.deviceId}`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(unbindRes.statusCode, 200);
+
+      // Confirm device is marked unpaired in database
+      const [unpairedDevice] = await conn.db
+        .select()
+        .from(childDevices)
+        .where(eq(childDevices.id, initialPair.deviceId));
+      assert.equal(unpairedDevice?.isUnpaired, true);
+
+      // 4. Foreign family enrolls unbound device -> succeeds with fresh session and isolated profile
+      const foreignEnrollRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/systems/active',
+        payload: { SN: sn, Cdkey: foreignCode, Model: 'Reassigned Child Phone', Brand: 'Brand' },
+      });
+      assert.equal(foreignEnrollRes.statusCode, 200, foreignEnrollRes.body);
+      const foreignEnrollJson = JSON.parse(foreignEnrollRes.body);
+      assert.equal(foreignEnrollJson.code, 200);
+      assert.equal(foreignEnrollJson.data.childDeviceId, initialPair.deviceId, 'Must reuse device row for same hardware SN');
+      assert.ok(foreignEnrollJson.data.token, 'Must issue fresh access token');
+      assert.ok(foreignEnrollJson.data.refreshToken, 'Must issue fresh refresh token');
+
+      // Verify database state: row re-assigned to foreign parent and active
+      const [reassignedDevice] = await conn.db
+        .select()
+        .from(childDevices)
+        .where(eq(childDevices.id, initialPair.deviceId));
+      assert.equal(reassignedDevice?.parentId, foreignParentId, 'Device parentId must be reassigned to foreign parent');
+      assert.equal(reassignedDevice?.isUnpaired, false, 'Reassigned device must be marked active');
+
+      // Confirm zero duplicate rows in database for this hardware SN
+      const [deviceCount] = await conn.db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(childDevices)
+        .where(eq(childDevices.androidDeviceId, sn));
+      assert.equal(deviceCount?.count, 1, 'Hardware SN must maintain exactly 1 database row');
+
+      // 5. Original parent attempting to query device -> 403 Forbidden
+      const originalQueryAfter = await app.inject({
+        method: 'GET',
+        url: `/api/v1/devices/${initialPair.deviceId}`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(originalQueryAfter.statusCode, 403, 'Original parent must receive 403 Forbidden after reassignment');
+      assert.equal(JSON.parse(originalQueryAfter.body).message, 'Access denied: you do not own this device');
+
+      // 6. Foreign parent querying device -> 200 OK
+      const foreignQuery = await app.inject({
+        method: 'GET',
+        url: `/api/v1/devices/${initialPair.deviceId}`,
+        headers: { authorization: `Bearer ${foreignParentToken}` },
+      });
+      assert.equal(foreignQuery.statusCode, 200, 'New owning parent must have access to device');
+    } finally {
+      await conn.db.delete(parentUsers).where(eq(parentUsers.id, foreignParentId)).catch(() => {});
+    }
+  });
+
   it('11. Recognized bound device without trusted credentials returns recovery_required without issuing credentials', async () => {
     const sn = `SN-RESTORE-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Restore Phone');
