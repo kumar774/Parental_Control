@@ -12,8 +12,6 @@ describe('Superadmin Security Hardening & Config Validation Unit Tests', () => {
     IDENTIFIER_RATE_LIMIT_KEY: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678e',
     JWT_ACCESS_SECRET: 'super_secret_production_jwt_signing_key_with_at_least_32_characters_length!',
     VERIFICATION_OTP_HMAC_KEY: '1111111111111111222222222222222233333333333333334444444444444444',
-    CHILD_RESTORE_RP_ID: 'restore.example.com',
-    CHILD_RESTORE_ANDROID_ORIGINS: 'android:apk-key-hash:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890_-',
     CORS_ORIGIN: 'https://admin.enterprise.parentalcontrol.com',
   };
 
@@ -68,12 +66,6 @@ describe('Superadmin Security Hardening & Config Validation Unit Tests', () => {
       assert.throws(() => parseEnv({ ...validProductionEnv, VERIFICATION_OTP_HMAC_KEY: KNOWN_DEV_OTP_HMAC_KEY }), /known development key/);
       assert.throws(() => parseEnv({ ...validProductionEnv, VERIFICATION_OTP_HMAC_KEY: undefined }), /VERIFICATION_OTP_HMAC_KEY is mandatory/);
       assert.throws(() => parseEnv({ ...validProductionEnv, VERIFICATION_OTP_HMAC_KEY: validProductionEnv.JWT_ACCESS_SECRET }), /must be distinct/);
-    });
-
-    it('requires a verified restore domain and Android signing origin in production', () => {
-      assert.throws(() => parseEnv({ ...validProductionEnv, CHILD_RESTORE_RP_ID: undefined }), /CHILD_RESTORE_RP_ID must be a verified DNS domain/);
-      assert.throws(() => parseEnv({ ...validProductionEnv, CHILD_RESTORE_RP_ID: 'localhost' }), /CHILD_RESTORE_RP_ID must be a verified DNS domain/);
-      assert.throws(() => parseEnv({ ...validProductionEnv, CHILD_RESTORE_ANDROID_ORIGINS: 'https://restore.example.com' }), /CHILD_RESTORE_ANDROID_ORIGINS must contain Android signing-certificate origins/);
     });
 
     it('strictly fails production startup when required keys are missing', () => {

@@ -321,54 +321,6 @@ class ChildRestClient(
         RestoredBindingResult(restored = false, message = result.body)
     }
 
-    suspend fun restoreCredentialRegistrationOptions(storage: DeviceStorage): String = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
-            put("brand", Build.BRAND)
-            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            put("androidDeviceId", storage.getHardwareId())
-        }
-        val response = authenticated(storage, "/api/v1/child/restore-credential/registration-options", body.toString())
-        if (response.code !in 200..299) throw IOException("Could not prepare device recovery credential")
-        response.body
-    }
-
-    suspend fun verifyRestoreCredentialRegistration(storage: DeviceStorage, responseJson: String) = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
-            put("brand", Build.BRAND)
-            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            put("androidDeviceId", storage.getHardwareId())
-            put("response", JSONObject(responseJson))
-        }
-        val response = authenticated(storage, "/api/v1/child/restore-credential/registration-verify", body.toString())
-        if (response.code !in 200..299) throw IOException("Could not save device recovery credential")
-    }
-
-    suspend fun restoreCredentialAuthenticationOptions(): String = withContext(Dispatchers.IO) {
-        val response = executeRequest("/api/v1/child/restore-credential/authentication-options", "POST", "{}")
-        if (response.code !in 200..299) throw IOException("Secure device recovery is unavailable")
-        response.body
-    }
-
-    suspend fun verifyRestoreCredentialAuthentication(storage: DeviceStorage, responseJson: String): RestoredBindingResult = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
-            put("brand", Build.BRAND)
-            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            put("androidDeviceId", storage.getHardwareId())
-            put("response", JSONObject(responseJson))
-        }
-        val response = executeRequest("/api/v1/child/restore-credential/authentication-verify", "POST", body.toString())
-        if (response.code !in 200..299) return@withContext RestoredBindingResult(restored = false, recoveryRequired = true, state = "recovery_required")
-        val json = JSONObject(response.body)
-        RestoredBindingResult(
-            restored = json.optBoolean("restored"), state = json.optString("state"),
-            deviceId = json.optionalText("deviceId"), parentId = json.optionalText("parentId"),
-            childName = json.optionalText("childName"), setupStep = json.optInt("setupStep"),
-            deviceToken = json.optionalText("deviceToken"), refreshToken = json.optionalText("refreshToken"),
-            consentVerified = json.optBoolean("consentVerified"), policyVersion = json.optionalText("policyVersion"),
-            consentedAt = json.optionalText("consentedAt")
-        )
-    }
-
     suspend fun parentDownloadUrl(): String? = withContext(Dispatchers.IO) {
         val response = executeRequest("/api/v1/config/app-settings", "GET", null)
         if (response.code != 200) throw IOException()

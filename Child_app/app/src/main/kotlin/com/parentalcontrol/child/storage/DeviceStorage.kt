@@ -98,11 +98,6 @@ class DeviceStorage internal constructor(
     val hasConsent: Boolean get() = prefs.getString("policy", null) == POLICY_VERSION &&
         acceptedAt != null && installationId != null
 
-    val hasRestoreCredential: Boolean get() = prefs.getBoolean("restore_credential_synced", false)
-    fun markRestoreCredentialSynced() {
-        check(prefs.edit().putBoolean("restore_credential_synced", true).commit())
-    }
-
     var setupStage: SetupStage
         get() {
             val raw = prefs.getString(KEY_SETUP_STAGE, null)

@@ -67,9 +67,6 @@ export const envSchema = z
       .min(32, 'JWT_ACCESS_SECRET must be at least 32 characters')
       .optional(),
     VERIFICATION_OTP_HMAC_KEY: z.string().length(64).regex(/^[0-9a-fA-F]{64}$/).optional(),
-
-    CHILD_RESTORE_RP_ID: z.string().min(1).optional(),
-    CHILD_RESTORE_ANDROID_ORIGINS: z.string().min(1).optional(),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
@@ -136,16 +133,6 @@ export const envSchema = z
       } else if ([data.ENCRYPTION_MASTER_KEY, data.JWT_ACCESS_SECRET, data.IDENTIFIER_RATE_LIMIT_KEY]
         .some((key) => key && key.toLowerCase() === data.VERIFICATION_OTP_HMAC_KEY!.toLowerCase())) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'VERIFICATION_OTP_HMAC_KEY must be distinct from other application secrets.', path: ['VERIFICATION_OTP_HMAC_KEY'] });
-      }
-    }
-
-    if (isProd) {
-      if (!data.CHILD_RESTORE_RP_ID || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(data.CHILD_RESTORE_RP_ID)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_RESTORE_RP_ID must be a verified DNS domain.', path: ['CHILD_RESTORE_RP_ID'] });
-      }
-      const androidOrigins = data.CHILD_RESTORE_ANDROID_ORIGINS?.split(',').map((origin) => origin.trim()).filter(Boolean) ?? [];
-      if (androidOrigins.length === 0 || androidOrigins.some((origin) => !/^android:apk-key-hash:[A-Za-z0-9_-]{20,}$/.test(origin))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_RESTORE_ANDROID_ORIGINS must contain Android signing-certificate origins.', path: ['CHILD_RESTORE_ANDROID_ORIGINS'] });
       }
     }
   })

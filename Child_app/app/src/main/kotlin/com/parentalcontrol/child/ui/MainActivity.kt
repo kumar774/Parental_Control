@@ -5,12 +5,6 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.credentials.CredentialManager
-import androidx.credentials.CreateRestoreCredentialRequest
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.GetRestoreCredentialOption
-import androidx.credentials.exceptions.NoCredentialException
-import androidx.credentials.RestoreCredential
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -209,44 +203,7 @@ class MainActivity : ComponentActivity() {
                                         repairMessage = null
                                     }
                                 } else if (restore.recoveryRequired) {
-                                    val recovered = try {
-                                        val requestJson = client.restoreCredentialAuthenticationOptions()
-                                        val credentialResponse = CredentialManager.create(this@MainActivity).getCredential(
-                                            this@MainActivity,
-                                            GetCredentialRequest(listOf(GetRestoreCredentialOption(requestJson)))
-                                        )
-                                        val restoreCredential = credentialResponse.credential as? RestoreCredential
-                                            ?: error("No device recovery credential was returned")
-                                        client.verifyRestoreCredentialAuthentication(storage, restoreCredential.authenticationResponseJson)
-                                    } catch (_: NoCredentialException) {
-                                        null
-                                    } catch (_: Exception) {
-                                        startupNetworkFailure = true
-                                        null
-                                    }
-                                    val secureRestore = recovered?.takeIf {
-                                        it.restored && it.consentVerified && it.policyVersion == DeviceStorage.POLICY_VERSION &&
-                                            !it.consentedAt.isNullOrBlank() && storage.isValidUuid(it.deviceId) &&
-                                            storage.isValidUuid(it.parentId) && !it.deviceToken.isNullOrBlank() && !it.refreshToken.isNullOrBlank()
-                                    }
-                                    if (secureRestore != null) {
-                                        storage.restoreVerifiedPolicy(secureRestore.policyVersion!!, secureRestore.consentedAt!!)
-                                        storage.markRestoreCredentialSynced()
-                                        storage.savePairingSession(
-                                            deviceId = secureRestore.deviceId!!,
-                                            deviceToken = secureRestore.deviceToken!!,
-                                            parentId = secureRestore.parentId!!,
-                                            childName = secureRestore.childName ?: "Child",
-                                            refreshToken = secureRestore.refreshToken
-                                        )
-                                        storage.setupStage = SetupStage.STARTED
-                                        setupStage = SetupStage.STARTED
-                                        paired = true
-                                        step = 2
-                                        repairMessage = null
-                                    } else if (!startupNetworkFailure) {
-                                        repairMessage = "This device is already connected, but its secure restore credential is unavailable. Reconnect it from the Parent app to continue."
-                                    }
+                                    repairMessage = "This device was previously enrolled. Please use parent recovery code or reconnect from the Parent app."
                                 }
                             }
                         }
@@ -257,19 +214,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(paired, startupAttempt) {
                     if (paired && storage.isPairingFinalized() && storage.hasConsent) {
                         val client = com.parentalcontrol.child.network.ChildRestClient.instance
-                        val consentRecorded = runCatching { client.recordChildConsent(storage) }.getOrDefault(false)
-                        if (consentRecorded && !storage.hasRestoreCredential) {
-                            runCatching {
-                                val optionsJson = client.restoreCredentialRegistrationOptions(storage)
-                                val response = CredentialManager.create(this@MainActivity).createCredential(
-                                    this@MainActivity, CreateRestoreCredentialRequest(optionsJson)
-                                )
-                                val registrationJson = (response as? androidx.credentials.CreateRestoreCredentialResponse)
-                                    ?.responseJson ?: error("Restore credential registration was unavailable")
-                                client.verifyRestoreCredentialRegistration(storage, registrationJson)
-                                storage.markRestoreCredentialSynced()
-                            }
-                        }
+                        runCatching { client.recordChildConsent(storage) }
                     }
                 }
                 when {

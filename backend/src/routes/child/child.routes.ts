@@ -9,7 +9,6 @@ import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
 import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey } from '../../services/enrollment.service';
-import { completeRestoreAuthentication, completeRestoreRegistration, createRestoreAuthenticationOptions, createRestoreRegistrationOptions } from '../../services/child-restore-credential.service';
 
 const childPairSessionRateLimiter = createParentRateLimiter({
   windowSeconds: 3600,
@@ -178,29 +177,6 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
   });
 
-  const restoreDeviceMetadata = z.object({
-    brand: z.string().trim().min(1).max(64),
-    model: z.string().trim().min(1).max(255),
-    androidDeviceId: z.string().trim().min(4).max(128),
-  });
-  app.post('/restore-credential/registration-options', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
-    const metadata = restoreDeviceMetadata.safeParse(request.body);
-    if (!metadata.success) return reply.code(400).send({ message: 'Invalid device metadata' });
-    const device = request.childDevice!;
-    return createRestoreRegistrationOptions(device.id, device.parentId, metadata.data.brand, metadata.data.model, metadata.data.androidDeviceId);
-  });
-  app.post('/restore-credential/registration-verify', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
-    const parsed = restoreDeviceMetadata.extend({ response: z.record(z.unknown()) }).safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ message: 'Invalid restore credential response' });
-    const device = request.childDevice!;
-    return completeRestoreRegistration(device.id, device.parentId, parsed.data as any);
-  });
-  app.post('/restore-credential/authentication-options', { preHandler: [childPairAttemptRateLimiter] }, async () => createRestoreAuthenticationOptions());
-  app.post('/restore-credential/authentication-verify', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
-    const parsed = restoreDeviceMetadata.extend({ response: z.record(z.unknown()) }).safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ message: 'Invalid restore credential response' });
-    return completeRestoreAuthentication(parsed.data as any);
-  });
 
   /**
    * POST /api/v1/child/refresh-token
