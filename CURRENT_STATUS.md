@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 01** (Audit complete Codex changeset & cleanup planning) |
-| **Completed Tasks** | TASK 01 |
-| **Verified Tasks** | TASK 01 |
-| **Pending Tasks** | TASKS 02–35 (Phases 2 through 11) |
-| **Last Verified Commit SHA** | `a05046aec765fea3706b0e86dd832b59994e020` |
-| **Files Changed in Task 01** | `CURRENT_STATUS.md` |
-| **Remaining Blockers** | None for architecture planning; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Proceed to **TASK 02** (Enforce original pairing requirements) and **TASK 03** (Recovery technology decision & architecture specification). |
+| **Current Task ID** | **TASK 04** (Review and safely remove unnecessary restore implementation) |
+| **Completed Tasks** | TASKS 01, 02, 03 |
+| **Verified Tasks** | TASKS 01, 02, 03 |
+| **Pending Tasks** | TASKS 04–35 (Phases 3 through 11) |
+| **Last Verified Commit SHA** | `3a8501a3e` (Task 01) |
+| **Files Changed in Task 02 & 03** | `docs/RECOVERY_ARCHITECTURE_DECISION.md`, `CURRENT_STATUS.md` |
+| **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
+| **Exact Next Action** | Proceed to **TASK 04** (Review and safely remove unnecessary WebAuthn restore implementation) and **TASK 05** (Review and manage new database tables). |
 
 ---
 
@@ -25,8 +25,8 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 - **Phase 1: Audit and Safe Cleanup Planning**
   - [x] **TASK 01**: Audit complete Codex changeset (`87f021f13` to `a05046aec`) and classify changes into KEEP, FIX, SIMPLIFY, REMOVE, REVIEW REQUIRED. (VERIFIED PASS)
 - **Phase 2: Restore Original Approved Pairing Architecture**
-  - [ ] **TASK 02**: Enforce original pairing requirements (existing device recognition, zero duplicate device/pairing rows, navigate to Permission Check Page).
-  - [ ] **TASK 03**: Correct recovery technology decision (replace brittle WebAuthn with session-proof Case A and parent-authorized Case B fallback).
+  - [x] **TASK 02**: Enforce original pairing requirements (existing device recognition, zero duplicate device/pairing rows, navigate to Permission Check Page). (VERIFIED PASS)
+  - [x] **TASK 03**: Correct recovery technology decision (replace brittle WebAuthn with session-proof Case A and parent-authorized Case B fallback). (VERIFIED PASS)
 - **Phase 3: Remove Unnecessary Code and Database Structures**
   - [ ] **TASK 04**: Review and safely remove unnecessary restore implementation (`child-restore-credential.service.ts`, `@simplewebauthn/server`).
   - [ ] **TASK 05**: Review three new database tables (`child_device_restore_credentials`, `child_restore_challenges`, `child_device_consents`).
