@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 
 export const pairingEventBus = new EventEmitter();
 pairingEventBus.setMaxListeners(200);
-import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index';
 import { childDevices, childDeviceTokens, pairingSessions, parentConsents, parentUsers, PairingSession } from '../db/schema/parental-control';
@@ -176,9 +176,14 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
       const [newerSession] = await tx.select({ id: pairingSessions.id }).from(pairingSessions)
         .where(and(
           eq(pairingSessions.childDeviceId, deviceId),
+          ne(pairingSessions.id, s.id),
           inArray(pairingSessions.status, ['paired', 'connecting']),
           isNull(pairingSessions.acknowledgedAt),
-          sql`${pairingSessions.createdAt} > ${s.createdAt}`,
+          // Compare against PostgreSQL's stored timestamp directly. A JS Date truncates
+          // PostgreSQL microseconds to milliseconds and can make this row look newer than itself.
+          sql`${pairingSessions.createdAt} > (
+            SELECT candidate.created_at FROM public.pairing_sessions AS candidate WHERE candidate.id = ${s.id}
+          )`,
         )).limit(1);
       if (newerSession) {
         return { __reject: { statusCode: 409, message: 'A newer enrollment session is active', errorCode: 'ENROLLMENT_STALE_SESSION' } };
