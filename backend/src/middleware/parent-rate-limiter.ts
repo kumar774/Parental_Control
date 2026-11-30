@@ -32,6 +32,20 @@ export function getRateLimitHmacKey(): Buffer {
   return Buffer.from(keyHex, 'hex');
 }
 
+export function getPreviousRateLimitHmacKey(): Buffer | null {
+  const keyHex = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+  if (!keyHex) return null;
+  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) return null;
+  if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
+    if (keyHex.toLowerCase() === KNOWN_DEV_RATE_LIMIT_KEY.toLowerCase()) {
+      throw new Error(
+        '[Security FATAL] IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY cannot use known development default key in production'
+      );
+    }
+  }
+  return Buffer.from(keyHex, 'hex');
+}
+
 export function hashRateLimitIdentifier(domain: string, val: string, keyBuffer?: Buffer): string {
   const secret = keyBuffer || getRateLimitHmacKey();
   return crypto.createHmac('sha256', secret).update(`${domain}:${val}`).digest('hex').slice(0, 32);
@@ -92,10 +106,21 @@ export function createParentRateLimiter(options: {
     const expiresAt = now + windowSeconds * 1000;
     const windowStart = now - windowSeconds * 1000;
 
-    const keys = [`${prefix}:ip:${hashRateLimitIdentifier('ip', ip)}`];
+    const currentKey = getRateLimitHmacKey();
+    const rawKeys = [`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`];
     if (email) {
-      keys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email)}`);
+      rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`);
     }
+
+    const prevKey = getPreviousRateLimitHmacKey();
+    if (prevKey && !prevKey.equals(currentKey)) {
+      rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
+      if (email) {
+        rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, prevKey)}`);
+      }
+    }
+
+    const keys = Array.from(new Set(rawKeys));
 
     let handledByDb = false;
     let maxDbCount = 0;

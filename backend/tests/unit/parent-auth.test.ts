@@ -9,6 +9,7 @@ import {
 import {
   createParentRateLimiter,
   resetParentRateLimitsForTest,
+  getPreviousRateLimitHmacKey,
 } from '../../src/middleware/parent-rate-limiter';
 import { hashPassword, verifyPassword, verifyDummyPassword } from '../../src/utils/crypto-vault';
 
@@ -167,6 +168,110 @@ describe('Parent Auth Unit Tests', () => {
       await limiter(mockRequest, mockReply);
       assert.equal(sendCalled, true);
       assert.equal(statusCode, 429);
+    });
+
+    it('deduplicates identical keys when IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY equals primary key without double counting', async () => {
+      const originalPrevKey = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+      try {
+        // Set previous key to the current key
+        const currentKeyHex = process.env.IDENTIFIER_RATE_LIMIT_KEY || 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+        process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = currentKeyHex;
+
+        const limiter = createParentRateLimiter({
+          windowSeconds: 60,
+          maxRequests: 3,
+          prefix: 'test:parent:dedup',
+        });
+
+        const mockRequest = {
+          ip: '10.0.0.5',
+          body: { email: 'dedup@example.com' },
+          log: { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} },
+        } as any;
+        let blocked = false;
+        const mockReply = {
+          header: () => mockReply,
+          status: () => mockReply,
+          send: () => { blocked = true; },
+        } as any;
+
+        // Make 3 requests: none should be blocked if not double-counted
+        for (let i = 0; i < 3; i++) {
+          await limiter(mockRequest, mockReply);
+        }
+        assert.equal(blocked, false, 'Should allow exactly 3 requests without double-counting');
+
+        // 4th request should block
+        await limiter(mockRequest, mockReply);
+        assert.equal(blocked, true, '4th request should be blocked');
+      } finally {
+        if (originalPrevKey !== undefined) {
+          process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = originalPrevKey;
+        } else {
+          delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+        }
+      }
+    });
+
+    it('enforces continuity across IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY rotation', async () => {
+      const originalPrevKey = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+      const altKeyHex = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+      try {
+        process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = altKeyHex;
+
+        const limiter = createParentRateLimiter({
+          windowSeconds: 60,
+          maxRequests: 2,
+          prefix: 'test:parent:rotation',
+        });
+
+        const mockRequest = {
+          ip: '10.0.0.99',
+          log: { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} },
+        } as any;
+        let blocked = false;
+        const mockReply = {
+          header: () => mockReply,
+          status: () => mockReply,
+          send: () => { blocked = true; },
+        } as any;
+
+        await limiter(mockRequest, mockReply);
+        assert.equal(blocked, false);
+
+        await limiter(mockRequest, mockReply);
+        assert.equal(blocked, false);
+
+        await limiter(mockRequest, mockReply);
+        assert.equal(blocked, true);
+      } finally {
+        if (originalPrevKey !== undefined) {
+          process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = originalPrevKey;
+        } else {
+          delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+        }
+      }
+    });
+
+    it('rejects KNOWN_DEV_RATE_LIMIT_KEY for IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY in production', () => {
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalPrevKey = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+      try {
+        process.env.NODE_ENV = 'production';
+        process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+
+        assert.throws(
+          () => getPreviousRateLimitHmacKey(),
+          /\[Security FATAL\] IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY cannot use known development default key in production/
+        );
+      } finally {
+        process.env.NODE_ENV = originalNodeEnv;
+        if (originalPrevKey !== undefined) {
+          process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = originalPrevKey;
+        } else {
+          delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+        }
+      }
     });
   });
 });

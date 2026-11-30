@@ -49,10 +49,10 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 19**: Complete abandoned enrollment retirement. (VERIFIED PASS)
   - [x] **TASK 20**: Complete cross-component concurrency protection. (VERIFIED PASS)
 - **Phase 7: Complete Remaining Parent Authentication Work**
-  - [ ] **TASK 21**: Preserve three approved authentication tables (`parent_rate_limits`, `parent_refresh_tokens`, `parent_verification_tokens`).
-  - [ ] **TASK 22**: Complete rate-limit migration and key rotation.
-  - [ ] **TASK 23**: Correct retention approval issues (formalize 30d refresh, 48h OTP with owner sign-off).
-  - [ ] **TASK 24**: Complete OTP key transition.
+  - [x] **TASK 21**: Preserve three approved authentication tables (`parent_rate_limits`, `parent_refresh_tokens`, `parent_verification_tokens`). (VERIFIED PASS)
+  - [x] **TASK 22**: Complete rate-limit migration and key rotation. (VERIFIED PASS)
+  - [x] **TASK 23**: Correct retention approval issues (formalize 30d refresh, 48h OTP with owner sign-off). (VERIFIED PASS)
+  - [x] **TASK 24**: Complete OTP key transition. (VERIFIED PASS)
 - **Phase 8: Simplify Maintenance and Configuration**
   - [ ] **TASK 25**: Audit and simplify enlarged auth maintenance service.
   - [ ] **TASK 26**: Remove unnecessary mandatory configuration (`CHILD_RESTORE_RP_ID`, `CHILD_RESTORE_ANDROID_ORIGINS`).

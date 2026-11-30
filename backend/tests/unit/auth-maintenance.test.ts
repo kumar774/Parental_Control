@@ -919,14 +919,18 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
 
   it('22. 42P01 / "does not exist" is NEVER suppressed in NODE_ENV=production or NODE_ENV=test (single-table partial, all-table failed, and standalone prune)', async () => {
     const previousNodeEnv = process.env.NODE_ENV;
+    const previousRetentionApproved = process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
     const originalConsoleError = console.error;
+    const originalConsoleWarn = console.warn;
     const loggedErrors: string[] = [];
 
     console.error = (...args: unknown[]) => {
       loggedErrors.push(args.map((a) => String(a)).join(' '));
     };
+    console.warn = () => {};
 
     try {
+      process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = 'true';
       for (const envName of ['production', 'test']) {
         process.env.NODE_ENV = envName;
         loggedErrors.length = 0;
@@ -996,10 +1000,16 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
       }
     } finally {
       console.error = originalConsoleError;
+      console.warn = originalConsoleWarn;
       if (previousNodeEnv === undefined) {
         delete process.env.NODE_ENV;
       } else {
         process.env.NODE_ENV = previousNodeEnv;
+      }
+      if (previousRetentionApproved === undefined) {
+        delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+      } else {
+        process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = previousRetentionApproved;
       }
     }
   });
@@ -2017,6 +2027,75 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
       } else {
         delete process.env.AUTH001_TEST_DATABASE_RUN_ID;
       }
+    }
+  });
+
+  it('41. Production owner-approval gate: skips historical deletion in production when unapproved and emits warning; executes when approved', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalRetentionApproved = process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+    const originalConsoleWarn = console.warn;
+    const loggedWarnings: string[] = [];
+
+    console.warn = (...args: unknown[]) => {
+      loggedWarnings.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+      loggedWarnings.length = 0;
+
+      const harness = createMockPoolHarness({
+        pruneSequences: {
+          rateLimits: [5],
+          refreshTokens: [2],
+          verificationTokens: [3],
+        },
+      });
+
+      // 1. Unapproved in production: refreshTokens and verificationTokens must be skipped
+      const reportUnapproved = await runAllAuthMaintenance({ pool: harness.pool });
+      assert.equal(reportUnapproved.tables.rateLimits.status, 'success');
+      assert.equal(reportUnapproved.tables.rateLimits.deletedCount, 5);
+      assert.equal(reportUnapproved.tables.refreshTokens.status, 'skipped');
+      assert.equal(reportUnapproved.tables.refreshTokens.deletedCount, 0);
+      assert.equal(reportUnapproved.tables.verificationTokens.status, 'skipped');
+      assert.equal(reportUnapproved.tables.verificationTokens.deletedCount, 0);
+
+      assert.ok(
+        loggedWarnings.some((w) => w.includes('Skipping unapproved production historical deletion for refreshTokens')),
+        'Expected warning for unapproved refreshTokens'
+      );
+      assert.ok(
+        loggedWarnings.some((w) => w.includes('Skipping unapproved production historical deletion for verificationTokens')),
+        'Expected warning for unapproved verificationTokens'
+      );
+
+      // 2. Approved in production: all tables execute normally
+      process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = 'true';
+      loggedWarnings.length = 0;
+
+      const approvedHarness = createMockPoolHarness({
+        pruneSequences: {
+          rateLimits: [5],
+          refreshTokens: [2],
+          verificationTokens: [3],
+        },
+      });
+
+      const reportApproved = await runAllAuthMaintenance({ pool: approvedHarness.pool });
+      assert.equal(reportApproved.tables.rateLimits.status, 'success');
+      assert.equal(reportApproved.tables.refreshTokens.status, 'success');
+      assert.equal(reportApproved.tables.verificationTokens.status, 'success');
+      assert.equal(loggedWarnings.length, 0);
+    } finally {
+      process.env.NODE_ENV = originalNodeEnv;
+      if (originalRetentionApproved !== undefined) {
+        process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = originalRetentionApproved;
+      } else {
+        delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+      }
+      console.warn = originalConsoleWarn;
     }
   });
 });

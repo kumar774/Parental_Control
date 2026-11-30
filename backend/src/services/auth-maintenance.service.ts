@@ -687,9 +687,14 @@ export async function runAllAuthMaintenance(
       const runPruneVerificationTokens =
         testStepOverrides?.pruneVerificationTokens ?? pruneExpiredVerificationTokens;
 
+      const isRetentionApprovedInProd =
+        process.env.NODE_ENV !== 'production' ||
+        process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED === 'true';
+
       const steps: Array<{
         key: keyof MaintenanceReport['tables'];
         execute: () => Promise<number>;
+        requiresApproval?: boolean;
       }> = [
         {
           key: 'rateLimits',
@@ -698,10 +703,12 @@ export async function runAllAuthMaintenance(
         {
           key: 'refreshTokens',
           execute: () => runPruneRefreshTokens(DEFAULT_REFRESH_TOKEN_RETENTION_DAYS, scopedOptions),
+          requiresApproval: true,
         },
         {
           key: 'verificationTokens',
           execute: () => runPruneVerificationTokens(DEFAULT_OTP_RETENTION_HOURS, scopedOptions),
+          requiresApproval: true,
         },
       ];
 
@@ -712,6 +719,15 @@ export async function runAllAuthMaintenance(
         }
 
         const tableReport = tables[step.key];
+        if (step.requiresApproval && !isRetentionApprovedInProd) {
+          console.warn(
+            `[AuthMaintenance] Skipping unapproved production historical deletion for ${step.key}. Set PARENT_AUTH_RETENTION_POLICY_APPROVED=true to enable.`
+          );
+          tableReport.status = 'skipped';
+          tableReport.deletedCount = 0;
+          tableReport.batchesCompleted = 0;
+          continue;
+        }
         try {
           batchCountByOptions.delete(scopedOptions);
           const deletedCount = await step.execute();

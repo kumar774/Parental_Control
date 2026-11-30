@@ -11,7 +11,7 @@ import {
   parentRateLimits,
 } from '../../db/schema/parental-control';
 import { hashPassword, verifyPassword, verifyDummyPassword } from '../../utils/crypto-vault';
-import { env } from '../../config/env';
+import { env, KNOWN_DEV_OTP_HMAC_KEY } from '../../config/env';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 import {
   parentRegisterRateLimiter,
@@ -51,6 +51,20 @@ function getOtpSecret(): Buffer {
   return Buffer.from(env.VERIFICATION_OTP_HMAC_KEY, 'hex');
 }
 
+export function getPreviousOtpSecret(): Buffer | null {
+  const keyHex = process.env.VERIFICATION_OTP_PREVIOUS_KEY;
+  if (!keyHex) return null;
+  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) return null;
+  if (process.env.NODE_ENV === 'production') {
+    if (keyHex.toLowerCase() === KNOWN_DEV_OTP_HMAC_KEY.toLowerCase()) {
+      throw new Error(
+        '[Security FATAL] VERIFICATION_OTP_PREVIOUS_KEY cannot use known development default key in production'
+      );
+    }
+  }
+  return Buffer.from(keyHex, 'hex');
+}
+
 /**
  * Server-secret HMAC-SHA256 for OTP verification tokens with domain separation (purpose + email + code).
  * Outputs a 64-character hex digest strictly fitting varchar(64).
@@ -84,6 +98,26 @@ export function isVerificationOtpMatch(
     if (storedHash.length === 64) {
       if (crypto.timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(storedHash, 'hex'))) {
         return true;
+      }
+      // Check previous key during key rotation if configured
+      const prevSecret = getPreviousOtpSecret();
+      if (prevSecret) {
+        const prevDigest = crypto.createHmac('sha256', prevSecret)
+          .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
+          .digest('hex');
+        if (crypto.timingSafeEqual(Buffer.from(prevDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
+          return true;
+        }
+      }
+      // Check legacy transition HMAC (using ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET)
+      const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
+      if (legacyHmacSecret) {
+        const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
+          .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
+          .digest('hex');
+        if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
+          return true;
+        }
       }
       if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
         const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
