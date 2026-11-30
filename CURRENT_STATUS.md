@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 17** (Separate authentication from consent in child lifecycle) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16 (Phase 1–5 complete) |
-| **Pending Tasks** | TASKS 17–35 (Phases 6 through 11) |
-| **Last Verified Commit SHA** | `578417505` (Phase 5 complete) |
-| **Files Changed in Phase 5** | `Child_app/app/src/main/kotlin/com/parentalcontrol/child/network/ChildRestClient.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/test/kotlin/com/parentalcontrol/child/network/ChildRestClientTest.kt` |
+| **Current Task ID** | **TASK 21** (Preserve three approved authentication tables) |
+| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 |
+| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 (Phase 1–6 complete) |
+| **Pending Tasks** | TASKS 21–35 (Phases 7 through 11) |
+| **Last Verified Commit SHA** | Checkpoint Phase 6 pending git commit |
+| **Files Changed in Phase 6** | `backend/src/services/enrollment.service.ts`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/pairing/ConnectToParentScreen.kt`, `backend/tests/integration/real-postgres/real-pairing-and-consent.test.ts` |
 | **Remaining Blockers** | Physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Execute **Phase 6** (Consent, ACK and Association Integrity, Tasks 17–20). |
+| **Exact Next Action** | Execute **Phase 7** (Parent Authentication Work, Tasks 21–24). |
 
 ---
 
@@ -44,10 +44,10 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 15**: Correct explicit unbind behavior vs transient error. (VERIFIED PASS)
   - [x] **TASK 16**: Verify recovery readiness and permission check routing. (VERIFIED PASS)
 - **Phase 6: Consent, ACK and Association Integrity**
-  - [ ] **TASK 17**: Correct consent lifecycle (separate authentication from consent).
-  - [ ] **TASK 18**: Complete session-specific ACK protection.
-  - [ ] **TASK 19**: Complete abandoned enrollment retirement.
-  - [ ] **TASK 20**: Complete cross-component concurrency protection.
+  - [x] **TASK 17**: Correct consent lifecycle (separate authentication from consent). (VERIFIED PASS)
+  - [x] **TASK 18**: Complete session-specific ACK protection. (VERIFIED PASS)
+  - [x] **TASK 19**: Complete abandoned enrollment retirement. (VERIFIED PASS)
+  - [x] **TASK 20**: Complete cross-component concurrency protection. (VERIFIED PASS)
 - **Phase 7: Complete Remaining Parent Authentication Work**
   - [ ] **TASK 21**: Preserve three approved authentication tables (`parent_rate_limits`, `parent_refresh_tokens`, `parent_verification_tokens`).
   - [ ] **TASK 22**: Complete rate-limit migration and key rotation.

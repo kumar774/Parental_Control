@@ -864,4 +864,143 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(activeTokens?.count, 0);
     assert.equal(credentialAfter.isRevoked, true);
   });
+
+  it('18. Cross-family re-enrollment isolates consent and profile data, legacy null-session tokens retire cleanly, and suspended parents are rejected', async () => {
+    // 1. Create Parent B
+    const parentBId = crypto.randomUUID();
+    const parentBEmail = `parent-b-${Date.now()}@example.com`;
+    const parentBBindingCode = `${Math.floor(100000000 + Math.random() * 900000000)}`;
+    await conn.db.insert(parentUsers).values({
+      id: parentBId,
+      email: parentBEmail,
+      fullName: 'Parent B User',
+      passwordHash: '$argon2id$v=19$m=65536,t=3,p=4$dummyhashforparentbtest1234567890',
+      status: 'active',
+      emailVerified: true,
+      authProvider: 'email',
+      bindingCode: parentBBindingCode,
+    });
+    const parentBAccessToken = jwt.sign(
+      { userId: parentBId, email: parentBEmail, role: 'parent', emailVerified: true },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: '1h' }
+    );
+    // Record parent supervision consent for Parent B
+    await conn.db.insert(parentConsents).values({
+      parentId: parentBId,
+      consentType: 'parental_supervision',
+      policyVersion: 'v1.0',
+    });
+
+    try {
+      // 2. Enroll device under Parent A
+      const sn = `SN-CROSS-CONSENT-${Date.now()}`;
+      const pairA = await pairChildWithGuard(parentBindingCode, sn, 'Family A Phone');
+      assert.ok(pairA.deviceId);
+
+      // Child records consent under Parent A
+      const consentResA = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/consent',
+        headers: { authorization: `Bearer ${pairA.deviceToken}` },
+        payload: { policyVersion: 'v1.0' },
+      });
+      assert.equal(consentResA.statusCode, 200, consentResA.body);
+      const [consentA] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      assert.ok(consentA, 'Parent A consent must be recorded');
+      const consentATimestamp = consentA.consentedAt.getTime();
+
+      // Lock device and set custom profile under Parent A
+      await conn.db.update(childDevices).set({ isLocked: true, age: 10, gender: 'female' }).where(eq(childDevices.id, pairA.deviceId));
+
+      // 3. Parent A explicitly removes/unbinds device
+      const unbindRes = await app.inject({
+        method: 'DELETE',
+        url: `/api/v1/devices/${pairA.deviceId}`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(unbindRes.statusCode, 200);
+
+      // 4. Enroll same device under Parent B via permanent binding code
+      const activateResB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/systems/active',
+        payload: {
+          SN: sn,
+          Cdkey: parentBBindingCode,
+          Brand: 'BrandNew',
+          Model: 'ModelB',
+        },
+      });
+      assert.equal(activateResB.statusCode, 200, activateResB.body);
+      const bData = JSON.parse(activateResB.body).data;
+      assert.equal(bData.childDeviceId, pairA.deviceId, 'Must reuse the existing device row without duplicates');
+      assert.equal(bData.parentId, parentBId, 'Device must belong to Parent B');
+
+      // 5. Verify family isolation: Parent A consent deleted, private profile reset, isLocked cleared
+      const [consentAfterReassign] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      assert.equal(consentAfterReassign, undefined, 'Previous family consent must not be silently inherited by Parent B');
+      const [deviceB] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pairA.deviceId));
+      assert.equal(deviceB.isLocked, false, 'isLocked must be reset to false for new family');
+      assert.equal(deviceB.age, null, 'age must be reset to null');
+      assert.equal(deviceB.gender, 'unspecified', 'gender must be reset to unspecified');
+
+      // 6. Child records consent under Parent B
+      const consentResB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/consent',
+        headers: { authorization: `Bearer ${bData.token}` },
+        payload: { policyVersion: 'v1.0' },
+      });
+      assert.equal(consentResB.statusCode, 200, consentResB.body);
+      const [consentB] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      assert.ok(consentB, 'Fresh consent must be recorded for Parent B');
+
+      // 7. Verify legacy provisional credentials with NULL pairingSessionId are revoked on retirement
+      const [provisionalSession] = await conn.db.insert(pairingSessions).values({
+        parentId: parentBId,
+        childDeviceId: pairA.deviceId,
+        status: 'connecting',
+        claimedAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      }).returning();
+      const legacyNullHash = crypto.createHash('sha256').update(`legacy-null-${provisionalSession.id}`).digest('hex');
+      const [legacyNullToken] = await conn.db.insert(childDeviceTokens).values({
+        deviceId: pairA.deviceId,
+        parentId: parentBId,
+        pairingSessionId: null, // Legacy credential without session reference
+        refreshTokenHash: legacyNullHash,
+        currentJti: crypto.randomUUID(),
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      }).returning();
+
+      // Temporarily mark bindingCompletedAt null to simulate unfinalized state
+      await conn.db.update(childDevices).set({ bindingCompletedAt: null }).where(eq(childDevices.id, pairA.deviceId));
+      await conn.db.transaction(async (tx) => {
+        await retireExpiredUnacknowledgedSession(tx as any, provisionalSession);
+      });
+      const [retiredLegacyToken] = await conn.db.select().from(childDeviceTokens).where(eq(childDeviceTokens.id, legacyNullToken.id));
+      assert.equal(retiredLegacyToken.isRevoked, true, 'Legacy provisional token with null pairingSessionId must be retired');
+
+      // Restore bindingCompletedAt for suspension test
+      await conn.db.update(childDevices).set({ bindingCompletedAt: new Date(), isUnpaired: false }).where(eq(childDevices.id, pairA.deviceId));
+
+      // 8. Verify suspended parent cannot refresh token
+      await conn.db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.id, parentBId));
+      const refreshAttempt = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/refresh-token',
+        payload: { refreshToken: bData.refreshToken, deviceId: pairA.deviceId },
+      });
+      assert.equal(refreshAttempt.statusCode, 403, refreshAttempt.body);
+      const refreshJson = JSON.parse(refreshAttempt.body);
+      assert.equal(refreshJson.code, 'PARENT_INACTIVE');
+    } finally {
+      await conn.db.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, testParentId)).catch(() => {});
+      await conn.db.delete(childDeviceTokens).where(eq(childDeviceTokens.parentId, parentBId)).catch(() => {});
+      await conn.db.delete(childDevices).where(eq(childDevices.parentId, parentBId)).catch(() => {});
+      await conn.db.delete(pairingSessions).where(eq(pairingSessions.parentId, parentBId)).catch(() => {});
+      await conn.db.delete(parentConsents).where(eq(parentConsents.parentId, parentBId)).catch(() => {});
+      await conn.db.delete(parentUsers).where(eq(parentUsers.id, parentBId)).catch(() => {});
+    }
+  });
 });

@@ -167,31 +167,35 @@ class MainActivity : ComponentActivity() {
                                             sessionId = restore.sessionId!!,
                                             refreshToken = restore.refreshToken
                                         )
-                                        when (val outcome = client.sendSetupAck(restore.sessionId, storage)) {
+                                        val targetSessionId = restore.sessionId!!
+                                        when (val outcome = client.sendSetupAck(targetSessionId, storage)) {
                                             is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                                                storage.clearPendingPairAck()
-                                                storage.setupStage = SetupStage.STARTED
-                                                paired = true
-                                                setupStage = SetupStage.STARTED
-                                                step = 2
-                                                repairMessage = null
+                                                if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                                    storage.setupStage = SetupStage.STARTED
+                                                    paired = true
+                                                    setupStage = SetupStage.STARTED
+                                                    step = 2
+                                                    repairMessage = null
+                                                }
                                             }
                                             is AckOutcome.TransientFailure -> {
-                                                PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
-                                                // Retain pending ACK screen; do not advance to completed paired state prematurely
-                                                pendingAck = true
-                                                paired = false
-                                                setupStage = SetupStage.NOT_STARTED
-                                                ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
-                                                repairMessage = null
+                                                if (storage.isPendingAckSession(targetSessionId)) {
+                                                    PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
+                                                    // Retain pending ACK screen; do not advance to completed paired state prematurely
+                                                    pendingAck = true
+                                                    paired = false
+                                                    setupStage = SetupStage.NOT_STARTED
+                                                    ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
+                                                    repairMessage = null
+                                                }
                                             }
                                             is AckOutcome.PermanentFailure -> {
-                                                storage.clearPairingSession()
-                                                storage.markPairingRequiresRepair()
-                                                paired = false
-                                                setupStage = SetupStage.NOT_STARTED
-                                                repairMessage = outcome.message
-                                                step = if (storage.hasConsent) 2 else 0
+                                                if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                                    paired = false
+                                                    setupStage = SetupStage.NOT_STARTED
+                                                    repairMessage = outcome.message
+                                                    step = if (storage.hasConsent) 2 else 0
+                                                }
                                             }
                                         }
                                     } else {

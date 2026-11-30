@@ -7,7 +7,7 @@ pairingEventBus.setMaxListeners(200);
 import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index';
-import { childDevices, childDeviceTokens, pairingSessions, parentConsents, parentUsers, PairingSession } from '../db/schema/parental-control';
+import { childDevices, childDeviceTokens, childDeviceConsents, pairingSessions, parentConsents, parentUsers, PairingSession } from '../db/schema/parental-control';
 import { env } from '../config/env';
 import { sha256 } from '../utils/crypto-vault';
 
@@ -124,7 +124,11 @@ export async function retireExpiredUnacknowledgedSession(
         .set({ isRevoked: true, revokedAt: now, revocationReason: reason })
         .where(and(
           eq(childDeviceTokens.deviceId, s.childDeviceId),
-          eq(childDeviceTokens.pairingSessionId, s.id),
+          or(
+            eq(childDeviceTokens.pairingSessionId, s.id),
+            isNull(childDeviceTokens.pairingSessionId)
+          ),
+          ...(s.parentId ? [eq(childDeviceTokens.parentId, s.parentId)] : []),
           eq(childDeviceTokens.isRevoked, false),
         ));
     }
@@ -433,9 +437,13 @@ export async function bindDeviceByHardware(params: {
             age: null,
             gender: 'unspecified',
             childAvatarId: 1,
+            isLocked: false,
           } : {}),
         })
         .where(eq(childDevices.id, existingDevice.id));
+      if (isDifferentParent) {
+        await tx.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, existingDevice.id));
+      }
     } else {
       const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
       const [inserted] = await tx
@@ -608,9 +616,13 @@ export async function activateByChildCdkey(params: {
             age: null,
             gender: 'unspecified',
             childAvatarId: 1,
+            isLocked: false,
           } : {}),
         })
         .where(eq(childDevices.id, existingDevice.id));
+      if (isDifferentParent) {
+        await tx.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, existingDevice.id));
+      }
     } else {
       const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
       const [inserted] = await tx

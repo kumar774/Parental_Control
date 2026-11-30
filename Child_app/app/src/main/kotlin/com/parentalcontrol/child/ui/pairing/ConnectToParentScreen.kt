@@ -135,21 +135,25 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         sessionId = result.sessionId!!,
                         refreshToken = result.refreshToken
                     )
-                    when (val ackOutcome = client.sendSetupAck(result.sessionId, storage)) {
+                    val targetSessionId = result.sessionId!!
+                    when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
                         is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                            storage.clearPendingPairAck()
-                            storage.setupStage = SetupStage.STARTED
-                            onCredentialsStored()
+                            if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                storage.setupStage = SetupStage.STARTED
+                                onCredentialsStored()
+                            }
                         }
                         is AckOutcome.TransientFailure -> {
-                            PairAckRetryManager.scheduleBackgroundRetry(context)
-                            // Keep in connecting state awaiting background acknowledgment; DO NOT finalize prematurely
-                            message = "Connection awaiting confirmation. Retrying in background..."
+                            if (storage.isPendingAckSession(targetSessionId)) {
+                                PairAckRetryManager.scheduleBackgroundRetry(context)
+                                // Keep in connecting state awaiting background acknowledgment; DO NOT finalize prematurely
+                                message = "Connection awaiting confirmation. Retrying in background..."
+                            }
                         }
                         is AckOutcome.PermanentFailure -> {
-                            storage.clearPairingSession()
-                            storage.markPairingRequiresRepair()
-                            error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                            if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                            }
                         }
                     }
                 } else if (result.alreadyConnected || result.success) {
@@ -193,20 +197,24 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                                     sessionId = restore.sessionId!!,
                                     refreshToken = restore.refreshToken
                                 )
-                                when (val ackOutcome = client.sendSetupAck(restore.sessionId, storage)) {
+                                val targetSessionId = restore.sessionId!!
+                                when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
                                     is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                                        storage.clearPendingPairAck()
-                                        storage.setupStage = SetupStage.STARTED
-                                        onCredentialsStored()
+                                        if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                            storage.setupStage = SetupStage.STARTED
+                                            onCredentialsStored()
+                                        }
                                     }
                                     is AckOutcome.TransientFailure -> {
-                                        PairAckRetryManager.scheduleBackgroundRetry(context)
-                                        message = "Connection awaiting confirmation. Retrying in background..."
+                                        if (storage.isPendingAckSession(targetSessionId)) {
+                                            PairAckRetryManager.scheduleBackgroundRetry(context)
+                                            message = "Connection awaiting confirmation. Retrying in background..."
+                                        }
                                     }
                                     is AckOutcome.PermanentFailure -> {
-                                        storage.clearPairingSession()
-                                        storage.markPairingRequiresRepair()
-                                        error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                        if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                            error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                        }
                                     }
                                 }
                             } else {
@@ -310,20 +318,23 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                                 sessionId = restore.sessionId!!,
                                 refreshToken = restore.refreshToken
                             )
-                            when (val ackOutcome = client.sendSetupAck(restore.sessionId, storage)) {
+                            val targetSessionId = restore.sessionId!!
+                            when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
                                 is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                                    storage.clearPendingPairAck()
-                                    storage.setupStage = SetupStage.STARTED
-                                    onCredentialsStored()
-                                    return@LaunchedEffect
+                                    if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                        storage.setupStage = SetupStage.STARTED
+                                        onCredentialsStored()
+                                        return@LaunchedEffect
+                                    }
                                 }
                                 is AckOutcome.TransientFailure -> {
-                                    PairAckRetryManager.scheduleBackgroundRetry(context)
-                                    message = "Connection awaiting confirmation. Retrying in background..."
+                                    if (storage.isPendingAckSession(targetSessionId)) {
+                                        PairAckRetryManager.scheduleBackgroundRetry(context)
+                                        message = "Connection awaiting confirmation. Retrying in background..."
+                                    }
                                 }
                                 is AckOutcome.PermanentFailure -> {
-                                    storage.clearPairingSession()
-                                    storage.markPairingRequiresRepair()
+                                    storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)
                                 }
                             }
                         } else {
