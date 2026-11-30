@@ -93,6 +93,11 @@ export const childDevices = pgTable(
   ]
 );
 
+/**
+ * Child Device In-App Consent Records.
+ * Stores the child's explicit in-app policy acceptance per enrolled device and policy version.
+ * Distinct from parental supervision consent; required for COPPA/GDPR-K compliance audit trails.
+ */
 export const childDeviceConsents = pgTable(
   'child_device_consents',
   {
@@ -142,7 +147,11 @@ export const childDeviceTokens = pgTable(
   ]
 );
 
-/** System-managed WebAuthn restore credentials for silent recovery after app reinstall/data clear. */
+/**
+ * RETIRED: Legacy WebAuthn restore credentials table (Migration 0017).
+ * Retained in schema and migration history for backwards-compatible schema alignment
+ * and safe unpair revocation cascades. No active application runtime writes or reads to this table.
+ */
 export const childDeviceRestoreCredentials = pgTable(
   'child_device_restore_credentials',
   {
@@ -168,7 +177,11 @@ export const childDeviceRestoreCredentials = pgTable(
   ],
 );
 
-/** Short-lived one-use challenges shared across backend instances through PostgreSQL. */
+/**
+ * RETIRED: Legacy WebAuthn challenges table (Migration 0017).
+ * Retained in schema and migration history for backwards-compatible schema alignment.
+ * No active application runtime writes or reads to this table.
+ */
 export const childRestoreChallenges = pgTable(
   'child_restore_challenges',
   {

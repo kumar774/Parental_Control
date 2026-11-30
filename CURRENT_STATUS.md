@@ -9,14 +9,14 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
 
 | Field | Value |
 |---|---|
-| **Current Task ID** | **TASK 05** (Review three new database tables) |
-| **Completed Tasks** | TASKS 01, 02, 03, 04 |
-| **Verified Tasks** | TASKS 01, 02, 03, 04 |
-| **Pending Tasks** | TASKS 05–35 (Phases 3 through 11) |
-| **Last Verified Commit SHA** | `36fd77f19` (Task 04) |
-| **Files Changed in Task 04** | `backend/src/routes/child/child.routes.ts`, `backend/src/config/env.ts`, `backend/.env.example`, `backend/package.json`, `backend/package-lock.json`, `backend/tests/unit/superadmin-security-hardening.test.ts`, `Child_app/app/build.gradle.kts`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/network/ChildRestClient.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/storage/DeviceStorage.kt`, `Child_app/app/src/main/kotlin/com/parentalcontrol/child/ui/MainActivity.kt`, deleted `child-restore-credential.service.ts` and `child-restore-metadata.test.ts` |
+| **Current Task ID** | **TASK 07** (Correct `activateByChildCdkey()`) |
+| **Completed Tasks** | TASKS 01, 02, 03, 04, 05, 06 |
+| **Verified Tasks** | TASKS 01, 02, 03, 04, 05, 06 |
+| **Pending Tasks** | TASKS 07–35 (Phases 4 through 11) |
+| **Last Verified Commit SHA** | (Pending commit for Tasks 05 & 06) |
+| **Files Changed in Task 05 & 06** | `backend/src/db/schema/parental-control.ts` |
 | **Remaining Blockers** | None for architecture; physical device access pending for Android runtime verification; owner sign-off for retention policy durations (30d refresh, 48h OTP). |
-| **Exact Next Action** | Proceed to **TASK 05** (Review three new database tables) and **TASK 06** (Preserve necessary session-specific credential tracking). |
+| **Exact Next Action** | Proceed to **TASK 07** (Correct `activateByChildCdkey()` for new, active, unfinished, and explicitly unbound devices). |
 
 ---
 
@@ -29,8 +29,8 @@ Current HEAD Commit: `a05046aec765fea3706b0e86dd832b59994e020`
   - [x] **TASK 03**: Correct recovery technology decision (replace brittle WebAuthn with session-proof Case A and parent-authorized Case B fallback). (VERIFIED PASS)
 - **Phase 3: Remove Unnecessary Code and Database Structures**
   - [x] **TASK 04**: Review and safely remove unnecessary restore implementation (`child-restore-credential.service.ts`, `@simplewebauthn/server`). (VERIFIED PASS)
-  - [ ] **TASK 05**: Review three new database tables (`child_device_restore_credentials`, `child_restore_challenges`, `child_device_consents`).
-  - [ ] **TASK 06**: Preserve necessary session-specific credential tracking (`pairing_session_id` in `child_device_tokens`).
+  - [x] **TASK 05**: Review three new database tables (`child_device_restore_credentials`, `child_restore_challenges`, `child_device_consents`). (VERIFIED PASS)
+  - [x] **TASK 06**: Preserve necessary session-specific credential tracking (`pairing_session_id` in `child_device_tokens`). (VERIFIED PASS)
 - **Phase 4: Fix Backend Pairing Regressions**
   - [ ] **TASK 07**: Correct `activateByChildCdkey()` (support new, active, unfinished, and explicitly unbound devices).
   - [ ] **TASK 08**: Correct parent-side and child-side pairing integration.
