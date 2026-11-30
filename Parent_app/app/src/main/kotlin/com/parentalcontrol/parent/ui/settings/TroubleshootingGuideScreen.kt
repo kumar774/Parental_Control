@@ -75,31 +75,31 @@ fun TroubleshootingGuideScreen(
         OemGuideItem(
             stringResource(R.string.brand_xiaomi),
             listOf(
-                "1. Settings > Battery > App Battery Saver > KidsLink > 'No restrictions'",
-                "2. Settings > Apps > Permissions > Autostart > Enable for KidsLink",
-                "3. Open Recent Apps, long press KidsLink and tap the Lock icon"
+                "1. Settings > Battery > App Battery Saver > Child App > 'No restrictions'",
+                "2. Settings > Apps > Permissions > Autostart > Enable for Child App",
+                "3. Open Recent Apps, long press Child App and tap the Lock icon"
             )
         ),
         OemGuideItem(
             stringResource(R.string.brand_samsung),
             listOf(
                 "1. Settings > Battery and Device Care > Battery > Background usage limits",
-                "2. Add KidsLink to 'Never sleeping apps'",
+                "2. Add Child App to 'Never sleeping apps'",
                 "3. Disable 'Put unused apps to sleep'"
             )
         ),
         OemGuideItem(
             stringResource(R.string.brand_vivo),
             listOf(
-                "1. Settings > Battery > High background power consumption > Allow KidsLink",
-                "2. Settings > Apps > Autostart manager > Turn ON for KidsLink",
-                "3. Lock KidsLink card in Recent task view"
+                "1. Settings > Battery > High background power consumption > Allow Child App",
+                "2. Settings > Apps > Autostart manager > Turn ON for Child App",
+                "3. Lock Child App card in Recent task view"
             )
         ),
         OemGuideItem(
             stringResource(R.string.brand_oppo),
             listOf(
-                "1. Settings > Battery > More battery settings > App battery management > KidsLink",
+                "1. Settings > Battery > More battery settings > App battery management > Child App",
                 "2. Enable 'Allow background activity' and 'Allow auto-launch'",
                 "3. Lock card in Recent Apps"
             )

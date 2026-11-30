@@ -180,7 +180,7 @@ fun EmergencyUnlockQrSheet(
                         .padding(Space12),
                     contentAlignment = Alignment.Center
                 ) {
-                    OfflineQrPlaceholder(data = "kidslink://offline-unlock?nonce=$nonceSeed&ts=${System.currentTimeMillis()}")
+                    OfflineQrPlaceholder(data = "parentalcontrol://offline-unlock?nonce=$nonceSeed&ts=${System.currentTimeMillis()}")
                 }
             }
 
