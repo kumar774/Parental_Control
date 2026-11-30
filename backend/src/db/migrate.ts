@@ -204,22 +204,22 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_per_parent' },
   ],
   '0017_child_device_restore_credentials.sql': [
-    { type: 'table', name: 'child_device_restore_credentials' },
-    { type: 'table', name: 'child_restore_challenges' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'child_device_id' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'parent_id' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'credential_id' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'public_key' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'device_brand' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'device_model' },
-    { type: 'column', table: 'child_device_restore_credentials', name: 'android_device_id' },
-    { type: 'column', table: 'child_restore_challenges', name: 'challenge' },
-    { type: 'column', table: 'child_restore_challenges', name: 'purpose' },
-    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_device_active' },
-    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_user_handle' },
-    { type: 'index', table: 'child_restore_challenges', name: 'idx_child_restore_challenges_expiry' },
-    { type: 'table_privilege', table: 'child_device_restore_credentials', role: 'parental_admin', privilege: 'SELECT' },
-    { type: 'table_privilege', table: 'child_restore_challenges', role: 'parental_admin', privilege: 'UPDATE' },
+    { type: 'table', name: 'child_device_restore_credentials', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table', name: 'child_restore_challenges', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'child_device_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'parent_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'credential_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'public_key', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_brand', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_model', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'android_device_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_restore_challenges', name: 'challenge', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_restore_challenges', name: 'purpose', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_device_active', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_user_handle', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_restore_challenges', name: 'idx_child_restore_challenges_expiry', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table_privilege', table: 'child_device_restore_credentials', role: 'parental_admin', privilege: 'SELECT', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table_privilege', table: 'child_restore_challenges', role: 'parental_admin', privilege: 'UPDATE', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
   ],
   '0018_child_token_pairing_session.sql': [
     { type: 'column', table: 'child_device_tokens', name: 'pairing_session_id', isNullable: 'YES' },
@@ -235,6 +235,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'SELECT' },
     { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'INSERT' },
   ],
+  '0020_retire_webauthn_recovery_tables.sql': [],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {
@@ -615,6 +616,10 @@ export async function runMigrations(customClient?: any) {
           [scriptName]
         );
         appliedSet.add(scriptName);
+      } else if (guarantees.length === 0 && recordedApplied) {
+        // Migration has no positive creation guarantees (e.g. pure table retirement / cleanup migration)
+        // and was already recorded as applied in schema_migrations.
+        continue;
       } else if (recordedApplied || (passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
         // Incomplete / partial migration state detected!
         // Never mark as completed; fail closed.

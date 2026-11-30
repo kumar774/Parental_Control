@@ -219,7 +219,13 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
 
 export async function restoreBinding(hardwareId: string, _deviceBrand?: string, _deviceModel?: string, installationId?: string) {
   const cleanSn = hardwareId.trim();
-  const [device] = await db.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired, bindingCompletedAt: childDevices.bindingCompletedAt })
+  const [device] = await db.select({
+    id: childDevices.id,
+    deviceModel: childDevices.deviceModel,
+    parentId: childDevices.parentId,
+    isUnpaired: childDevices.isUnpaired,
+    bindingCompletedAt: childDevices.bindingCompletedAt,
+  })
     .from(childDevices).where(and(matchDeviceIdentifierCondition(cleanSn, installationId), eq(childDevices.isUnpaired, false))).limit(1);
   if (!device) return { restored: false, state: 'new_device', recoveryRequired: false };
   const [parent] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, device.parentId)).limit(1);
@@ -723,6 +729,7 @@ export async function deviceUsersSignin(params: {
   if (!cleanSn) rejectEnrollment(400, 'Valid SN is required', 'INVALID_SN');
   const [device] = await db.select({
     id: childDevices.id,
+    deviceModel: childDevices.deviceModel,
     parentId: childDevices.parentId,
     bindingCompletedAt: childDevices.bindingCompletedAt,
   }).from(childDevices).where(and(

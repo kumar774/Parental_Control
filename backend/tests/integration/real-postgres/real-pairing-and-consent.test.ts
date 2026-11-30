@@ -17,7 +17,7 @@ import {
   childDevices,
   childDeviceTokens,
   childDeviceConsents,
-  childDeviceRestoreCredentials,
+  parentRateLimits,
 } from '../../../src/db/schema/parental-control';
 import { eq, and, sql, inArray } from 'drizzle-orm';
 import { setGoogleTokenVerifierForTest } from '../../../src/services/google-auth.service';
@@ -953,13 +953,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.ok(deviceAfter.bindingCompletedAt);
   });
 
-  it('17. Parent removal and child unpair serialize without leaving active session or restore credentials', async () => {
+  it('17. Parent removal and child unpair serialize without leaving active session or tokens', async () => {
     const pair = await pairChildWithGuard(parentBindingCode, `SN-UNPAIR-RACE-${Date.now()}`, 'Unpair Race Phone');
-    const [restoreCredential] = await conn.db.insert(childDeviceRestoreCredentials).values({
-      childDeviceId: pair.deviceId, parentId: testParentId, credentialId: `race-${crypto.randomUUID()}`,
-      userHandle: crypto.randomUUID(), publicKey: Buffer.from('synthetic-public-key').toString('base64'),
-      deviceBrand: 'Brand', deviceModel: 'Unpair Race Phone', androidDeviceId: `SN-UNPAIR-RACE-${Date.now()}`,
-    }).returning();
 
     const [parentRemoval, childUnpair] = await Promise.all([
       app.inject({ method: 'DELETE', url: `/api/v1/devices/${pair.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } }),
@@ -970,10 +965,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const [device] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
     const [activeTokens] = await conn.db.select({ count: sql<number>`count(*)::int` }).from(childDeviceTokens)
       .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
-    const [credentialAfter] = await conn.db.select().from(childDeviceRestoreCredentials).where(eq(childDeviceRestoreCredentials.id, restoreCredential.id));
     assert.equal(device.isUnpaired, true);
     assert.equal(activeTokens?.count, 0);
-    assert.equal(credentialAfter.isRevoked, true);
   });
 
   it('18. Cross-family re-enrollment isolates consent and profile data, legacy null-session tokens retire cleanly, and suspended parents are rejected', async () => {
@@ -1048,6 +1041,15 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       assert.equal(bData.childDeviceId, pairA.deviceId, 'Must reuse the existing device row without duplicates');
       assert.equal(bData.parentId, parentBId, 'Device must belong to Parent B');
 
+      // Acknowledge session to complete enrollment for Parent B
+      const ackResB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/setup/ack',
+        headers: { authorization: `Bearer ${bData.token}` },
+        payload: { sessionId: bData.sessionId },
+      });
+      assert.equal(ackResB.statusCode, 200, ackResB.body);
+
       // 5. Verify family isolation: Parent A consent deleted, private profile reset, isLocked cleared
       const [consentAfterReassign] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
       assert.equal(consentAfterReassign, undefined, 'Previous family consent must not be silently inherited by Parent B');
@@ -1112,6 +1114,137 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       await conn.db.delete(pairingSessions).where(eq(pairingSessions.parentId, parentBId)).catch(() => {});
       await conn.db.delete(parentConsents).where(eq(parentConsents.parentId, parentBId)).catch(() => {});
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, parentBId)).catch(() => {});
+    }
+  });
+
+  it('19. Case B Recovery: Parent generates recovery code, brute-force rate-limiting locks after 5 attempts, correct code restores exact device ID and revokes previous tokens', async () => {
+    const sn = `SN-RECOVER-${Date.now()}`;
+    const pair = await pairChildWithGuard(parentBindingCode, sn, 'Recovery Test Phone');
+
+    // 1. Unauthorized parent cannot generate recovery code for device (403)
+    const otherParentId = crypto.randomUUID();
+    const otherParentEmail = `other-${Date.now()}@example.com`;
+    const otherParentAccessToken = jwt.sign(
+      { userId: otherParentId, email: otherParentEmail, role: 'parent', emailVerified: true },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: '1h' }
+    );
+    await conn.db.insert(parentUsers).values({
+      id: otherParentId,
+      email: otherParentEmail,
+      passwordHash: 'dummy-hash',
+      status: 'active',
+      emailVerified: true,
+    });
+    await conn.db.insert(parentConsents).values({
+      parentId: otherParentId,
+      consentType: 'parental_supervision',
+      policyVersion: 'v1.0',
+    });
+
+    try {
+      const unauthCodeRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/devices/${pair.deviceId}/recovery-code`,
+        headers: { authorization: `Bearer ${otherParentAccessToken}` },
+      });
+      assert.equal(unauthCodeRes.statusCode, 403);
+
+      // 2. Legitimate parent generates 6-digit recovery code
+      const codeRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/devices/${pair.deviceId}/recovery-code`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(codeRes.statusCode, 200, codeRes.body);
+      const codeData = JSON.parse(codeRes.body);
+      assert.ok(codeData.recoveryCode);
+      assert.match(codeData.recoveryCode, /^[0-9]{6}$/);
+      assert.equal(codeData.deviceId, pair.deviceId);
+      assert.equal(codeData.expiresInSeconds, 900);
+
+      // 3. Brute-force protection: Submit 5 incorrect codes, 6th attempt triggers 429
+      for (let i = 0; i < 5; i++) {
+        const badRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/child/device/recover',
+          payload: {
+            hardwareId: sn,
+            recoveryCode: '000000',
+          },
+        });
+        assert.equal(badRes.statusCode, 400);
+        assert.match(badRes.body, /Invalid recovery code/);
+      }
+
+      const lockedRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/device/recover',
+        payload: {
+          hardwareId: sn,
+          recoveryCode: '000000',
+        },
+      });
+      assert.equal(lockedRes.statusCode, 429);
+      assert.match(lockedRes.body, /Too many incorrect attempts/);
+
+      // 4. Parent re-generates fresh recovery code (clearing lockout)
+      const refreshCodeRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/devices/${pair.deviceId}/recovery-code`,
+        headers: { authorization: `Bearer ${testParentAccessToken}` },
+      });
+      assert.equal(refreshCodeRes.statusCode, 200);
+      const freshCode = JSON.parse(refreshCodeRes.body).recoveryCode;
+
+      // 5. Submit valid recovery code -> 200 and reissued credentials for EXACT SAME child_devices.id
+      const recoverSuccessRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/device/recover',
+        payload: {
+          hardwareId: sn,
+          recoveryCode: freshCode,
+        },
+      });
+      assert.equal(recoverSuccessRes.statusCode, 200, recoverSuccessRes.body);
+      const recoverData = JSON.parse(recoverSuccessRes.body);
+      assert.equal(recoverData.success, true);
+      assert.equal(recoverData.deviceId, pair.deviceId, 'Must retain exact same child_devices.id');
+      assert.equal(recoverData.parentId, testParentId);
+      assert.ok(recoverData.accessToken);
+      assert.ok(recoverData.refreshToken);
+
+      // 6. Verify previous tokens were revoked with 'recovery_reissue'
+      const [oldToken] = await conn.db
+        .select()
+        .from(childDeviceTokens)
+        .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.refreshTokenHash, crypto.createHash('sha256').update(pair.refreshToken).digest('hex'))));
+      assert.ok(oldToken);
+      assert.equal(oldToken.isRevoked, true);
+      assert.equal(oldToken.revocationReason, 'recovery_reissue');
+
+      // 7. Verify single-use guarantee: Replay with same code must fail with 400
+      const replayRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/device/recover',
+        payload: {
+          hardwareId: sn,
+          recoveryCode: freshCode,
+        },
+      });
+      assert.equal(replayRes.statusCode, 400);
+
+      // 8. Recovered device can make authenticated requests with reissued token
+      const heartbeatRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/child/heartbeat',
+        headers: { authorization: `Bearer ${recoverData.accessToken}` },
+        payload: { batteryPct: 85, isCharging: true },
+      });
+      assert.equal(heartbeatRes.statusCode, 200);
+    } finally {
+      await conn.db.delete(parentConsents).where(eq(parentConsents.parentId, otherParentId)).catch(() => {});
+      await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId)).catch(() => {});
     }
   });
 });

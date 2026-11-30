@@ -4,11 +4,11 @@ import { z } from 'zod';
 import jwt from 'jsonwebtoken';
 import { eq, and, inArray, sql, desc } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { childDevices, childDeviceConsents, childDeviceRestoreCredentials, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, childDeviceConsents, pairingSessions, childDeviceTokens, parentRateLimits, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
-import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey } from '../../services/enrollment.service';
+import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey, matchDeviceIdentifierCondition } from '../../services/enrollment.service';
 
 const childPairSessionRateLimiter = createParentRateLimiter({
   windowSeconds: 3600,
@@ -51,6 +51,182 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       return reply.code(400).send({ message: 'Valid hardwareId required' });
     }
     return restoreBinding(parsed.data.hardwareId, parsed.data.deviceBrand, parsed.data.deviceModel, parsed.data.installationId);
+  });
+
+  const childRecoverSchema = z.object({
+    hardwareId: z.string().min(4).max(64),
+    recoveryCode: z.string().trim().regex(/^[0-9]{6}$/, 'Recovery code must be exactly 6 digits'),
+    installationId: z.string().uuid().optional(),
+  });
+
+  app.post('/device/recover', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
+    const parsed = childRecoverSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: parsed.error.errors[0]?.message || 'Valid hardwareId and 6-digit recoveryCode required',
+      });
+    }
+
+    const { hardwareId, recoveryCode, installationId } = parsed.data;
+    const cleanSn = hardwareId.trim();
+
+    return db.transaction(async (tx) => {
+      // 1. Locate existing active child device by hardware identifier
+      const [device] = await tx
+        .select()
+        .from(childDevices)
+        .where(
+          and(
+            matchDeviceIdentifierCondition(cleanSn, installationId),
+            eq(childDevices.isUnpaired, false)
+          )
+        )
+        .for('update')
+        .limit(1);
+
+      if (!device) {
+        return reply.code(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Child device not found or has been unpaired',
+        });
+      }
+
+      if (device.bindingCompletedAt === null) {
+        return reply.code(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Device enrollment is not finalized. Please complete initial pairing first.',
+        });
+      }
+
+      // 2. Ensure parent account is active
+      const [parent] = await tx
+        .select({ id: parentUsers.id, status: parentUsers.status })
+        .from(parentUsers)
+        .where(eq(parentUsers.id, device.parentId))
+        .for('update')
+        .limit(1);
+
+      if (!parent || parent.status !== 'active') {
+        return reply.code(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Parent account is inactive or suspended',
+        });
+      }
+
+      // 3. Find active recovery code record for this device
+      const [recoveryRecord] = await tx
+        .select()
+        .from(parentRateLimits)
+        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`)
+        .for('update')
+        .limit(1);
+
+      if (!recoveryRecord) {
+        return reply.code(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'No active recovery request found. Please generate a recovery code in Parent App.',
+        });
+      }
+
+      const now = Date.now();
+      if (recoveryRecord.expiresAt < now) {
+        await tx.delete(parentRateLimits).where(eq(parentRateLimits.key, recoveryRecord.key));
+        return reply.code(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Recovery code has expired. Please request a new recovery code in Parent App.',
+        });
+      }
+
+      if (recoveryRecord.count >= 5) {
+        return reply.code(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          message: 'Too many incorrect attempts. Please generate a new recovery code in Parent App.',
+        });
+      }
+
+      const codeHash = crypto.createHash('sha256').update(recoveryCode).digest('hex');
+      const expectedKey = `child_recovery:${device.id}:${codeHash}`;
+
+      if (recoveryRecord.key !== expectedKey) {
+        // Increment failed attempt counter
+        await tx
+          .update(parentRateLimits)
+          .set({ count: sql`${parentRateLimits.count} + 1` })
+          .where(eq(parentRateLimits.key, recoveryRecord.key));
+
+        return reply.code(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Invalid recovery code. Please check the code and try again.',
+        });
+      }
+
+      // 4. Code matched! Single-use: delete recovery record immediately
+      await tx.delete(parentRateLimits).where(eq(parentRateLimits.key, recoveryRecord.key));
+
+      // 5. Revoke all existing credentials for this device with reason 'recovery_reissue'
+      await tx
+        .update(childDeviceTokens)
+        .set({
+          isRevoked: true,
+          revokedAt: new Date(),
+          revocationReason: 'recovery_reissue',
+        })
+        .where(
+          and(
+            eq(childDeviceTokens.deviceId, device.id),
+            eq(childDeviceTokens.isRevoked, false)
+          )
+        );
+
+      // 6. Issue replacement credentials for the EXACT SAME child_devices.id
+      const jti = crypto.randomUUID();
+      const accessToken = jwt.sign(
+        { deviceId: device.id, parentId: device.parentId, role: 'child', jti },
+        env.JWT_ACCESS_SECRET,
+        { expiresIn: '1h' }
+      );
+      const refreshToken = crypto.randomBytes(32).toString('hex');
+      const refreshTokenHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
+
+      await tx.insert(childDeviceTokens).values({
+        deviceId: device.id,
+        parentId: device.parentId,
+        currentJti: jti,
+        refreshTokenHash,
+        isRevoked: false,
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+
+      // Update device lastSeenAt and installationId if provided
+      await tx
+        .update(childDevices)
+        .set({
+          lastSeenAt: new Date(),
+          ...(installationId ? { installationId } : {}),
+        })
+        .where(eq(childDevices.id, device.id));
+
+      return reply.code(200).send({
+        statusCode: 200,
+        success: true,
+        accessToken,
+        deviceToken: accessToken,
+        refreshToken,
+        deviceId: device.id,
+        parentId: device.parentId,
+        childName: device.childName,
+        setupStep: device.setupStep,
+      });
+    });
   });
 
   const childActiveSchema = z.object({
@@ -531,9 +707,10 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           revocationReason: 'child_unpair',
         })
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
-      await tx.update(childDeviceRestoreCredentials)
-        .set({ isRevoked: true, revokedAt: new Date() })
-        .where(and(eq(childDeviceRestoreCredentials.childDeviceId, device.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
+      // Invalidate any active recovery codes for this device
+      await tx
+        .delete(parentRateLimits)
+        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
 
       // 2. Mark device record as unpaired
       await tx

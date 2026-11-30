@@ -181,6 +181,17 @@ class ChildRestClient(
         val message: String? = null
     )
 
+    data class RecoverDeviceResult(
+        val success: Boolean,
+        val deviceId: String? = null,
+        val parentId: String? = null,
+        val childName: String? = null,
+        val deviceToken: String? = null,
+        val refreshToken: String? = null,
+        val setupStep: Int = 2,
+        val message: String? = null
+    )
+
     data class ProbeResult(
         val valid: Boolean,
         val parentEmail: String? = null,
@@ -291,6 +302,8 @@ class ChildRestClient(
                     message = if (recoveryRequired) "Parent authorization is required to recover this device." else "Device not bound"
                 )
             }
+        } else if (result.code >= 500 || result.code == 429) {
+            throw IOException("Server unavailable (HTTP ${result.code})")
         }
         val legacyResult = executeRequest("/api/v1/child/device/restore-binding", "POST", body.toString())
         if (legacyResult.code in 200..299) {
@@ -315,8 +328,54 @@ class ChildRestClient(
                 deviceToken = json.optionalText("deviceToken"),
                 refreshToken = json.optionalText("refreshToken")
             )
+        } else if (legacyResult.code >= 500 || legacyResult.code == 429) {
+            throw IOException("Server unavailable (HTTP ${legacyResult.code})")
         }
         RestoredBindingResult(restored = false, message = result.body)
+    }
+
+    suspend fun recoverDevice(
+        hardwareId: String,
+        recoveryCode: String,
+        installationId: String? = null
+    ): RecoverDeviceResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("hardwareId", hardwareId.trim())
+            put("recoveryCode", recoveryCode.trim())
+            if (!installationId.isNullOrBlank()) {
+                put("installationId", installationId)
+            }
+        }
+        val res = executeRequest("/api/v1/child/device/recover", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val deviceToken = json.optionalText("deviceToken") ?: json.optionalText("accessToken")
+            val refreshToken = json.optionalText("refreshToken")
+            val deviceId = json.optionalText("deviceId")
+            val parentId = json.optionalText("parentId")
+            val childName = json.optionalText("childName")
+            val setupStep = json.optInt("setupStep", 2)
+            if (!deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank() && !deviceId.isNullOrBlank() && !parentId.isNullOrBlank()) {
+                RecoverDeviceResult(
+                    success = true,
+                    deviceId = deviceId,
+                    parentId = parentId,
+                    childName = childName,
+                    deviceToken = deviceToken,
+                    refreshToken = refreshToken,
+                    setupStep = setupStep
+                )
+            } else {
+                RecoverDeviceResult(success = false, message = "Incomplete recovery credentials returned")
+            }
+        } else {
+            val msg = try {
+                JSONObject(res.body).optString("message", "Recovery failed (HTTP ${res.code})")
+            } catch (_: Exception) {
+                "Recovery failed (HTTP ${res.code})"
+            }
+            RecoverDeviceResult(success = false, message = msg)
+        }
     }
 
     suspend fun parentDownloadUrl(): String? = withContext(Dispatchers.IO) {

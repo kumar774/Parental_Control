@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { eq, and, inArray, isNotNull, count, sql, desc } from 'drizzle-orm';
 import { z } from 'zod';
@@ -13,7 +14,7 @@ import {
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, parentConsents, childDeviceTokens, childDeviceRestoreCredentials, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, pairingSessions, parentConsents, childDeviceTokens, parentRateLimits, parentUsers } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 const deviceQuerySchema = z.object({
@@ -400,6 +401,82 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
   });
 
   /**
+   * POST /api/v1/devices/:deviceId/recovery-code
+   * Authenticated parent generates a single-use 15-minute 6-digit recovery code
+   * for an active child device to allow Child App re-authorization after reinstall/clear data.
+   */
+  app.post('/:deviceId/recovery-code', { preHandler: [requireParentAuth, approvalLimiter] }, async (request, reply) => {
+    const { deviceId } = request.params as { deviceId: string };
+    if (!z.string().uuid().safeParse(deviceId).success) {
+      return reply.code(400).send({ statusCode: 400, message: 'Invalid device ID' });
+    }
+    const parent = request.parentUser!;
+
+    return db.transaction(async (tx) => {
+      const [activeParent] = await tx
+        .select({ id: parentUsers.id, status: parentUsers.status })
+        .from(parentUsers)
+        .where(and(eq(parentUsers.id, parent.id), eq(parentUsers.status, 'active')))
+        .for('update')
+        .limit(1);
+
+      if (!activeParent) {
+        return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Guardian account is inactive' });
+      }
+
+      const [device] = await tx
+        .select()
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceId))
+        .for('update')
+        .limit(1);
+
+      if (!device) {
+        return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Device not found' });
+      }
+
+      if (device.parentId !== parent.id) {
+        return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Access denied: you do not own this device' });
+      }
+
+      if (device.isUnpaired || device.bindingCompletedAt === null) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          message: 'Recovery is only available for active, bound devices. Please pair the device first.',
+        });
+      }
+
+      // Invalidate any existing recovery codes for this device
+      await tx
+        .delete(parentRateLimits)
+        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
+
+      // Generate single-use 6-digit numeric recovery code
+      const recoveryCode = crypto.randomInt(100000, 1000000).toString();
+      const codeHash = crypto.createHash('sha256').update(recoveryCode).digest('hex');
+      const now = Date.now();
+      const expiresInSeconds = 900; // 15 minutes
+      const expiresAt = now + expiresInSeconds * 1000;
+
+      await tx.insert(parentRateLimits).values({
+        key: `child_recovery:${device.id}:${codeHash}`,
+        count: 0,
+        windowStartedAt: now,
+        expiresAt,
+      });
+
+      return reply.send({
+        statusCode: 200,
+        recoveryCode,
+        expiresInSeconds,
+        deviceId: device.id,
+        childName: device.childName || device.deviceModel || 'Child Device',
+      });
+    });
+  });
+
+  /**
    * DELETE /api/v1/devices/:deviceId
    * Parent-initiated device removal and server-side credential revocation.
    * Transactionally revokes all active device credentials and removes device from active parent list.
@@ -456,9 +533,11 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
           revocationReason: 'parent_removed',
         })
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
-      await tx.update(childDeviceRestoreCredentials)
-        .set({ isRevoked: true, revokedAt: new Date() })
-        .where(and(eq(childDeviceRestoreCredentials.childDeviceId, device.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
+
+      // Invalidate any active recovery codes for this device
+      await tx
+        .delete(parentRateLimits)
+        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
 
       // 2. Mark device as unpaired
       await tx

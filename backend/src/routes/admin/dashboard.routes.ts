@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { and, count, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, childDeviceTokens, childDeviceRestoreCredentials, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
@@ -590,9 +590,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           await tx.update(childDeviceTokens)
             .set({ isRevoked: true, revokedAt: sql`NOW()`, revocationReason: 'parent_suspended' })
             .where(and(eq(childDeviceTokens.parentId, parent.id), eq(childDeviceTokens.isRevoked, false)));
-          await tx.update(childDeviceRestoreCredentials)
-            .set({ isRevoked: true, revokedAt: sql`NOW()` })
-            .where(and(eq(childDeviceRestoreCredentials.parentId, parent.id), eq(childDeviceRestoreCredentials.isRevoked, false)));
         }
 
         // Record mandatory audit within transaction boundary

@@ -148,56 +148,6 @@ export const childDeviceTokens = pgTable(
 );
 
 /**
- * RETIRED: Legacy WebAuthn restore credentials table (Migration 0017).
- * Retained in schema and migration history for backwards-compatible schema alignment
- * and safe unpair revocation cascades. No active application runtime writes or reads to this table.
- */
-export const childDeviceRestoreCredentials = pgTable(
-  'child_device_restore_credentials',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    childDeviceId: uuid('child_device_id').notNull().references(() => childDevices.id, { onDelete: 'cascade' }),
-    parentId: uuid('parent_id').notNull().references(() => parentUsers.id, { onDelete: 'cascade' }),
-    credentialId: text('credential_id').notNull().unique(),
-    userHandle: text('user_handle').notNull(),
-    publicKey: text('public_key').notNull(),
-    signatureCounter: bigint('signature_counter', { mode: 'number' }).notNull().default(0),
-    transports: jsonb('transports').$type<string[]>().notNull().default([]),
-    deviceBrand: varchar('device_brand', { length: 64 }).notNull(),
-    deviceModel: varchar('device_model', { length: 255 }).notNull(),
-    androidDeviceId: varchar('android_device_id', { length: 128 }).notNull(),
-    isRevoked: boolean('is_revoked').notNull().default(false),
-    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
-    revokedAt: timestamp('revoked_at', { withTimezone: true }),
-  },
-  (table) => [
-    index('idx_child_restore_credentials_device_active').on(table.childDeviceId, table.createdAt),
-    index('idx_child_restore_credentials_user_handle').on(table.userHandle),
-  ],
-);
-
-/**
- * RETIRED: Legacy WebAuthn challenges table (Migration 0017).
- * Retained in schema and migration history for backwards-compatible schema alignment.
- * No active application runtime writes or reads to this table.
- */
-export const childRestoreChallenges = pgTable(
-  'child_restore_challenges',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    challenge: varchar('challenge', { length: 128 }).notNull().unique(),
-    purpose: varchar('purpose', { length: 20 }).notNull(),
-    childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'cascade' }),
-    parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
-    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    usedAt: timestamp('used_at', { withTimezone: true }),
-  },
-  (table) => [index('idx_child_restore_challenges_expiry').on(table.expiresAt)],
-);
-
-/**
  * Administrative Control Plane Audit Log.
  * Stores auditable read/write administrative operations performed through the Control Plane.
  */

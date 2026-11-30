@@ -89,9 +89,9 @@ describe('Real PostgreSQL Authentication Maintenance Integration Tests', () => {
     for (const row of refreshRows) {
       const tokenHash = crypto.createHash('sha256').update(`${parentId}:${row.label}`).digest('hex');
       const result = await conn.pool.query<{ id: string }>(
-        `INSERT INTO parent_refresh_tokens (parent_id, token_hash, current_jti, is_revoked, revoked_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [parentId, tokenHash, crypto.randomUUID(), row.revoked, row.revokedAt, row.expiresAt],
+        `INSERT INTO parent_refresh_tokens (parent_id, token_hash, is_revoked, revoked_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+        [parentId, tokenHash, row.revoked, row.revokedAt, row.expiresAt],
       );
       refreshIds[row.label] = result.rows[0]!.id;
     }
@@ -141,6 +141,7 @@ describe('Real PostgreSQL Authentication Maintenance Integration Tests', () => {
       'SELECT "key" FROM parent_rate_limits WHERE "key" = ANY($1::text[])', [keys],
     );
     assert.equal(remaining.rows.length, 2);
+    await conn.pool.query('DELETE FROM parent_rate_limits WHERE "key" = ANY($1::text[])', [keys]);
   });
 
   it('4. Concurrently renewed row is shielded by revalidation and advisory lock serializes instances', async () => {
