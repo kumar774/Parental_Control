@@ -160,19 +160,7 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
       await retireExpiredUnacknowledgedSession(tx, s);
       return { __reject: { statusCode: 410, message: 'Enrollment delivery window expired', errorCode: 'ENROLLMENT_DELIVERY_EXPIRED' } };
     }
-    if (s.status !== 'paired' && s.status !== 'connecting') {
-      return { __reject: { statusCode: 409, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_UNAVAILABLE' } };
-    }
     if (!s.acknowledgedAt) {
-      const [device] = await tx.select({
-        id: childDevices.id,
-        parentId: childDevices.parentId,
-        isUnpaired: childDevices.isUnpaired,
-        bindingCompletedAt: childDevices.bindingCompletedAt,
-      }).from(childDevices).where(eq(childDevices.id, deviceId)).for('update').limit(1);
-      if (!device || device.parentId !== parentId || device.isUnpaired || device.bindingCompletedAt !== null) {
-        return { __reject: { statusCode: 409, message: 'Device association changed before receipt confirmation', errorCode: 'ENROLLMENT_STALE_ASSOCIATION' } };
-      }
       const [newerSession] = await tx.select({ id: pairingSessions.id }).from(pairingSessions)
         .where(and(
           eq(pairingSessions.childDeviceId, deviceId),
@@ -187,6 +175,20 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
         )).limit(1);
       if (newerSession) {
         return { __reject: { statusCode: 409, message: 'A newer enrollment session is active', errorCode: 'ENROLLMENT_STALE_SESSION' } };
+      }
+    }
+    if (s.status !== 'paired' && s.status !== 'connecting') {
+      return { __reject: { statusCode: 409, message: 'Enrollment unavailable', errorCode: 'ENROLLMENT_UNAVAILABLE' } };
+    }
+    if (!s.acknowledgedAt) {
+      const [device] = await tx.select({
+        id: childDevices.id,
+        parentId: childDevices.parentId,
+        isUnpaired: childDevices.isUnpaired,
+        bindingCompletedAt: childDevices.bindingCompletedAt,
+      }).from(childDevices).where(eq(childDevices.id, deviceId)).for('update').limit(1);
+      if (!device || device.parentId !== parentId || device.isUnpaired || device.bindingCompletedAt !== null) {
+        return { __reject: { statusCode: 409, message: 'Device association changed before receipt confirmation', errorCode: 'ENROLLMENT_STALE_ASSOCIATION' } };
       }
       const ackNow = new Date();
       const [completedDevice] = await tx

@@ -780,7 +780,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     await conn.db.update(childDevices).set({ bindingCompletedAt: null }).where(eq(childDevices.id, pair.deviceId));
     const now = Date.now();
     const [oldSession] = await conn.db.insert(pairingSessions).values({
-      parentId: testParentId, childDeviceId: pair.deviceId, status: 'connecting', claimedAt: new Date(now - 60000), createdAt: new Date(now - 60000),
+      parentId: testParentId, childDeviceId: pair.deviceId, status: 'canceled', claimedAt: new Date(now - 60000), createdAt: new Date(now - 60000),
     }).returning();
     const [currentSession] = await conn.db.insert(pairingSessions).values({
       parentId: testParentId, childDeviceId: pair.deviceId, status: 'connecting', claimedAt: new Date(now - 30000), createdAt: new Date(now - 30000),
@@ -801,7 +801,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const [oldAfter] = await conn.db.select().from(pairingSessions).where(eq(pairingSessions.id, oldSession.id));
     const [currentAfter] = await conn.db.select().from(pairingSessions).where(eq(pairingSessions.id, currentSession.id));
     const [deviceAfter] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
-    assert.equal(oldAfter.status, 'connecting');
+    assert.equal(oldAfter.status, 'canceled');
     assert.equal(currentAfter.status, 'paired');
     assert.ok(currentAfter.acknowledgedAt);
     assert.ok(deviceAfter.bindingCompletedAt);
