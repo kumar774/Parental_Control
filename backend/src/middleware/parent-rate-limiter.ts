@@ -35,7 +35,11 @@ export function getRateLimitHmacKey(): Buffer {
 export function getPreviousRateLimitHmacKey(): Buffer | null {
   const keyHex = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
   if (!keyHex) return null;
-  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) return null;
+  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) {
+    throw new Error(
+      '[Security FATAL] IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY must be a valid 64-character hex string (32 bytes)'
+    );
+  }
   if (isProductionRateLimiting() || process.env.NODE_ENV === 'production') {
     if (keyHex.toLowerCase() === KNOWN_DEV_RATE_LIMIT_KEY.toLowerCase()) {
       throw new Error(

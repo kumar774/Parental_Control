@@ -146,7 +146,8 @@ sealed class ChildQrValidationResult {
         val sn: String,
         val brand: String,
         val model: String,
-        val mac: String
+        val mac: String,
+        val claimToken: String? = null
     ) : ChildQrValidationResult()
     data class Valid(val code: String, val sessionId: String, val expiresAt: String) : ChildQrValidationResult()
     data class Expired(val code: String, val expiresAt: String? = null) : ChildQrValidationResult()
@@ -169,17 +170,28 @@ internal fun parseChildQrContract(
     if (trimmed.contains("sn=") || trimmed.contains("parentactivate")) {
         try {
             val urlString = trimmed.replace("/#/", "/")
-            val uri = Uri.parse(urlString)
-            val sn = uri.getQueryParameter("sn") ?: ""
+            val uri = java.net.URI(urlString)
+            val params = (uri.rawQuery ?: "").split("&").mapNotNull { pair ->
+                val idx = pair.indexOf('=')
+                if (idx <= 0) null
+                else {
+                    val k = java.net.URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                    val v = java.net.URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                    k to v
+                }
+            }.toMap()
+            val sn = params["sn"] ?: ""
             if (sn.isNotBlank()) {
-                val brand = uri.getQueryParameter("brand") ?: "Android"
-                val model = uri.getQueryParameter("model") ?: "Device"
-                val mac = uri.getQueryParameter("mac") ?: ""
+                val brand = params["brand"]?.takeIf { it.isNotBlank() } ?: "Android"
+                val model = params["model"]?.takeIf { it.isNotBlank() } ?: "Device"
+                val mac = params["mac"] ?: ""
+                val claimToken = params["claim"]?.takeIf { it.isNotBlank() }
                 return ChildQrValidationResult.HardwareBinding(
                     sn = sn,
                     brand = brand,
                     model = model,
-                    mac = mac
+                    mac = mac,
+                    claimToken = claimToken
                 )
             }
         } catch (_: Exception) {}
@@ -472,7 +484,7 @@ fun DevicePairingScreen(
                         is ChildQrValidationResult.HardwareBinding -> {
                             busy = true
                             scope.launch {
-                                client.bindHardwareDevice(qr.sn, qr.brand, qr.model, qr.mac)
+                                client.bindHardwareDevice(qr.sn, qr.brand, qr.model, qr.mac, qr.claimToken)
                                     .onSuccess { result ->
                                         if (result.alreadyConnected) {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)

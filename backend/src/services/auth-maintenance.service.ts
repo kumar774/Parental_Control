@@ -425,6 +425,17 @@ export async function pruneExpiredRefreshTokens(
   retentionDays = DEFAULT_REFRESH_TOKEN_RETENTION_DAYS,
   options?: BoundedMaintenanceOptions
 ): Promise<number> {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true' &&
+    process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING !== 'true'
+  ) {
+    console.warn(
+      '[AuthMaintenance] Skipping unapproved direct production refresh-token pruning. Set PARENT_AUTH_RETENTION_POLICY_APPROVED=true to enable.'
+    );
+    return 0;
+  }
+
   let safeRetentionDays =
     typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0
       ? Math.floor(retentionDays)
@@ -497,6 +508,17 @@ export async function pruneExpiredVerificationTokens(
   retentionHours = DEFAULT_OTP_RETENTION_HOURS,
   options?: BoundedMaintenanceOptions
 ): Promise<number> {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true' &&
+    process.env.ALLOW_UNSAFE_OTP_PRUNING !== 'true'
+  ) {
+    console.warn(
+      '[AuthMaintenance] Skipping unapproved direct production verification-token pruning. Set PARENT_AUTH_RETENTION_POLICY_APPROVED=true to enable.'
+    );
+    return 0;
+  }
+
   let safeRetentionHours =
     typeof retentionHours === 'number' && Number.isFinite(retentionHours) && retentionHours > 0
       ? Math.floor(retentionHours)

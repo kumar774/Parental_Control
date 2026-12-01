@@ -11,10 +11,12 @@ import {
   pairingEventBus,
   isDeliveryExpired,
   retireExpiredUnacknowledgedSession,
+  hashRecoveryCode,
+  invalidateDeviceRecoveryTokens,
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, parentConsents, childDeviceTokens, parentRateLimits, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, pairingSessions, parentConsents, childDeviceTokens, parentUsers, parentVerificationTokens } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 const deviceQuerySchema = z.object({
@@ -211,6 +213,8 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     mac: z.string().optional(),
     GuardUserId: z.string().optional(),
     guardUserId: z.string().optional(),
+    claimToken: z.string().optional(),
+    claim: z.string().optional(),
   });
 
   const handleParentGuardActive = async (request: any, reply: any) => {
@@ -230,6 +234,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       brand: b.Brand || b.brand,
       model: b.Model || b.model,
       mac: b.MAC || b.mac,
+      claimToken: b.claimToken || b.claim,
     });
   };
 
@@ -448,21 +453,25 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       }
 
       // Invalidate any existing recovery codes for this device
-      await tx
-        .delete(parentRateLimits)
-        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
+      const now = new Date();
+      await invalidateDeviceRecoveryTokens(tx, device.id, now);
 
-      // Generate single-use 6-digit numeric recovery code
+      // Generate single-use 6-digit numeric recovery code with keyed HMAC-SHA256
       const recoveryCode = crypto.randomInt(100000, 1000000).toString();
-      const codeHash = crypto.createHash('sha256').update(recoveryCode).digest('hex');
-      const now = Date.now();
+      const tokenHash = hashRecoveryCode(device.id, recoveryCode);
       const expiresInSeconds = 900; // 15 minutes
-      const expiresAt = now + expiresInSeconds * 1000;
+      const expiresAt = new Date(now.getTime() + expiresInSeconds * 1000);
 
-      await tx.insert(parentRateLimits).values({
-        key: `child_recovery:${device.id}:${codeHash}`,
-        count: 0,
-        windowStartedAt: now,
+      await tx.insert(parentVerificationTokens).values({
+        parentId: parent.id,
+        childDeviceId: device.id,
+        email: device.id,
+        tokenHash,
+        type: 'child_device_recovery',
+        status: 'pending',
+        attempts: 0,
+        maxAttempts: 5,
+        isUsed: false,
         expiresAt,
       });
 
@@ -535,9 +544,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
 
       // Invalidate any active recovery codes for this device
-      await tx
-        .delete(parentRateLimits)
-        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
+      await invalidateDeviceRecoveryTokens(tx, device.id);
 
       // 2. Mark device as unpaired
       await tx

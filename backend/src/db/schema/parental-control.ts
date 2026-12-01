@@ -213,6 +213,7 @@ export const parentVerificationTokens = pgTable(
     parentId: uuid('parent_id')
       .notNull()
       .references(() => parentUsers.id, { onDelete: 'cascade' }),
+    childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'cascade' }),
     email: varchar('email', { length: 255 }).notNull(),
     tokenHash: varchar('token_hash', { length: 64 }).notNull(),
     type: varchar('type', { length: 32 }).notNull(),
@@ -227,8 +228,9 @@ export const parentVerificationTokens = pgTable(
   (table) => [
     index('idx_parent_verification_tokens_lookup').on(table.email, table.type, table.isUsed),
     index('idx_parent_verification_tokens_parent').on(table.parentId),
+    index('idx_parent_verification_tokens_child_device').on(table.childDeviceId, table.type, table.isUsed),
     index('idx_parent_verification_tokens_expires').on(table.expiresAt),
-    check('parent_verification_tokens_type_check', sql`${table.type} IN ('password_reset', 'email_verification')`),
+    check('parent_verification_tokens_type_check', sql`${table.type} IN ('password_reset', 'email_verification', 'child_device_recovery')`),
   ]
 );
 

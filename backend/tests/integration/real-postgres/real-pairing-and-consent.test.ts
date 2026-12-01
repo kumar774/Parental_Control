@@ -1247,4 +1247,113 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, otherParentId)).catch(() => {});
     }
   });
+
+  it('20. QR Pairing end-to-end with claimToken, unbound state classification, and lost recovery response retry idempotency', async () => {
+    const sn = `SN-QR-FLOW-${Date.now()}`;
+    const claimToken = `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
+
+    // 1. Parent scans Child QR (with claimToken) and calls /api/v1/devices/guards/active
+    const bindRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/guards/active',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+      payload: {
+        SN: sn,
+        Brand: 'Vivo',
+        Model: 'V2220',
+        MAC: '',
+        claimToken,
+      },
+    });
+    assert.equal(bindRes.statusCode, 200, bindRes.body);
+    const bindData = JSON.parse(bindRes.body).data;
+    assert.ok(bindData.deviceId);
+    assert.ok(bindData.sessionId);
+
+    // 2. Child /qr-claim/wait immediately reports ready
+    const waitRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/qr-claim/wait',
+      payload: { sn, claimToken },
+    });
+    assert.equal(waitRes.statusCode, 200, waitRes.body);
+    assert.equal(JSON.parse(waitRes.body).status, 'ready');
+
+    // 3. Wrong SN cannot claim with this claimToken
+    const wrongSnClaim = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/qr-claim',
+      payload: { sn: 'WRONG-SN-9999', claimToken },
+    });
+    assert.equal(wrongSnClaim.statusCode, 403);
+
+    // 4. Legitimate Child claims QR enrollment and receives credentials
+    const claimRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/qr-claim',
+      payload: { sn, claimToken },
+    });
+    assert.equal(claimRes.statusCode, 200, claimRes.body);
+    const claimData = JSON.parse(claimRes.body).data;
+    assert.equal(claimData.childDeviceId, bindData.deviceId);
+    assert.ok(claimData.token);
+    assert.ok(claimData.refreshToken);
+
+    // 5. Child completes ACK
+    const ackRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/ack',
+      headers: { authorization: `Bearer ${claimData.token}` },
+      payload: { sessionId: claimData.sessionId },
+    });
+    assert.equal(ackRes.statusCode, 200, ackRes.body);
+
+    // 6. Lost recovery response retry with same requestId succeeds, different requestId is rejected
+    const recCodeRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/devices/${bindData.deviceId}/recovery-code`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(recCodeRes.statusCode, 200);
+    const recCode = JSON.parse(recCodeRes.body).recoveryCode;
+    const reqId = crypto.randomUUID();
+
+    const firstRecover = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/recover',
+      payload: { hardwareId: sn, recoveryCode: recCode, requestId: reqId },
+    });
+    assert.equal(firstRecover.statusCode, 200);
+
+    const retryRecover = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/recover',
+      payload: { hardwareId: sn, recoveryCode: recCode, requestId: reqId },
+    });
+    assert.equal(retryRecover.statusCode, 200);
+    assert.equal(JSON.parse(retryRecover.body).accessToken, JSON.parse(firstRecover.body).accessToken);
+
+    const replayDifferentReq = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/recover',
+      payload: { hardwareId: sn, recoveryCode: recCode, requestId: crypto.randomUUID() },
+    });
+    assert.equal(replayDifferentReq.statusCode, 400);
+
+    // 7. Explicit unpair transitions restoreBinding state to 'unbound'
+    const unpairRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/devices/${bindData.deviceId}`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(unpairRes.statusCode, 200);
+
+    const restoreAfterUnpair = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/restore-binding',
+      payload: { hardwareId: sn },
+    });
+    assert.equal(restoreAfterUnpair.statusCode, 200);
+    assert.equal(JSON.parse(restoreAfterUnpair.body).state, 'unbound');
+  });
 });

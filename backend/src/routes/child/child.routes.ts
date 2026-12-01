@@ -4,11 +4,24 @@ import { z } from 'zod';
 import jwt from 'jsonwebtoken';
 import { eq, and, inArray, sql, desc } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { childDevices, childDeviceConsents, pairingSessions, childDeviceTokens, parentRateLimits, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, childDeviceConsents, pairingSessions, childDeviceTokens, parentUsers, parentVerificationTokens } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
-import { ackChildWithDeviceAuth, restoreBinding, activateByChildCdkey, deviceUsersSignin, probeChildCdkey, matchDeviceIdentifierCondition } from '../../services/enrollment.service';
+import {
+  ackChildWithDeviceAuth,
+  restoreBinding,
+  activateByChildCdkey,
+  deviceUsersSignin,
+  probeChildCdkey,
+  matchDeviceIdentifierCondition,
+  claimQrEnrollment,
+  getPendingQrClaim,
+  pairingEventBus,
+  hashRecoveryCode,
+  invalidateDeviceRecoveryTokens,
+} from '../../services/enrollment.service';
+import { sha256 } from '../../utils/crypto-vault';
 
 const childPairSessionRateLimiter = createParentRateLimiter({
   windowSeconds: 3600,
@@ -53,10 +66,68 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return restoreBinding(parsed.data.hardwareId, parsed.data.deviceBrand, parsed.data.deviceModel, parsed.data.installationId);
   });
 
+  const recentRecoveryResponses = new Map<string, { expiresAt: number; payload: Record<string, any> }>();
+
   const childRecoverSchema = z.object({
     hardwareId: z.string().min(4).max(64),
     recoveryCode: z.string().trim().regex(/^[0-9]{6}$/, 'Recovery code must be exactly 6 digits'),
     installationId: z.string().uuid().optional(),
+    requestId: z.string().uuid().optional(),
+  });
+
+  app.post('/qr-claim/wait', { preHandler: [childPairStatusRateLimiter] }, async (request, reply) => {
+    const schema = z.object({
+      sn: z.string().min(4).max(64),
+      claimToken: z.string().min(16).max(256),
+      installationId: z.string().uuid().optional(),
+    });
+    const parsed = schema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ statusCode: 400, message: 'Valid sn and claimToken required' });
+    }
+    const claimHash = sha256(parsed.data.claimToken.trim());
+    const existing = getPendingQrClaim(claimHash);
+    if (existing) {
+      return { status: 'ready', sessionId: existing.sessionId };
+    }
+
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      const eventName = `qr_bound:${claimHash}`;
+
+      const onBound = (data: { sessionId: string; deviceId: string }) => {
+        if (timer) clearTimeout(timer);
+        request.raw.removeListener('close', onClose);
+        resolve({ status: 'ready', sessionId: data.sessionId });
+      };
+
+      const onClose = () => {
+        if (timer) clearTimeout(timer);
+        pairingEventBus.removeListener(eventName, onBound);
+      };
+
+      pairingEventBus.once(eventName, onBound);
+      request.raw.once('close', onClose);
+
+      timer = setTimeout(() => {
+        pairingEventBus.removeListener(eventName, onBound);
+        request.raw.removeListener('close', onClose);
+        resolve({ status: 'waiting' });
+      }, 25000);
+    });
+  });
+
+  app.post('/qr-claim', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
+    const schema = z.object({
+      sn: z.string().min(4).max(64),
+      claimToken: z.string().min(16).max(256),
+      installationId: z.string().uuid().optional(),
+    });
+    const parsed = schema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ statusCode: 400, message: 'Valid sn and claimToken required' });
+    }
+    return claimQrEnrollment(parsed.data);
   });
 
   app.post('/device/recover', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
@@ -69,13 +140,13 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       });
     }
 
-    const { hardwareId, recoveryCode, installationId } = parsed.data;
+    const { hardwareId, recoveryCode, installationId, requestId } = parsed.data;
     const cleanSn = hardwareId.trim();
 
     return db.transaction(async (tx) => {
-      // 1. Locate existing active child device by hardware identifier
-      const [device] = await tx
-        .select()
+      // 1. Read-only device snapshot first so we can lock in canonical order: parent -> device -> tokens
+      const [deviceSnapshot] = await tx
+        .select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
         .from(childDevices)
         .where(
           and(
@@ -83,10 +154,41 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             eq(childDevices.isUnpaired, false)
           )
         )
+        .limit(1);
+
+      if (!deviceSnapshot) {
+        return reply.code(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Child device not found or has been unpaired',
+        });
+      }
+
+      // 2. Lock parent first (consistent with device.routes.ts, refresh, and unbind)
+      const [parent] = await tx
+        .select({ id: parentUsers.id, status: parentUsers.status })
+        .from(parentUsers)
+        .where(eq(parentUsers.id, deviceSnapshot.parentId))
         .for('update')
         .limit(1);
 
-      if (!device) {
+      if (!parent || parent.status !== 'active') {
+        return reply.code(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Parent account is inactive or suspended',
+        });
+      }
+
+      // 3. Lock child device second
+      const [device] = await tx
+        .select()
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceSnapshot.id))
+        .for('update')
+        .limit(1);
+
+      if (!device || device.isUnpaired || device.parentId !== parent.id) {
         return reply.code(404).send({
           statusCode: 404,
           error: 'Not Found',
@@ -102,31 +204,36 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      // 2. Ensure parent account is active
-      const [parent] = await tx
-        .select({ id: parentUsers.id, status: parentUsers.status })
-        .from(parentUsers)
-        .where(eq(parentUsers.id, device.parentId))
-        .for('update')
-        .limit(1);
-
-      if (!parent || parent.status !== 'active') {
-        return reply.code(403).send({
-          statusCode: 403,
-          error: 'Forbidden',
-          message: 'Parent account is inactive or suspended',
-        });
+      // Check short-lived lost-response retry idempotency for the exact same (device, requestId)
+      if (requestId) {
+        const nowMs = Date.now();
+        for (const [k, v] of recentRecoveryResponses.entries()) {
+          if (v.expiresAt <= nowMs) recentRecoveryResponses.delete(k);
+        }
+        const cached = recentRecoveryResponses.get(`${device.id}:${requestId}`);
+        if (cached && cached.expiresAt > nowMs) {
+          return reply.code(200).send(cached.payload);
+        }
       }
 
-      // 3. Find active recovery code record for this device
-      const [recoveryRecord] = await tx
+      // 4. Lock active pending recovery verification token for this device
+      const [recoveryToken] = await tx
         .select()
-        .from(parentRateLimits)
-        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`)
+        .from(parentVerificationTokens)
+        .where(
+          and(
+            eq(parentVerificationTokens.childDeviceId, device.id),
+            eq(parentVerificationTokens.parentId, parent.id),
+            eq(parentVerificationTokens.type, 'child_device_recovery'),
+            eq(parentVerificationTokens.status, 'pending'),
+            eq(parentVerificationTokens.isUsed, false)
+          )
+        )
+        .orderBy(desc(parentVerificationTokens.createdAt))
         .for('update')
         .limit(1);
 
-      if (!recoveryRecord) {
+      if (!recoveryToken) {
         return reply.code(400).send({
           statusCode: 400,
           error: 'Bad Request',
@@ -134,9 +241,12 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      const now = Date.now();
-      if (recoveryRecord.expiresAt < now) {
-        await tx.delete(parentRateLimits).where(eq(parentRateLimits.key, recoveryRecord.key));
+      const now = new Date();
+      if (recoveryToken.expiresAt.getTime() < now.getTime()) {
+        await tx
+          .update(parentVerificationTokens)
+          .set({ isUsed: true, status: 'expired', usedAt: now })
+          .where(eq(parentVerificationTokens.id, recoveryToken.id));
         return reply.code(400).send({
           statusCode: 400,
           error: 'Bad Request',
@@ -144,7 +254,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      if (recoveryRecord.count >= 5) {
+      if (recoveryToken.attempts >= recoveryToken.maxAttempts) {
         return reply.code(429).send({
           statusCode: 429,
           error: 'Too Many Requests',
@@ -152,15 +262,16 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      const codeHash = crypto.createHash('sha256').update(recoveryCode).digest('hex');
-      const expectedKey = `child_recovery:${device.id}:${codeHash}`;
+      const expectedHash = hashRecoveryCode(device.id, recoveryCode);
+      const isMatch =
+        recoveryToken.tokenHash.length === expectedHash.length &&
+        crypto.timingSafeEqual(Buffer.from(recoveryToken.tokenHash, 'hex'), Buffer.from(expectedHash, 'hex'));
 
-      if (recoveryRecord.key !== expectedKey) {
-        // Increment failed attempt counter
+      if (!isMatch) {
         await tx
-          .update(parentRateLimits)
-          .set({ count: sql`${parentRateLimits.count} + 1` })
-          .where(eq(parentRateLimits.key, recoveryRecord.key));
+          .update(parentVerificationTokens)
+          .set({ attempts: sql`${parentVerificationTokens.attempts} + 1` })
+          .where(eq(parentVerificationTokens.id, recoveryToken.id));
 
         return reply.code(400).send({
           statusCode: 400,
@@ -169,15 +280,18 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
 
-      // 4. Code matched! Single-use: delete recovery record immediately
-      await tx.delete(parentRateLimits).where(eq(parentRateLimits.key, recoveryRecord.key));
+      // 5. Code matched! Single-use: consume recovery token immediately
+      await tx
+        .update(parentVerificationTokens)
+        .set({ isUsed: true, status: 'used', usedAt: now })
+        .where(eq(parentVerificationTokens.id, recoveryToken.id));
 
-      // 5. Revoke all existing credentials for this device with reason 'recovery_reissue'
+      // 6. Revoke all existing credentials for this device with reason 'recovery_reissue'
       await tx
         .update(childDeviceTokens)
         .set({
           isRevoked: true,
-          revokedAt: new Date(),
+          revokedAt: now,
           revocationReason: 'recovery_reissue',
         })
         .where(
@@ -187,7 +301,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           )
         );
 
-      // 6. Issue replacement credentials for the EXACT SAME child_devices.id
+      // 7. Issue replacement credentials for the EXACT SAME child_devices.id
       const jti = crypto.randomUUID();
       const accessToken = jwt.sign(
         { deviceId: device.id, parentId: device.parentId, role: 'child', jti },
@@ -206,16 +320,15 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       });
 
-      // Update device lastSeenAt and installationId if provided
       await tx
         .update(childDevices)
         .set({
-          lastSeenAt: new Date(),
+          lastSeenAt: now,
           ...(installationId ? { installationId } : {}),
         })
         .where(eq(childDevices.id, device.id));
 
-      return reply.code(200).send({
+      const responsePayload = {
         statusCode: 200,
         success: true,
         accessToken,
@@ -225,7 +338,16 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         parentId: device.parentId,
         childName: device.childName,
         setupStep: device.setupStep,
-      });
+      };
+
+      if (requestId) {
+        recentRecoveryResponses.set(`${device.id}:${requestId}`, {
+          expiresAt: Date.now() + 120_000,
+          payload: responsePayload,
+        });
+      }
+
+      return reply.code(200).send(responsePayload);
     });
   });
 
@@ -708,9 +830,10 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         })
         .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
       // Invalidate any active recovery codes for this device
-      await tx
-        .delete(parentRateLimits)
-        .where(sql`${parentRateLimits.key} LIKE ${`child_recovery:${device.id}:%`}`);
+      await invalidateDeviceRecoveryTokens(tx, device.id);
+      for (const k of recentRecoveryResponses.keys()) {
+        if (k.startsWith(`${device.id}:`)) recentRecoveryResponses.delete(k);
+      }
 
       // 2. Mark device record as unpaired
       await tx

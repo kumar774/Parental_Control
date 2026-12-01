@@ -153,91 +153,26 @@ class MainActivity : ComponentActivity() {
                             }
                             if (associationCheck.isFailure) startupNetworkFailure = true
                         } else {
-                            // Stage 3: Unpaired / unfinalized device, attempt binding recovery only when no pending ACK
+                            // Stage 3: Unpaired / unfinalized device — single authoritative startup classification
                             val hid = storage.getHardwareId()
-                            val recognition = runCatching { client.restoreBinding(hid) }
-                            if (recognition.isFailure) {
-                                if (storage.hasConsent || storage.isPaired()) {
-                                    startupNetworkFailure = true
-                                } else {
-                                    step = 0
-                                }
-                            }
-                            recognition.getOrNull()?.let { restore ->
-                                val isValidRestore = restore.restored &&
-                                    !restore.deviceId.isNullOrBlank() &&
-                                    !restore.parentId.isNullOrBlank() &&
-                                    !restore.deviceToken.isNullOrBlank() &&
-                                    !restore.refreshToken.isNullOrBlank() &&
-                                    runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
-                                    runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
-                                    (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
-
-                                if (isValidRestore) {
-                                    val devId = restore.deviceId ?: ""
-                                    val devTok = restore.deviceToken ?: ""
-                                    val parId = restore.parentId ?: ""
-                                    val sessId = restore.sessionId
-                                    if (!sessId.isNullOrBlank()) {
-                                        storage.savePairingSessionWithPendingAck(
-                                            deviceId = devId,
-                                            deviceToken = devTok,
-                                            parentId = parId,
-                                            childName = restore.childName ?: "Child",
-                                            sessionId = sessId,
-                                            refreshToken = restore.refreshToken
-                                        )
-                                        val targetSessionId = sessId
-                                        when (val outcome = client.sendSetupAck(targetSessionId, storage)) {
-                                            is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                                                if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
-                                                    storage.setupStage = SetupStage.STARTED
-                                                    paired = true
-                                                    setupStage = SetupStage.STARTED
-                                                    step = 2
-                                                    repairMessage = null
-                                                }
-                                            }
-                                            is AckOutcome.TransientFailure -> {
-                                                if (storage.isPendingAckSession(targetSessionId)) {
-                                                    PairAckRetryManager.scheduleBackgroundRetry(this@MainActivity)
-                                                    // Retain pending ACK screen; do not advance to completed paired state prematurely
-                                                    pendingAck = true
-                                                    paired = false
-                                                    setupStage = SetupStage.NOT_STARTED
-                                                    ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
-                                                    repairMessage = null
-                                                }
-                                            }
-                                            is AckOutcome.PermanentFailure -> {
-                                                if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
-                                                    paired = false
-                                                    setupStage = SetupStage.NOT_STARTED
-                                                    repairMessage = outcome.message
-                                                    step = if (storage.hasConsent) 2 else 0
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        storage.savePairingSession(
-                                            deviceId = devId,
-                                            deviceToken = devTok,
-                                            parentId = parId,
-                                            childName = restore.childName ?: "Child",
-                                            refreshToken = restore.refreshToken
-                                        )
-                                        storage.setupStage = SetupStage.STARTED
-                                        paired = true
-                                        setupStage = SetupStage.STARTED
-                                        step = 2
-                                        repairMessage = null
-                                    }
-                                } else if (restore.recoveryRequired) {
-                                    isRecoveryPrompt = true
-                                    recoveryDeviceName = restore.childName
-                                    recoveryError = null
-                                } else {
+                            when (client.classifyStartupDevice(hid)) {
+                                is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
+                                is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice,
+                                is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
                                     step = if (storage.hasConsent) 2 else 0
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.RecoveryRequired -> {
+                                    isRecoveryPrompt = true
+                                    recoveryDeviceName = null
+                                    recoveryError = null
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.RevokedOrSuspended -> {
+                                    associationRevoked = true
+                                    paired = false
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
+                                is com.parentalcontrol.child.network.ChildStartupClassification.InvalidResponse -> {
+                                    startupNetworkFailure = true
                                 }
                             }
                         }
@@ -336,33 +271,47 @@ class MainActivity : ComponentActivity() {
                         setupStage = SetupStage.STARTED
                     }
                     isRecoveryPrompt -> {
+                        val recoveryRequestId = rememberSaveable { java.util.UUID.randomUUID().toString() }
                         DeviceRecoveryScreen(
                             deviceName = recoveryDeviceName,
                             errorMessage = recoveryError,
                             isRecovering = isRecovering,
                             onAuthorize = { recoveryCode ->
+                                if (isRecovering) return@DeviceRecoveryScreen
                                 scope.launch {
                                     isRecovering = true
                                     recoveryError = null
-                                    val hid = storage.getHardwareId()
-                                    val result = client.recoverDevice(hid, recoveryCode)
-                                    isRecovering = false
-                                    if (result.success && !result.deviceId.isNullOrBlank() && !result.deviceToken.isNullOrBlank() && !result.refreshToken.isNullOrBlank()) {
-                                        storage.savePairingSession(
-                                            deviceId = result.deviceId,
-                                            deviceToken = result.deviceToken,
-                                            parentId = result.parentId ?: "",
-                                            childName = result.childName ?: "Child",
-                                            refreshToken = result.refreshToken
+                                    try {
+                                        val hid = storage.getHardwareId()
+                                        val result = client.recoverDevice(
+                                            hardwareId = hid,
+                                            recoveryCode = recoveryCode,
+                                            installationId = storage.installationId,
+                                            requestId = recoveryRequestId
                                         )
-                                        storage.setupStage = SetupStage.STARTED
-                                        setupStage = SetupStage.STARTED
-                                        paired = true
-                                        isRecoveryPrompt = false
-                                        recoveryError = null
-                                        repairMessage = null
-                                    } else {
-                                        recoveryError = result.message ?: "Failed to authorize recovery code."
+                                        if (result.success && !result.deviceId.isNullOrBlank() && !result.deviceToken.isNullOrBlank() && !result.refreshToken.isNullOrBlank()) {
+                                            storage.savePairingSession(
+                                                deviceId = result.deviceId,
+                                                deviceToken = result.deviceToken,
+                                                parentId = result.parentId ?: "",
+                                                childName = result.childName ?: "Child",
+                                                refreshToken = result.refreshToken
+                                            )
+                                            storage.setupStage = SetupStage.STARTED
+                                            setupStage = SetupStage.STARTED
+                                            paired = true
+                                            isRecoveryPrompt = false
+                                            recoveryError = null
+                                            repairMessage = null
+                                        } else {
+                                            recoveryError = result.message ?: "Failed to authorize recovery code."
+                                        }
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        recoveryError = e.localizedMessage ?: "Network error while authorizing recovery."
+                                    } finally {
+                                        isRecovering = false
                                     }
                                 }
                             },

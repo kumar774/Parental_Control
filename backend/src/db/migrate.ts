@@ -236,6 +236,11 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'INSERT' },
   ],
   '0020_retire_webauthn_recovery_tables.sql': [],
+  '0021_child_device_recovery_tokens.sql': [
+    { type: 'column', table: 'parent_verification_tokens', name: 'child_device_id', isNullable: 'YES' },
+    { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_child_device' },
+    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check' },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {
@@ -617,8 +622,19 @@ export async function runMigrations(customClient?: any) {
         );
         appliedSet.add(scriptName);
       } else if (guarantees.length === 0 && recordedApplied) {
-        // Migration has no positive creation guarantees (e.g. pure table retirement / cleanup migration)
-        // and was already recorded as applied in schema_migrations.
+        if (scriptName === '0020_retire_webauthn_recovery_tables.sql') {
+          const leftover = await client.query(
+            `SELECT table_name FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('child_restore_challenges', 'child_device_restore_credentials');`
+          );
+          if (leftover.rows.length > 0) {
+            const names = leftover.rows.map((r: any) => r.table_name).join(', ');
+            throw new Error(
+              `[Migration Runner FATAL] Retired tables still present after ${scriptName}: ${names}.`
+            );
+          }
+        }
         continue;
       } else if (recordedApplied || (passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
         // Incomplete / partial migration state detected!

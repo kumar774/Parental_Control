@@ -7,9 +7,75 @@ pairingEventBus.setMaxListeners(200);
 import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index';
-import { childDevices, childDeviceTokens, childDeviceConsents, pairingSessions, parentConsents, parentUsers, PairingSession } from '../db/schema/parental-control';
+import { childDevices, childDeviceTokens, childDeviceConsents, pairingSessions, parentConsents, parentUsers, parentVerificationTokens, PairingSession } from '../db/schema/parental-control';
 import { env } from '../config/env';
 import { sha256 } from '../utils/crypto-vault';
+
+export interface PendingQrClaim {
+  claimHash: string;
+  sessionId: string;
+  deviceId: string;
+  parentId: string;
+  installationId: string;
+  expiresAt: number;
+}
+
+const pendingQrClaims = new Map<string, PendingQrClaim>();
+
+export function pruneExpiredQrClaims(now = Date.now()): void {
+  for (const [k, v] of pendingQrClaims.entries()) {
+    if (v.expiresAt <= now) pendingQrClaims.delete(k);
+  }
+}
+
+export function getPendingQrClaim(claimHash: string): PendingQrClaim | undefined {
+  pruneExpiredQrClaims();
+  return pendingQrClaims.get(claimHash);
+}
+
+export function clearPendingQrClaimsForSession(sessionId: string): void {
+  for (const [k, v] of pendingQrClaims.entries()) {
+    if (v.sessionId === sessionId) pendingQrClaims.delete(k);
+  }
+}
+
+export function hashRecoveryCode(deviceId: string, recoveryCode: string): string {
+  const keyHex = env.VERIFICATION_OTP_HMAC_KEY;
+  if (!keyHex) {
+    throw new Error('[Security FATAL] VERIFICATION_OTP_HMAC_KEY is required for recovery code verification');
+  }
+  const secret = Buffer.from(keyHex, 'hex');
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`child_recovery:${deviceId}:${recoveryCode.trim()}`)
+    .digest('hex');
+}
+
+export async function invalidateDeviceRecoveryTokens(tx: Tx, deviceId: string, now = new Date()): Promise<void> {
+  await tx
+    .update(parentVerificationTokens)
+    .set({ isUsed: true, status: 'invalidated', usedAt: now })
+    .where(
+      and(
+        eq(parentVerificationTokens.childDeviceId, deviceId),
+        eq(parentVerificationTokens.type, 'child_device_recovery'),
+        eq(parentVerificationTokens.isUsed, false)
+      )
+    );
+}
+
+export async function invalidateParentRecoveryTokens(tx: Tx, parentId: string, now = new Date()): Promise<void> {
+  await tx
+    .update(parentVerificationTokens)
+    .set({ isUsed: true, status: 'invalidated', usedAt: now })
+    .where(
+      and(
+        eq(parentVerificationTokens.parentId, parentId),
+        eq(parentVerificationTokens.type, 'child_device_recovery'),
+        eq(parentVerificationTokens.isUsed, false)
+      )
+    );
+}
 
 export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export const consentType = 'parental_supervision';
@@ -212,6 +278,7 @@ export async function ackChildWithDeviceAuth(deviceId: string, parentId: string,
   });
   const unwrapped = unwrapTx(res);
   if (emittedSessionId) {
+    clearPendingQrClaimsForSession(emittedSessionId);
     pairingEventBus.emit(`paired:${emittedSessionId}`, { deviceId, childName: 'Child Device' });
   }
   return unwrapped;
@@ -226,8 +293,12 @@ export async function restoreBinding(hardwareId: string, _deviceBrand?: string, 
     isUnpaired: childDevices.isUnpaired,
     bindingCompletedAt: childDevices.bindingCompletedAt,
   })
-    .from(childDevices).where(and(matchDeviceIdentifierCondition(cleanSn, installationId), eq(childDevices.isUnpaired, false))).limit(1);
+    .from(childDevices)
+    .where(matchDeviceIdentifierCondition(cleanSn, installationId))
+    .orderBy(desc(childDevices.pairedAt), desc(childDevices.lastSeenAt))
+    .limit(1);
   if (!device) return { restored: false, state: 'new_device', recoveryRequired: false };
+  if (device.isUnpaired) return { restored: false, state: 'unbound', recoveryRequired: false };
   const [parent] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, device.parentId)).limit(1);
   if (!parent || parent.status !== 'active') return { restored: false, state: 'revoked', recoveryRequired: false };
   return {
@@ -341,15 +412,18 @@ export async function bindDeviceByHardware(params: {
   model?: string;
   mac?: string;
   guardUserId: string;
+  claimToken?: string;
 }) {
-  const { sn, brand, model, guardUserId } = params;
+  const { sn, brand, model, guardUserId, claimToken } = params;
   if (!sn || !sn.trim()) rejectEnrollment(400, 'Valid SN is required', 'INVALID_SN');
   if (!guardUserId || !guardUserId.trim()) rejectEnrollment(400, 'Valid GuardUserId is required', 'INVALID_GUARD_USER_ID');
 
   const cleanSn = sn.trim();
+  const cleanClaimToken = claimToken?.trim();
+  const claimHash = cleanClaimToken && cleanClaimToken.length >= 16 ? sha256(cleanClaimToken) : null;
   const installationId = getDeterministicInstallationId(cleanSn);
 
-  return db.transaction(async tx => {
+  const txResult = await db.transaction(async tx => {
     const [parent] = await tx
       .select()
       .from(parentUsers)
@@ -449,6 +523,7 @@ export async function bindDeviceByHardware(params: {
         .where(eq(childDevices.id, existingDevice.id));
       if (isDifferentParent) {
         await tx.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, existingDevice.id));
+        await invalidateDeviceRecoveryTokens(tx, existingDevice.id, now);
       }
     } else {
       const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
@@ -508,6 +583,116 @@ export async function bindDeviceByHardware(params: {
         deviceId,
         sessionId: activeSessionId,
         parentId: parent.id,
+      },
+    };
+  });
+
+  if (claimHash && txResult.data?.sessionId && !('alreadyConnected' in txResult.data && txResult.data.alreadyConnected)) {
+    pruneExpiredQrClaims();
+    pendingQrClaims.set(claimHash, {
+      claimHash,
+      sessionId: txResult.data.sessionId,
+      deviceId: txResult.data.deviceId,
+      parentId: txResult.data.parentId,
+      installationId,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    pairingEventBus.emit(`qr_bound:${claimHash}`, {
+      sessionId: txResult.data.sessionId,
+      deviceId: txResult.data.deviceId,
+    });
+  }
+
+  return txResult;
+}
+
+export async function claimQrEnrollment(params: {
+  sn: string;
+  installationId?: string;
+  claimToken: string;
+}) {
+  const cleanSn = params.sn?.trim();
+  const cleanClaim = params.claimToken?.trim();
+  if (!cleanSn) rejectEnrollment(400, 'Valid SN is required', 'INVALID_SN');
+  if (!cleanClaim || cleanClaim.length < 16) rejectEnrollment(400, 'Valid QR claim token is required', 'INVALID_QR_CLAIM');
+
+  const claimHash = sha256(cleanClaim);
+  const claim = getPendingQrClaim(claimHash);
+  if (!claim) {
+    rejectEnrollment(404, 'QR enrollment claim is not ready or has expired', 'QR_CLAIM_UNAVAILABLE');
+  }
+
+  const reqInstallationId = params.installationId || getDeterministicInstallationId(cleanSn);
+  if (claim.installationId !== reqInstallationId && claim.installationId !== getDeterministicInstallationId(cleanSn)) {
+    rejectEnrollment(403, 'QR claim does not match this device installation', 'QR_CLAIM_DEVICE_MISMATCH');
+  }
+
+  return db.transaction(async tx => {
+    const [parent] = await tx
+      .select({ id: parentUsers.id, status: parentUsers.status, email: parentUsers.email, fullName: parentUsers.fullName })
+      .from(parentUsers)
+      .where(and(eq(parentUsers.id, claim.parentId), eq(parentUsers.status, 'active')))
+      .for('update')
+      .limit(1);
+    if (!parent) rejectEnrollment(403, 'Guardian account is inactive', 'GUARDIAN_INACTIVE');
+
+    const [session] = await tx
+      .select()
+      .from(pairingSessions)
+      .where(and(eq(pairingSessions.id, claim.sessionId), eq(pairingSessions.parentId, parent.id)))
+      .for('update')
+      .limit(1);
+    if (!session || (session.status !== 'connecting' && !(session.status === 'paired' && !session.acknowledgedAt))) {
+      rejectEnrollment(409, 'QR pairing session is no longer active', 'ENROLLMENT_UNAVAILABLE');
+    }
+    if (isDeliveryExpired(session)) {
+      await retireExpiredUnacknowledgedSession(tx, session);
+      rejectEnrollment(410, 'QR enrollment delivery window expired', 'ENROLLMENT_DELIVERY_EXPIRED');
+    }
+
+    const [device] = await tx
+      .select()
+      .from(childDevices)
+      .where(and(eq(childDevices.id, claim.deviceId), matchDeviceIdentifierCondition(cleanSn, params.installationId)))
+      .for('update')
+      .limit(1);
+    if (!device || device.isUnpaired || device.parentId !== parent.id) {
+      rejectEnrollment(409, 'Device association is no longer valid', 'ENROLLMENT_STALE_ASSOCIATION');
+    }
+
+    const now = new Date();
+    await tx
+      .update(childDeviceTokens)
+      .set({ isRevoked: true, revokedAt: now, revocationReason: 'qr_claimed' })
+      .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
+
+    const jti = crypto.randomUUID();
+    const deviceToken = jwt.sign(
+      { deviceId: device.id, parentId: parent.id, role: 'child', jti },
+      env.JWT_ACCESS_SECRET,
+      { expiresIn: '1h' }
+    );
+    const refreshToken = crypto.randomBytes(32).toString('hex');
+    await tx.insert(childDeviceTokens).values({
+      deviceId: device.id,
+      parentId: parent.id,
+      pairingSessionId: session.id,
+      currentJti: jti,
+      refreshTokenHash: sha256(refreshToken),
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    });
+
+    return {
+      code: 200,
+      message: 'success',
+      data: {
+        isBound: true,
+        token: deviceToken,
+        refreshToken,
+        parentId: parent.id,
+        parentName: parent.fullName || maskEmail(parent.email),
+        childDeviceId: device.id,
+        sessionId: session.id,
       },
     };
   });
@@ -628,6 +813,7 @@ export async function activateByChildCdkey(params: {
         .where(eq(childDevices.id, existingDevice.id));
       if (isDifferentParent) {
         await tx.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, existingDevice.id));
+        await invalidateDeviceRecoveryTokens(tx, existingDevice.id, now);
       }
     } else {
       const childName = (brand ? `${brand} ` : '') + (model || 'Child Device');
@@ -731,13 +917,17 @@ export async function deviceUsersSignin(params: {
     id: childDevices.id,
     deviceModel: childDevices.deviceModel,
     parentId: childDevices.parentId,
+    isUnpaired: childDevices.isUnpaired,
     bindingCompletedAt: childDevices.bindingCompletedAt,
-  }).from(childDevices).where(and(
-    matchDeviceIdentifierCondition(cleanSn, params.installationId),
-    eq(childDevices.isUnpaired, false),
-  )).limit(1);
+  }).from(childDevices)
+    .where(matchDeviceIdentifierCondition(cleanSn, params.installationId))
+    .orderBy(desc(childDevices.pairedAt), desc(childDevices.lastSeenAt))
+    .limit(1);
   if (!device) {
     return { code: 200, message: 'Device not recognized', data: { IsGuardBind: false, state: 'new_device', recoveryRequired: false, UserToken: null, RefreshToken: null } };
+  }
+  if (device.isUnpaired) {
+    return { code: 200, message: 'Device unbound', data: { IsGuardBind: false, state: 'unbound', recoveryRequired: false, UserToken: null, RefreshToken: null } };
   }
   const [parent] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, device.parentId)).limit(1);
   const active = parent?.status === 'active';

@@ -1623,9 +1623,11 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
   it('34. Production Deletion Guard enforces minimum retention (7 days) in production and permits override when explicitly requested', async () => {
     const originalNodeEnv = process.env.NODE_ENV;
     const originalOverride = process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING;
+    const originalApproved = process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
 
     try {
       process.env.NODE_ENV = 'production';
+      process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = 'true';
       delete process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING;
 
       const capturedValues: any[][] = [];
@@ -1680,6 +1682,11 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
         process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING = originalOverride;
       } else {
         delete process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING;
+      }
+      if (originalApproved !== undefined) {
+        process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = originalApproved;
+      } else {
+        delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
       }
     }
   });
@@ -1869,9 +1876,11 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
   it('38. Task 07: OTP production retention boundary enforces minimum 24-hour retention in production unless explicitly overridden', async () => {
     const originalNodeEnv = process.env.NODE_ENV;
     const originalOverride = process.env.ALLOW_UNSAFE_OTP_PRUNING;
+    const originalApproved = process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
 
     try {
       process.env.NODE_ENV = 'production';
+      process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = 'true';
       delete process.env.ALLOW_UNSAFE_OTP_PRUNING;
 
       const capturedValues: any[][] = [];
@@ -1923,6 +1932,11 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
         process.env.ALLOW_UNSAFE_OTP_PRUNING = originalOverride;
       } else {
         delete process.env.ALLOW_UNSAFE_OTP_PRUNING;
+      }
+      if (originalApproved !== undefined) {
+        process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = originalApproved;
+      } else {
+        delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
       }
     }
   });

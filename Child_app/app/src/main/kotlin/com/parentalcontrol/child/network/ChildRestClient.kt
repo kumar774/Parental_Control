@@ -89,6 +89,22 @@ sealed class UnpairOutcome {
     data class TransientError(val statusCode: Int?, val message: String) : UnpairOutcome()
 }
 
+sealed class QrWaitOutcome {
+    data class Ready(val sessionId: String) : QrWaitOutcome()
+    data object Waiting : QrWaitOutcome()
+    data class Error(val statusCode: Int?, val message: String) : QrWaitOutcome()
+}
+
+sealed class ChildStartupClassification {
+    data object NewDevice : ChildStartupClassification()
+    data object UnboundDevice : ChildStartupClassification()
+    data object IncompleteEnrollment : ChildStartupClassification()
+    data object RecoveryRequired : ChildStartupClassification()
+    data object RevokedOrSuspended : ChildStartupClassification()
+    data class NetworkFailure(val message: String) : ChildStartupClassification()
+    data class InvalidResponse(val message: String) : ChildStartupClassification()
+}
+
 class ChildRestClient(
     var baseUrl: String = DEFAULT_BASE_URL
 ) {
@@ -334,16 +350,81 @@ class ChildRestClient(
         RestoredBindingResult(restored = false, message = result.body)
     }
 
+    suspend fun waitForQrClaim(
+        sn: String,
+        claimToken: String,
+        installationId: String? = null
+    ): QrWaitOutcome = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sn", sn.trim())
+            put("claimToken", claimToken.trim())
+            if (!installationId.isNullOrBlank()) put("installationId", installationId)
+        }
+        val res = executeRequest("/api/v1/child/qr-claim/wait", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val status = json.optString("status", "waiting")
+            val sessionId = json.optionalText("sessionId")
+            if (status == "ready" && !sessionId.isNullOrBlank()) {
+                QrWaitOutcome.Ready(sessionId)
+            } else {
+                QrWaitOutcome.Waiting
+            }
+        } else {
+            QrWaitOutcome.Error(res.code, "QR wait failed (HTTP ${res.code})")
+        }
+    }
+
+    suspend fun claimQrEnrollment(
+        sn: String,
+        claimToken: String,
+        installationId: String? = null
+    ): PairResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sn", sn.trim())
+            put("claimToken", claimToken.trim())
+            if (!installationId.isNullOrBlank()) put("installationId", installationId)
+        }
+        val res = executeRequest("/api/v1/child/qr-claim", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val data = json.optJSONObject("data") ?: json
+            PairResult(
+                success = true,
+                deviceId = data.optionalText("childDeviceId") ?: data.optionalText("deviceId"),
+                deviceToken = data.optionalText("token") ?: data.optionalText("deviceToken"),
+                refreshToken = data.optionalText("refreshToken"),
+                parentId = data.optionalText("parentId"),
+                childName = data.optionalText("parentName") ?: "Guardian",
+                sessionId = data.optionalText("sessionId"),
+                alreadyConnected = false
+            )
+        } else {
+            PairResult(
+                success = false,
+                message = try {
+                    JSONObject(res.body).optString("message", "QR claim failed (HTTP ${res.code})")
+                } catch (_: Exception) {
+                    "QR claim failed (HTTP ${res.code})"
+                }
+            )
+        }
+    }
+
     suspend fun recoverDevice(
         hardwareId: String,
         recoveryCode: String,
-        installationId: String? = null
+        installationId: String? = null,
+        requestId: String? = null
     ): RecoverDeviceResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("hardwareId", hardwareId.trim())
             put("recoveryCode", recoveryCode.trim())
             if (!installationId.isNullOrBlank()) {
                 put("installationId", installationId)
+            }
+            if (!requestId.isNullOrBlank()) {
+                put("requestId", requestId)
             }
         }
         val res = executeRequest("/api/v1/child/device/recover", "POST", body.toString())
@@ -375,6 +456,31 @@ class ChildRestClient(
                 "Recovery failed (HTTP ${res.code})"
             }
             RecoverDeviceResult(success = false, message = msg)
+        }
+    }
+
+    suspend fun classifyStartupDevice(hardwareId: String): ChildStartupClassification {
+        return try {
+            val res = restoreBinding(hardwareId)
+            when (res.state) {
+                "new_device" -> ChildStartupClassification.NewDevice
+                "unbound" -> ChildStartupClassification.UnboundDevice
+                "pairing_incomplete" -> ChildStartupClassification.IncompleteEnrollment
+                "recovery_required" -> ChildStartupClassification.RecoveryRequired
+                "revoked" -> ChildStartupClassification.RevokedOrSuspended
+                null -> if (res.recoveryRequired) {
+                    ChildStartupClassification.RecoveryRequired
+                } else {
+                    ChildStartupClassification.InvalidResponse("Missing authoritative device state")
+                }
+                else -> ChildStartupClassification.InvalidResponse("Unknown device state: ${res.state}")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: org.json.JSONException) {
+            ChildStartupClassification.InvalidResponse(e.localizedMessage ?: "Malformed backend response")
+        } catch (e: Exception) {
+            ChildStartupClassification.NetworkFailure(e.localizedMessage ?: "Connection unavailable")
         }
     }
 

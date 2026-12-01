@@ -62,6 +62,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     var showAcquireHelp by remember { mutableStateOf(false) }
     var showConfirmDialog by remember { mutableStateOf(false) }
     var pendingParentEmail by remember { mutableStateOf("") }
+    val qrClaimToken = remember { "${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "") }
 
     fun clear() {
         storage.clearEnrollment()
@@ -157,85 +158,11 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         }
                     }
                 } else if (result.alreadyConnected || result.success) {
-                    // Already connected or recognized without credentials delivered
                     if (storage.isPairingFinalized() && !storage.getSession().deviceToken.isNullOrBlank()) {
-                        // Local storage already possesses legitimate finalized credentials
-                        storage.setupStage = SetupStage.STARTED
-                        onCredentialsStored()
-                    } else if (result.alreadyConnected && !result.deviceToken.isNullOrBlank() && !result.deviceId.isNullOrBlank()) {
-                        // Direct authenticated recovery via guardian permanent binding code
-                        showConfirmDialog = false
-                        storage.clearPendingPairAck()
-                        storage.savePairingSession(
-                            deviceId = result.deviceId!!,
-                            deviceToken = result.deviceToken!!,
-                            parentId = result.parentId ?: "",
-                            childName = result.childName ?: "Guardian",
-                            refreshToken = result.refreshToken
-                        )
                         storage.setupStage = SetupStage.STARTED
                         onCredentialsStored()
                     } else {
-                        // Attempt legitimate authorized recovery via restoreBinding
-                        val restore = client.restoreBinding(hid)
-                        val isRestoreValid = restore.restored &&
-                            !restore.deviceId.isNullOrBlank() &&
-                            !restore.parentId.isNullOrBlank() &&
-                            !restore.deviceToken.isNullOrBlank() &&
-                            !restore.refreshToken.isNullOrBlank() &&
-                            runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
-                            runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
-                            (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
-
-                        if (isRestoreValid) {
-                            if (!restore.sessionId.isNullOrBlank()) {
-                                storage.savePairingSessionWithPendingAck(
-                                    deviceId = restore.deviceId!!,
-                                    deviceToken = restore.deviceToken!!,
-                                    parentId = restore.parentId!!,
-                                    childName = restore.childName ?: "Child",
-                                    sessionId = restore.sessionId!!,
-                                    refreshToken = restore.refreshToken
-                                )
-                                val targetSessionId = restore.sessionId!!
-                                when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
-                                    is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
-                                        if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
-                                            storage.setupStage = SetupStage.STARTED
-                                            onCredentialsStored()
-                                        }
-                                    }
-                                    is AckOutcome.TransientFailure -> {
-                                        if (storage.isPendingAckSession(targetSessionId)) {
-                                            PairAckRetryManager.scheduleBackgroundRetry(context)
-                                            message = "Connection awaiting confirmation. Retrying in background..."
-                                        }
-                                    }
-                                    is AckOutcome.PermanentFailure -> {
-                                        if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
-                                            error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
-                                        }
-                                    }
-                                }
-                            } else {
-                                storage.savePairingSession(
-                                    deviceId = restore.deviceId!!,
-                                    deviceToken = restore.deviceToken!!,
-                                    parentId = restore.parentId!!,
-                                    childName = restore.childName ?: "Child",
-                                    refreshToken = restore.refreshToken
-                                )
-                                storage.setupStage = SetupStage.STARTED
-                                onCredentialsStored()
-                            }
-                        } else {
-                            // Do NOT report false success or advance setup without valid credentials
-                            error = if (restore.recoveryRequired) {
-                                "This device is already connected, but secure recovery is needed before setup can continue."
-                            } else {
-                                "Device is recognized, but local credentials are missing. Please complete pairing with parent."
-                            }
-                        }
+                        error = "This device is already connected to a guardian. Please use Device Recovery."
                     }
                 } else {
                     error = result.message ?: "Invalid binding code. Please check and retry."
@@ -281,44 +208,42 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
         }
     }
 
-    LaunchedEffect(Unit) {
+    // Event-driven QR enrollment completion listener (replaces generic 3s restoreBinding polling).
+    // Scoped strictly to qrClaimToken; stops on success, cancellation, expiry, or leaving screen.
+    LaunchedEffect(qrClaimToken) {
         val hid = storage.getHardwareId()
-        while (true) {
-            delay(3000)
-            if (storage.isPairingFinalized()) {
-                storage.setupStage = SetupStage.STARTED
-                onCredentialsStored()
-                return@LaunchedEffect
+        var waitAttempts = 0
+        while (waitAttempts < 24 && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            waitAttempts++
+            val waitOutcome = runCatching {
+                client.waitForQrClaim(hid, qrClaimToken, storage.installationId)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                com.parentalcontrol.child.network.QrWaitOutcome.Error(null, e.localizedMessage ?: "Network error")
             }
-            if (storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
-                error = "Pairing acknowledgment was rejected. Please re-pair."
-                busy = false
-            }
-            // Once valid credentials and pending ACK are stored, stop credential-discovery polling
-            // to avoid competing operations and token overwrite while ACK is in flight.
-            if (!busy && storage.getPendingPairAck() == null && !storage.isPaired()) {
-                runCatching {
-                    val restore = client.restoreBinding(hid)
-                    val isRestoreValid = restore.restored &&
-                        !restore.deviceId.isNullOrBlank() &&
-                        !restore.parentId.isNullOrBlank() &&
-                        !restore.deviceToken.isNullOrBlank() &&
-                        !restore.refreshToken.isNullOrBlank() &&
-                        runCatching { java.util.UUID.fromString(restore.deviceId) }.isSuccess &&
-                        runCatching { java.util.UUID.fromString(restore.parentId) }.isSuccess &&
-                        (restore.sessionId.isNullOrBlank() || runCatching { java.util.UUID.fromString(restore.sessionId) }.isSuccess)
 
-                    if (isRestoreValid) {
-                        if (!restore.sessionId.isNullOrBlank()) {
+            when (waitOutcome) {
+                is com.parentalcontrol.child.network.QrWaitOutcome.Ready -> {
+                    busy = true
+                    error = ""
+                    try {
+                        val claimResult = client.claimQrEnrollment(hid, qrClaimToken, storage.installationId)
+                        val validClaim = claimResult.success &&
+                            !claimResult.deviceId.isNullOrBlank() &&
+                            !claimResult.parentId.isNullOrBlank() &&
+                            !claimResult.deviceToken.isNullOrBlank() &&
+                            !claimResult.refreshToken.isNullOrBlank() &&
+                            !claimResult.sessionId.isNullOrBlank()
+                        if (validClaim) {
                             storage.savePairingSessionWithPendingAck(
-                                deviceId = restore.deviceId!!,
-                                deviceToken = restore.deviceToken!!,
-                                parentId = restore.parentId!!,
-                                childName = restore.childName ?: "Child",
-                                sessionId = restore.sessionId!!,
-                                refreshToken = restore.refreshToken
+                                deviceId = claimResult.deviceId!!,
+                                deviceToken = claimResult.deviceToken!!,
+                                parentId = claimResult.parentId!!,
+                                childName = claimResult.childName ?: "Child",
+                                sessionId = claimResult.sessionId!!,
+                                refreshToken = claimResult.refreshToken
                             )
-                            val targetSessionId = restore.sessionId!!
+                            val targetSessionId = claimResult.sessionId!!
                             when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
                                 is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
                                     if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
@@ -331,30 +256,33 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                                     if (storage.isPendingAckSession(targetSessionId)) {
                                         PairAckRetryManager.scheduleBackgroundRetry(context)
                                         message = "Connection awaiting confirmation. Retrying in background..."
+                                        return@LaunchedEffect
                                     }
                                 }
                                 is AckOutcome.PermanentFailure -> {
-                                    storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)
+                                    if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                        error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                    }
                                 }
                             }
                         } else {
-                            storage.savePairingSession(
-                                deviceId = restore.deviceId!!,
-                                deviceToken = restore.deviceToken!!,
-                                parentId = restore.parentId!!,
-                                childName = restore.childName ?: "Child",
-                                refreshToken = restore.refreshToken
-                            )
-                            storage.setupStage = SetupStage.STARTED
-                            onCredentialsStored()
-                            return@LaunchedEffect
+                            error = claimResult.message ?: "Failed to complete QR enrollment."
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        error = e.localizedMessage ?: "QR enrollment claim failed."
+                    } finally {
+                        busy = false
                     }
+                    return@LaunchedEffect
                 }
-            } else if (storage.isPairingFinalized()) {
-                storage.setupStage = SetupStage.STARTED
-                onCredentialsStored()
-                return@LaunchedEffect
+                is com.parentalcontrol.child.network.QrWaitOutcome.Waiting -> {
+                    // Long-poll returned after 25s without scan; continue bounded wait
+                }
+                is com.parentalcontrol.child.network.QrWaitOutcome.Error -> {
+                    delay(2000)
+                }
             }
         }
     }
@@ -407,10 +335,15 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
             lineHeight = 20.sp
         )
 
-        // Card 1: Static Hardware QR Code
-        val staticQrUrl = remember {
+        // Card 1: Static Hardware QR Code with ephemeral installation-bound claim token
+        val staticQrUrl = remember(qrClaimToken) {
             val apiOrigin = com.parentalcontrol.child.BuildConfig.API_ORIGIN.trimEnd('/')
-            "$apiOrigin/#/parentactivate?type=licence&brand=${android.os.Build.BRAND}&model=${android.os.Build.MODEL}&sn=${storage.getHardwareId()}&mac="
+            "$apiOrigin/#/parentactivate?type=licence" +
+                "&brand=${android.net.Uri.encode(android.os.Build.BRAND)}" +
+                "&model=${android.net.Uri.encode(android.os.Build.MODEL)}" +
+                "&sn=${android.net.Uri.encode(storage.getHardwareId())}" +
+                "&mac=" +
+                "&claim=${android.net.Uri.encode(qrClaimToken)}"
         }
         val qrBitmap = remember(staticQrUrl) {
             QrCodeGenerator.generateQrBitmap(staticQrUrl)

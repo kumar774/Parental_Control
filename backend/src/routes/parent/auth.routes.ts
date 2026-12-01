@@ -54,7 +54,11 @@ function getOtpSecret(): Buffer {
 export function getPreviousOtpSecret(): Buffer | null {
   const keyHex = process.env.VERIFICATION_OTP_PREVIOUS_KEY;
   if (!keyHex) return null;
-  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) return null;
+  if (keyHex.length !== 64 || !/^[0-9a-fA-F]+$/.test(keyHex)) {
+    throw new Error(
+      '[Security FATAL] VERIFICATION_OTP_PREVIOUS_KEY must be a valid 64-character hex string (32 bytes)'
+    );
+  }
   if (process.env.NODE_ENV === 'production') {
     if (keyHex.toLowerCase() === KNOWN_DEV_OTP_HMAC_KEY.toLowerCase()) {
       throw new Error(
@@ -109,14 +113,16 @@ export function isVerificationOtpMatch(
           return true;
         }
       }
-      // Check legacy transition HMAC (using ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET)
-      const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
-      if (legacyHmacSecret) {
-        const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
-          .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
-          .digest('hex');
-        if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
-          return true;
+      // Check legacy transition HMAC (using ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET) only before retirement cutoff
+      if (now <= LEGACY_OTP_SHA256_CUTOFF && (!legacyCreatedAt || legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF)) {
+        const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
+        if (legacyHmacSecret) {
+          const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
+            .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
+            .digest('hex');
+          if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
+            return true;
+          }
         }
       }
       if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
