@@ -43,6 +43,9 @@ import com.parentalcontrol.parent.ui.pairing.ParentPurpleSoft
 import com.parentalcontrol.parent.ui.pairing.ParentTextDark
 import com.parentalcontrol.parent.ui.pairing.ParentTextMuted
 import com.parentalcontrol.parent.ui.pairing.formatNineDigitCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal sealed class DashboardRouteDecision {
@@ -62,7 +65,7 @@ internal sealed class DashboardRouteDecision {
  */
 internal fun resolveDashboardState(
     devices: List<DeviceDto>,
-    enrollment: OnboardingDto,
+    enrollment: OnboardingDto?,
     selectedDeviceId: String?,
     allowAutoResumeOnboarding: Boolean
 ): DashboardRouteDecision {
@@ -276,10 +279,14 @@ fun PairedDeviceDashboard(
         pendingSetupDevice = null
         try {
             val client = FastifyRestClient.shared
-            val enrollment = client.getOnboarding().getOrThrow()
+            // Device listing must not depend on optional onboarding metadata.
+            // Unknown consent must not authorize a new enrollment.
+            consent = false
             val list = client.getDevices().getOrThrow()
+            val enrollment = if (list.isNotEmpty()) client.getOnboarding().getOrNull() else null
+            currentCoroutineContext().ensureActive()
             onHasConnectedChild(list.isNotEmpty())
-            consent = enrollment.consentAccepted
+            consent = enrollment?.consentAccepted == true
             when (val decision = resolveDashboardState(list, enrollment, selected, allowAutoResumeOnboarding)) {
                 DashboardRouteDecision.OpenDeviceTypeSelection -> {
                     onAutoResumeConsumed()
@@ -298,8 +305,13 @@ fun PairedDeviceDashboard(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            error = e.message
+            val status = Regex("^Failed to fetch devices: HTTP ([1-5][0-9]{2})$")
+                .matchEntire(e.message.orEmpty())?.groupValues?.get(1)
+            error = if (status != null) "Could not load your connected devices (HTTP $status)."
+                else "Could not load your connected devices."
         }
         loading = false
     }
@@ -308,15 +320,21 @@ fun PairedDeviceDashboard(
     // Until an eligible device is loaded, keep the dashboard (including tabs) out of the UI.
     if (devices.isEmpty()) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
+            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                .systemBarsPadding().padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (error == null) {
-                CircularProgressIndicator(color = ParentPurple)
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             } else {
-                Text("Could not load your connected devices.", color = ParentTextDark)
-                TextButton({ attempt++ }) { Text("Retry", color = ParentPurple) }
+                Text(
+                    text = error.orEmpty(),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                TextButton({ attempt++ }) { Text("Retry") }
+                TextButton(onLogout) { Text("Sign out") }
             }
         }
         return

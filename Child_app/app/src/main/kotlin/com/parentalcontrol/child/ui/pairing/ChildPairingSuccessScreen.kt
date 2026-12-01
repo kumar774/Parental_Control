@@ -118,7 +118,7 @@ fun InitialSetupScreen(
             if (retry == 0) {
                 // Splash already classified this device as Connected without local credentials.
                 // Render the unauthenticated Permission Check state directly without a duplicate network call.
-                errorMessage = "Device association is active, but local authentication credentials were cleared. Protected operations remain paused."
+                errorMessage = "This device is still linked, but its secure sign-in is missing. Ask your guardian to remove this device in the Parent App and pair it again. Protected features stay paused until authorized."
                 passed = false
                 return@LaunchedEffect
             }
@@ -126,7 +126,7 @@ fun InitialSetupScreen(
                 is ChildStartupClassification.Connected -> {
                     // Existing association recognized, but local credentials were cleared.
                     // Stay on Permission Check Page without marking device authenticated.
-                    errorMessage = "Device association is active, but local authentication credentials were cleared. Protected operations remain paused."
+                    errorMessage = "This device is still linked, but its secure sign-in is missing. Ask your guardian to remove this device in the Parent App and pair it again. Protected features stay paused until authorized."
                     passed = false
                 }
                 is ChildStartupClassification.NewDevice,
@@ -134,14 +134,10 @@ fun InitialSetupScreen(
                     onRevoked("Device association was removed or reset.")
                 }
                 is ChildStartupClassification.IncompleteEnrollment -> {
-                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
-                    errorMessage = "Device enrollment is incomplete. Please retry the connection check."
-                    passed = false
+                    onRevoked("Device enrollment is incomplete.")
                 }
                 is ChildStartupClassification.ParentInactive -> {
-                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
-                    errorMessage = "Guardian account is currently inactive."
-                    passed = false
+                    onRevoked("Guardian account is currently inactive.")
                 }
                 is ChildStartupClassification.NetworkFailure,
                 is ChildStartupClassification.InvalidResponse -> {

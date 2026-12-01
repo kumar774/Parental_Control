@@ -232,4 +232,28 @@ class DashboardOnboardingNavigationTest {
         )
         assertEquals(DashboardRouteDecision.OpenDeviceTypeSelection, decision)
     }
+
+    @Test
+    fun connectedDeviceDoesNotDependOnOnboardingMetadata() {
+        val decision = resolveDashboardState(
+            devices = listOf(existingDevice),
+            enrollment = null,
+            selectedDeviceId = null,
+            allowAutoResumeOnboarding = true
+        )
+        assertTrue(decision is DashboardRouteDecision.ShowDashboard)
+        assertEquals(existingDevice.id, (decision as DashboardRouteDecision.ShowDashboard).selectedDeviceId)
+    }
+
+    @Test
+    fun emptyListWithoutOnboardingMetadataStillRequiresInitialSetup() {
+        val decision = resolveDashboardState(
+            devices = emptyList(),
+            enrollment = null,
+            selectedDeviceId = null,
+            allowAutoResumeOnboarding = true
+        )
+        assertEquals(DashboardRouteDecision.OpenDeviceTypeSelection, decision)
+    }
+
 }
