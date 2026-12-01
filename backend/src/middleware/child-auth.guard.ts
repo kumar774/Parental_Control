@@ -106,7 +106,7 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
-      code: 'ASSOCIATION_REVOKED',
+      code: 'CHILD_TOKEN_REVOKED',
       message: 'Device credentials have been revoked or rotated',
     });
   }
@@ -121,7 +121,7 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
-      code: 'ASSOCIATION_REVOKED',
+      code: 'CHILD_TOKEN_REVOKED',
       message: 'Device credentials have been revoked or rotated',
     });
   }

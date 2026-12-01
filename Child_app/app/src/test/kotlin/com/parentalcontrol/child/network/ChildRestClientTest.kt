@@ -338,7 +338,17 @@ class ChildRestClientTest {
         client.requestOverride = { _, _, _, _, _ ->
             ChildRestClient.HttpResponse(401, """{"code":"ASSOCIATION_REVOKED"}""")
         }
-        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.RevokedOrInvalid)
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.AssociationUnbound)
+
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_REVOKED"}""")
+        }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.CredentialsInvalid)
+
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(403, """{"code":"PARENT_INACTIVE"}""")
+        }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.ParentInactive)
     }
 
     @Test
@@ -370,7 +380,7 @@ class ChildRestClientTest {
         val (storage, _) = newPairedStorage()
         val client = ChildRestClient("https://test.invalid")
 
-        // Case 1: Token expired, refresh returns ASSOCIATION_REVOKED -> must return RevokedOrInvalid
+        // Case 1: Token expired, refresh returns ASSOCIATION_REVOKED -> must return AssociationUnbound
         client.requestOverride = { path, _, _, _, _ ->
             when (path) {
                 "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
@@ -379,8 +389,8 @@ class ChildRestClientTest {
             }
         }
         val revokedOutcome = client.verifyAssociation(storage)
-        assertTrue("Expected RevokedOrInvalid but got $revokedOutcome", revokedOutcome is AssociationCheckOutcome.RevokedOrInvalid)
-        assertEquals(401, (revokedOutcome as AssociationCheckOutcome.RevokedOrInvalid).statusCode)
+        assertTrue("Expected AssociationUnbound but got $revokedOutcome", revokedOutcome is AssociationCheckOutcome.AssociationUnbound)
+        assertEquals(401, (revokedOutcome as AssociationCheckOutcome.AssociationUnbound).statusCode)
 
         // Case 2: Token expired, refresh succeeds, setup returns associated -> must return Associated
         client.requestOverride = { path, _, _, bearerToken, _ ->
@@ -398,6 +408,28 @@ class ChildRestClientTest {
         }
         val successOutcome = client.verifyAssociation(storage)
         assertTrue("Expected Associated but got $successOutcome", successOutcome is AssociationCheckOutcome.Associated)
+
+        // Case 3: Token expired, refresh returns 403 PARENT_INACTIVE -> must return ParentInactive (not TransientError)
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(403, """{"code":"PARENT_INACTIVE","error":"parent suspended"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val parentInactiveOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected ParentInactive but got $parentInactiveOutcome", parentInactiveOutcome is AssociationCheckOutcome.ParentInactive)
+
+        // Case 4: Token expired, refresh returns 401 REFRESH_TOKEN_REVOKED -> must return CredentialsInvalid
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(401, """{"code":"REFRESH_TOKEN_REVOKED","error":"refresh revoked"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val refreshRevokedOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected CredentialsInvalid but got $refreshRevokedOutcome", refreshRevokedOutcome is AssociationCheckOutcome.CredentialsInvalid)
     }
 
     @Test

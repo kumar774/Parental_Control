@@ -49,7 +49,11 @@ import java.util.Date
 import java.util.UUID
 
 @Composable
-fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () -> Unit) {
+fun ConnectToParentScreen(
+    onNavigateBack: () -> Unit,
+    onCredentialsStored: () -> Unit,
+    onAlreadyConnected: () -> Unit = {}
+) {
     val context = LocalContext.current
     val storage = remember { DeviceStorage.getInstance(context) }
     val client = ChildRestClient.instance
@@ -162,7 +166,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         storage.setupStage = SetupStage.STARTED
                         onCredentialsStored()
                     } else {
-                        error = "This device is already connected to a guardian. Please use Device Recovery."
+                        onAlreadyConnected()
                     }
                 } else {
                     error = result.message ?: "Invalid binding code. Please check and retry."
@@ -291,7 +295,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
             }
         }
         // Coordinate QR expiry with listener: rotate to a fresh QR claim token if still unpaired
-        if (!busy && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+        if (!busy && !showConfirmDialog && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
             qrClaimToken = "${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "")
         }
     }

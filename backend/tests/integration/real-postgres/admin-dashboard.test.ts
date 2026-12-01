@@ -1700,4 +1700,87 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
 
     setHealthProbeOverridesForTest(null);
   });
+
+  it('20. Admin device association revocation unbinds target device with CSRF & audit log while preserving parent & sibling devices', async () => {
+    const targetRes = await db
+      .insert(childDevices)
+      .values({
+        parentId,
+        childName: 'Target Revoke Device',
+        deviceModel: 'Pixel 8',
+        androidDeviceId: `revoke-target-${Date.now()}`,
+        isUnpaired: false,
+      })
+      .returning({ id: childDevices.id });
+    const targetDeviceId = targetRes[0]!.id;
+
+    const siblingRes = await db
+      .insert(childDevices)
+      .values({
+        parentId,
+        childName: 'Sibling Device',
+        deviceModel: 'Pixel 7',
+        androidDeviceId: `revoke-sibling-${Date.now()}`,
+        isUnpaired: false,
+      })
+      .returning({ id: childDevices.id });
+    const siblingDeviceId = siblingRes[0]!.id;
+
+    await db.insert(childDeviceTokens).values({
+      deviceId: targetDeviceId,
+      parentId,
+      currentJti: `jti-revoke-${Date.now()}`,
+      refreshTokenHash: `hash-revoke-${Date.now()}`,
+      expiresAt: new Date(Date.now() + 86400000),
+      isRevoked: false,
+    });
+
+    // Rejects missing CSRF token
+    const resNoCsrf = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: { cookie: `admin_session=${sessionToken}` },
+      payload: { reason: 'Compromised child device' },
+    });
+    assert.equal(resNoCsrf.statusCode, 403);
+
+    // Revokes target device with valid CSRF
+    const resOk = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: {
+        cookie: `admin_session=${sessionToken}`,
+        'x-csrf-token': csrfToken,
+      },
+      payload: { reason: 'Compromised child device' },
+    });
+    assert.equal(resOk.statusCode, 200);
+    assert.equal(resOk.json().status, 'unpaired');
+
+    // Second call returns 409 Conflict
+    const resAgain = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: {
+        cookie: `admin_session=${sessionToken}`,
+        'x-csrf-token': csrfToken,
+      },
+      payload: { reason: 'Duplicate revoke' },
+    });
+    assert.equal(resAgain.statusCode, 409);
+
+    // Verify target is unpaired & tokens revoked, while sibling & parent remain active
+    const [targetRow] = await db.select({ isUnpaired: childDevices.isUnpaired }).from(childDevices).where(eq(childDevices.id, targetDeviceId)).limit(1);
+    assert.equal(targetRow?.isUnpaired, true);
+
+    const [tokenRow] = await db.select({ isRevoked: childDeviceTokens.isRevoked, revocationReason: childDeviceTokens.revocationReason }).from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, targetDeviceId)).limit(1);
+    assert.equal(tokenRow?.isRevoked, true);
+    assert.equal(tokenRow?.revocationReason, 'admin_association_revoked');
+
+    const [siblingRow] = await db.select({ isUnpaired: childDevices.isUnpaired }).from(childDevices).where(eq(childDevices.id, siblingDeviceId)).limit(1);
+    assert.equal(siblingRow?.isUnpaired, false);
+
+    const [parentRow] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, parentId)).limit(1);
+    assert.equal(parentRow?.status, 'active');
+  });
 });

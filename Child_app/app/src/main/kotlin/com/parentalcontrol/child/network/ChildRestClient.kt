@@ -74,7 +74,9 @@ sealed class AckOutcome {
 sealed class AssociationCheckOutcome {
     data object Associated : AssociationCheckOutcome()
     data class TransientError(val statusCode: Int?, val message: String) : AssociationCheckOutcome()
-    data class RevokedOrInvalid(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class AssociationUnbound(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class CredentialsInvalid(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class ParentInactive(val statusCode: Int, val message: String) : AssociationCheckOutcome()
 }
 
 sealed class HeartbeatOutcome {
@@ -411,8 +413,9 @@ class ChildRestClient(
             val refresh = session.refreshToken?.takeIf { it.isNotBlank() } ?: return@withLock response
             val tokens = refreshDeviceToken(refresh, session.deviceId)
             if (!tokens.success) {
+                val preservedCode = if (tokens.statusCode in listOf(401, 403)) tokens.statusCode else 503
                 return@withLock HttpResponse(
-                    if (tokens.errorCode == "ASSOCIATION_REVOKED") tokens.statusCode else 503,
+                    preservedCode,
                     tokens.message ?: "Token refresh temporarily unavailable",
                     errorCode = tokens.errorCode
                 )
@@ -424,12 +427,13 @@ class ChildRestClient(
     suspend fun verifyAssociation(storage: DeviceStorage): AssociationCheckOutcome = withContext(Dispatchers.IO) {
         val session = storage.getSession()
         if (session.deviceToken.isNullOrBlank() || session.deviceId.isNullOrBlank() || session.parentId.isNullOrBlank()) {
-            return@withContext AssociationCheckOutcome.RevokedOrInvalid(401, "Missing device credentials.")
+            return@withContext AssociationCheckOutcome.CredentialsInvalid(401, "Missing device credentials.")
         }
         try {
             val response = authenticated(storage, "/api/v1/child/setup")
-            when (response.code) {
-                200 -> {
+            val code = response.backendCode()
+            when {
+                response.code == 200 -> {
                     val json = JSONObject(response.body)
                     if (json.optString("status") == "associated" &&
                         json.optString("deviceId") == session.deviceId &&
@@ -437,19 +441,34 @@ class ChildRestClient(
                     ) {
                         AssociationCheckOutcome.Associated
                     } else {
-                        AssociationCheckOutcome.RevokedOrInvalid(200, "Device association is no longer valid.")
+                        AssociationCheckOutcome.AssociationUnbound(200, "Device association is no longer valid.")
                     }
                 }
-                404 -> {
-                    AssociationCheckOutcome.RevokedOrInvalid(
-                        404,
+                response.code == 404 || code in setOf("ASSOCIATION_REVOKED", "INVALID_DEVICE") -> {
+                    AssociationCheckOutcome.AssociationUnbound(
+                        response.code,
                         "Device pairing was revoked or removed."
                     )
                 }
-                else -> if (response.backendCode() in setOf("ASSOCIATION_REVOKED", "INVALID_DEVICE")) AssociationCheckOutcome.RevokedOrInvalid(
-                    response.code,
-                    "Device pairing was revoked or removed."
-                ) else AssociationCheckOutcome.TransientError(
+                response.code == 403 && code == "PARENT_INACTIVE" -> {
+                    AssociationCheckOutcome.ParentInactive(
+                        403,
+                        "Guardian account is inactive or suspended."
+                    )
+                }
+                code in setOf(
+                    "CHILD_TOKEN_REVOKED",
+                    "CHILD_TOKEN_EXPIRED",
+                    "INVALID_CHILD_TOKEN",
+                    "REFRESH_TOKEN_REVOKED",
+                    "REFRESH_TOKEN_INVALID"
+                ) -> {
+                    AssociationCheckOutcome.CredentialsInvalid(
+                        response.code,
+                        "Device authentication credentials are invalid or revoked."
+                    )
+                }
+                else -> AssociationCheckOutcome.TransientError(
                     response.code,
                     if (response.code == 429) "Rate limited while verifying setup. Please wait and retry."
                     else "Could not verify association right now (HTTP ${response.code})."

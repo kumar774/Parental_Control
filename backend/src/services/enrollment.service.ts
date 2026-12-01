@@ -541,9 +541,10 @@ export async function claimQrEnrollment(params: {
   if (!cleanClaim || cleanClaim.length < 16) rejectEnrollment(400, 'Valid QR claim token is required', 'INVALID_QR_CLAIM');
 
   const claimHash = sha256(cleanClaim);
-  const reqInstallationId = params.installationId || getDeterministicInstallationId(cleanSn);
+  const deterministicInstId = getDeterministicInstallationId(cleanSn);
+  const reqInstallationId = params.installationId || deterministicInstId;
 
-  return db.transaction(async tx => {
+  return unwrapTx(await db.transaction(async tx => {
     const [sessionSnapshot] = await tx
       .select()
       .from(pairingSessions)
@@ -557,10 +558,13 @@ export async function claimQrEnrollment(params: {
     if (
       sessionSnapshot.installationId &&
       sessionSnapshot.installationId !== reqInstallationId &&
-      sessionSnapshot.installationId !== getDeterministicInstallationId(cleanSn)
+      sessionSnapshot.installationId !== deterministicInstId
     ) {
       rejectEnrollment(403, 'QR claim does not match this device installation', 'QR_CLAIM_DEVICE_MISMATCH');
     }
+
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'parent-enrollment:' + sessionSnapshot.parentId}, 0))`);
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'child-installation:' + (sessionSnapshot.installationId || reqInstallationId)}, 0))`);
 
     const [parent] = await tx
       .select({ id: parentUsers.id, status: parentUsers.status, email: parentUsers.email, fullName: parentUsers.fullName })
@@ -569,6 +573,7 @@ export async function claimQrEnrollment(params: {
       .for('update')
       .limit(1);
     if (!parent) rejectEnrollment(403, 'Guardian account is inactive', 'GUARDIAN_INACTIVE');
+    await authorizedParent(tx, parent.id);
 
     const [session] = await tx
       .select()
@@ -576,12 +581,30 @@ export async function claimQrEnrollment(params: {
       .where(and(eq(pairingSessions.id, sessionSnapshot.id), eq(pairingSessions.parentId, parent.id)))
       .for('update')
       .limit(1);
-    if (!session || session.acknowledgedAt !== null || !['connecting', 'paired'].includes(session.status)) {
+    if (
+      !session ||
+      session.qrClaimHash !== claimHash ||
+      session.acknowledgedAt !== null ||
+      !['connecting', 'paired'].includes(session.status)
+    ) {
       rejectEnrollment(409, 'QR pairing session is no longer active', 'ENROLLMENT_UNAVAILABLE');
+    }
+    if (
+      session.installationId &&
+      session.installationId !== reqInstallationId &&
+      session.installationId !== deterministicInstId
+    ) {
+      rejectEnrollment(403, 'QR claim does not match this device installation', 'QR_CLAIM_DEVICE_MISMATCH');
     }
     if (isDeliveryExpired(session)) {
       await retireExpiredUnacknowledgedSession(tx, session);
-      rejectEnrollment(410, 'QR enrollment delivery window expired', 'ENROLLMENT_DELIVERY_EXPIRED');
+      return {
+        __reject: {
+          statusCode: 410,
+          message: 'QR enrollment delivery window expired',
+          errorCode: 'ENROLLMENT_DELIVERY_EXPIRED',
+        },
+      };
     }
 
     const [device] = await tx
@@ -592,6 +615,9 @@ export async function claimQrEnrollment(params: {
       .limit(1);
     if (!device || device.isUnpaired || device.parentId !== parent.id) {
       rejectEnrollment(409, 'Device association is no longer valid', 'ENROLLMENT_STALE_ASSOCIATION');
+    }
+    if (device.bindingCompletedAt !== null) {
+      rejectEnrollment(409, 'This device already has an active association with this guardian.', 'DEVICE_ALREADY_ENROLLED');
     }
 
     const now = new Date();
@@ -629,7 +655,7 @@ export async function claimQrEnrollment(params: {
         sessionId: session.id,
       },
     };
-  });
+  }));
 }
 
 export async function activateByChildCdkey(params: {
@@ -707,6 +733,12 @@ export async function activateByChildCdkey(params: {
       .for('update')
       .limit(1);
 
+    // Retire expired connecting session before checking conflict
+    if (session && isDeliveryExpired(session)) {
+      await retireExpiredUnacknowledgedSession(tx, session);
+      session = undefined as any;
+    }
+
     // Prevent connecting session target overwrite
     if (session && session.status === 'connecting') {
       const sessionInstId = session.installationId;
@@ -778,6 +810,7 @@ export async function activateByChildCdkey(params: {
           claimedAt: now,
           deviceModel: model || 'Android Device',
           installationId,
+          qrClaimHash: null,
         })
         .where(eq(pairingSessions.id, session.id));
     } else {

@@ -681,9 +681,14 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     }
   });
 
-  it('11. Recognized bound device without trusted credentials returns recovery_required without issuing credentials', async () => {
+  it('11. Recognized bound device without trusted credentials returns connected without issuing credentials or creating rows', async () => {
     const sn = `SN-RESTORE-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Restore Phone');
+
+    const [sessionsBefore] = await conn.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(pairingSessions)
+      .where(eq(pairingSessions.childDeviceId, pair.deviceId));
 
     const restoreRes = await app.inject({
       method: 'POST',
@@ -694,8 +699,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const restoreJson = JSON.parse(restoreRes.body);
     // Hardware identifiers recognize the association but do not authorize credential recovery.
     assert.equal(restoreJson.restored, false);
-    assert.equal(restoreJson.state, 'recovery_required');
-    assert.equal(restoreJson.recoveryRequired, true);
+    assert.equal(restoreJson.state, 'connected');
+    assert.equal(restoreJson.recoveryRequired, undefined);
     assert.equal(restoreJson.deviceId, undefined, 'Unauthenticated recognition must not expose internal device IDs');
     assert.equal(restoreJson.parentId, undefined);
     assert.equal(restoreJson.parentEmail, undefined);
@@ -710,8 +715,9 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(signinRes.statusCode, 200);
     const signinJson = JSON.parse(signinRes.body);
-    assert.equal(signinJson.data.state, 'recovery_required');
-    assert.equal(signinJson.data.recoveryRequired, true);
+    assert.equal(signinJson.data.IsGuardBind, true);
+    assert.equal(signinJson.data.state, 'connected');
+    assert.equal(signinJson.data.recoveryRequired, undefined);
     assert.equal(signinJson.data.UserToken, null);
     assert.equal(signinJson.data.RefreshToken, null);
     assert.equal(signinJson.data.UserId, undefined);
@@ -719,7 +725,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(signinJson.data.GuardUserName, undefined);
 
     const repeatedSignin = await app.inject({ method: 'POST', url: '/api/v1/child/device-users/signin', payload: { sn } });
-    assert.equal(JSON.parse(repeatedSignin.body).data.recoveryRequired, true);
+    assert.equal(JSON.parse(repeatedSignin.body).data.state, 'connected');
+    assert.equal(JSON.parse(repeatedSignin.body).data.UserToken, null);
 
     const bindingCodeReuse = await app.inject({
       method: 'POST', url: '/api/v1/child/systems/active',
@@ -732,16 +739,22 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       .select({ count: sql<number>`count(*)::int` })
       .from(childDeviceTokens)
       .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
-    assert.equal(activeTokens?.count, 1, 'Repeated recovery recognition must not rotate or revoke the current credential');
+    assert.equal(activeTokens?.count, 1, 'Repeated recognition must not rotate or revoke the current credential');
 
     const [sameDeviceCount] = await conn.db
       .select({ count: sql<number>`count(*)::int` })
       .from(childDevices)
       .where(eq(childDevices.androidDeviceId, sn));
-    assert.equal(sameDeviceCount?.count, 1, 'Recovery recognition must not create a duplicate child device');
+    assert.equal(sameDeviceCount?.count, 1, 'Recognition must not create a duplicate child device');
+
+    const [sessionsAfter] = await conn.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(pairingSessions)
+      .where(eq(pairingSessions.childDeviceId, pair.deviceId));
+    assert.equal(sessionsAfter?.count, sessionsBefore?.count, 'Recognition must not create additional pairing sessions');
   });
 
-  it('11a. Parent-revoked device cannot enter the recovery flow', async () => {
+  it('11a. Parent-unbound device transitions to unbound state', async () => {
     const sn = `SN-REVOKED-RECOVERY-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Revoked Recovery Phone');
     const revokeRes = await app.inject({
@@ -759,7 +772,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
     assert.equal(restoreJson.restored, false);
-    assert.notEqual(restoreJson.state, 'recovery_required');
+    assert.equal(restoreJson.state, 'unbound');
     assert.equal(restoreJson.deviceToken, undefined);
     assert.equal(restoreJson.refreshToken, undefined);
   });

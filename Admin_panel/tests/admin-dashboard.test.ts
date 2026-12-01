@@ -256,6 +256,36 @@ describe('Admin Frontend Dashboard API Client Test Suite', () => {
       assert.strictEqual(res.items[0].isOnline, true);
     });
 
+    it('revokeDeviceAssociation sends POST with reason and X-CSRF-Token', async () => {
+      const mockRevokeResponse = {
+        success: true,
+        deviceId: 'device-target-uuid',
+        status: 'unpaired',
+        message: 'Child device association revoked',
+      };
+
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        interceptedRequests.push({ url: input.toString(), options: init || {} });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => mockRevokeResponse,
+        } as Response;
+      };
+
+      const res = await adminApi.revokeDeviceAssociation('device-target-uuid', 'Lost device');
+      assert.strictEqual(interceptedRequests.length, 1);
+      assert.strictEqual(interceptedRequests[0].url, '/api/v1/admin/dashboard/devices/device-target-uuid/revoke');
+      assert.strictEqual(interceptedRequests[0].options.method, 'POST');
+      assert.strictEqual(
+        (interceptedRequests[0].options.headers as Headers).get('X-CSRF-Token'),
+        'test-csrf-token-xyz'
+      );
+      assert.strictEqual(res.success, true);
+      assert.strictEqual(res.status, 'unpaired');
+    });
+
     it('getDevice retrieves specific device details', async () => {
       const mockDevice = {
         id: 'device-target-uuid',

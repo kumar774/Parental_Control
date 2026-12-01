@@ -115,6 +115,13 @@ fun InitialSetupScreen(
             return@LaunchedEffect
         }
         if (allowUnauthenticatedRecognized && !storage.isPaired()) {
+            if (retry == 0) {
+                // Splash already classified this device as Connected without local credentials.
+                // Render the unauthenticated Permission Check state directly without a duplicate network call.
+                errorMessage = "Device association is active, but local authentication credentials were cleared. Protected operations remain paused."
+                passed = false
+                return@LaunchedEffect
+            }
             when (val classification = ChildRestClient.instance.classifyStartupDevice(storage.getHardwareId())) {
                 is ChildStartupClassification.Connected -> {
                     // Existing association recognized, but local credentials were cleared.
@@ -152,12 +159,22 @@ fun InitialSetupScreen(
                 onStageChanged(SetupStage.COMPLETED)
                 passed = true
             }
-            is AssociationCheckOutcome.TransientError -> {
+            is AssociationCheckOutcome.TransientError,
+            is AssociationCheckOutcome.ParentInactive -> {
                 onStageChanged(SetupStage.TEMPORARY_FAILURE)
-                errorMessage = outcome.message
+                errorMessage = when (outcome) {
+                    is AssociationCheckOutcome.TransientError -> outcome.message
+                    is AssociationCheckOutcome.ParentInactive -> outcome.message
+                    else -> "Temporary verification error."
+                }
                 passed = false
             }
-            is AssociationCheckOutcome.RevokedOrInvalid -> {
+            is AssociationCheckOutcome.CredentialsInvalid -> {
+                onStageChanged(SetupStage.TEMPORARY_FAILURE)
+                errorMessage = "Device association is active, but local authentication credentials are invalid or revoked. Protected operations remain paused."
+                passed = false
+            }
+            is AssociationCheckOutcome.AssociationUnbound -> {
                 onRevoked(outcome.message)
             }
         }

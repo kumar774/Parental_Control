@@ -114,12 +114,43 @@ class MainActivity : ComponentActivity() {
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.TransientError -> {
                                         startupNetworkFailure = true
                                     }
-                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid -> {
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.AssociationUnbound -> {
                                         storage.clearPairingSession()
                                         storage.setupStage = SetupStage.NOT_STARTED
                                         setupStage = SetupStage.NOT_STARTED
                                         paired = false
                                         step = if (storage.hasConsent) 2 else 0
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.ParentInactive -> {
+                                        parentInactive = true
+                                        paired = false
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.CredentialsInvalid -> {
+                                        val hid = storage.getHardwareId()
+                                        when (client.classifyStartupDevice(hid)) {
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
+                                                recognizedWithoutCredentials = true
+                                                setupStage = SetupStage.STARTED
+                                                paired = false
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
+                                                parentInactive = true
+                                                paired = false
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice,
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                                storage.clearPairingSession()
+                                                storage.setupStage = SetupStage.NOT_STARTED
+                                                setupStage = SetupStage.NOT_STARTED
+                                                paired = false
+                                                step = if (storage.hasConsent) 2 else 0
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.InvalidResponse -> {
+                                                startupNetworkFailure = true
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -256,6 +287,11 @@ class MainActivity : ComponentActivity() {
                             pendingAck = stillPending
                             paired = isNowPaired
                             setupStage = storage.setupStage
+                        },
+                        onAlreadyConnected = {
+                            recognizedWithoutCredentials = true
+                            setupStage = SetupStage.STARTED
+                            paired = false
                         }
                     )
                     step == 1 -> {

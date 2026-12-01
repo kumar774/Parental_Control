@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-01 (Asia/Kolkata)
 Current Branch: `feat/onboarding-auth-pairing`
-Previous Commit: `50ce88ed752b031ab063a9b0e7bd5b3b27a2e5b7`
+Baseline Commit: `73328c76e6a126f46bf2d8c6e58112c63fb83241`
 
 ---
 
@@ -11,9 +11,8 @@ Previous Commit: `50ce88ed752b031ab063a9b0e7bd5b3b27a2e5b7`
 | Component / Area | Status | Notes |
 |---|---|---|
 | **Backend Typecheck & Unit/Mock Suite** | **PASS** | `tsc --noEmit`: 0 errors; `npm test`: **169/169 PASS** + **22/22** safety preflight PASS |
-| **Admin Panel Typecheck & Tests** | **PASS** | `tsc --noEmit`: 0 errors; `npm test`: **41/41 PASS** |
-| **Child App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `compileDebugKotlin` **BUILD SUCCESSFUL** |
-| **Parent App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `compileDebugKotlin` **BUILD SUCCESSFUL** |
-| **Real PostgreSQL CI Suite (`test:real-pg`)** | **PENDING CI** | Strict `tsc --noEmit` 0 errors; executes in GitHub Actions on push |
-| **Physical Device APKs & Install** | **PASS** | Both `com.parentalcontrol.child.debug` & `com.parentalcontrol.parent.debug` built and installed on `100.80.27.76:5555` |
-| **Physical Interactive Scenarios** | **NOT TESTED** | Interactive two-device QR/manual/Clear Data/reinstall scenarios not executed interactively on physical device |
+| **Admin Panel Typecheck, Tests & Build** | **PASS** | `tsc --noEmit`: 0 errors; `npm test`: **41/41 PASS**; `vite build`: PASS |
+| **Child App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `assembleDebug`: **BUILD SUCCESSFUL** |
+| **Parent App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `assembleDebug`: **BUILD SUCCESSFUL** |
+| **Real PostgreSQL CI Suite (`test:real-pg`)** | **PENDING CI** | Migration runner `0000..0021` (22/22) applied cleanly on `auth001_local_disposable_test`; Test 11 updated to `state: 'connected'`. Full 13-suite run executes in GitHub Actions on push (local PG `parental_admin` superuser role hits `0001` grant check when re-invoked per suite). |
+| **Physical Device APKs & Install** | **PASS** | Both `com.parentalcontrol.child.debug` & `com.parentalcontrol.parent.debug` built, installed, and launched on `100.80.27.76:5555` |

@@ -516,6 +516,20 @@ export const adminApi = {
   },
 
   /**
+   * Explicitly revokes a child device association (sets isUnpaired = true and revokes device tokens)
+   */
+  async revokeDeviceAssociation(id: string, reason?: string): Promise<{ success: boolean; deviceId: string; status: string; message: string }> {
+    return request(
+      `/devices/${encodeURIComponent(id)}/revoke`,
+      {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      DASHBOARD_BASE_URL
+    );
+  },
+
+  /**
    * Fetches administrative security & control plane audit logs
    */
   async getAuditLogs(params: {

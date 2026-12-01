@@ -1,8 +1,8 @@
-# Architecture Decision Record: Child Device Recovery Architecture (Task 02 & Task 03)
+# Architecture Decision Record: Child Device Recognition & Association Lifecycle
 
-**Status:** Proposed & Verified under Gravitas Verification Framework  
+**Status:** Superseded (Case B `recovery_required` / Parent PIN / Recovery Code proposals rejected by owner; replaced by recognition-only `state: "connected"` + Permission Check Page routing)  
 **Author:** Engineering Team  
-**Date:** 2026-11-30  
+**Date:** 2026-12-01  
 **Target:** PR #11 (`feat/onboarding-auth-pairing`)
 
 ---
@@ -66,12 +66,21 @@ flowchart TD
   5. Navigation routes directly to `InitialSetupScreen` (Permission Check Page).
 - **Database mutations:** Zero. No new rows in `child_devices`, `pairing_sessions`, or `child_device_tokens`.
 
-### Case B — Trusted Proof Unavailable (Post-Clear Data, Reinstall, or Keystore Wipe)
+### Case B — Trusted Proof Unavailable (Post-Clear Data, Reinstall, or Keystore Wipe) [SUPERSEDED]
+> **Owner Decision (2026-12-01):** The proposed `recovery_required` state, `DeviceRecoveryScreen`, Parent PIN-on-Child-device, and one-time recovery-code workflows below were **rejected and removed**.
+>
+> **Approved Behavior:**
+> 1. Child app calls `/api/v1/child/device/restore-binding` or `/api/v1/child/device-users/signin` during splash.
+> 2. Backend returns `state: "connected"` (with `IsGuardBind: true`, zero tokens minted, zero sensitive family data exposed).
+> 3. Child app navigates directly to `InitialSetupScreen` (Permission Check Page) without entering ordinary pairing and without fabricating backend authentication (`!storage.isPaired()`).
+> 4. Protected operations remain paused when local credentials are missing; no recovery-code UI or recovery endpoints exist.
+
+*(Historical rejected proposal retained for audit traceability only:)*
 - **Conditions:** Local credentials are completely absent, but device hardware ID matches an active `child_devices` row (`is_unpaired = false`).
 - **Protocol:**
   1. Child app calls `/device/restore-binding` with hardware metadata.
   2. Backend identifies existing device and parent association.
-  3. Backend returns:
+  3. Backend previously proposed returning:
      ```json
      {
        "restored": false,

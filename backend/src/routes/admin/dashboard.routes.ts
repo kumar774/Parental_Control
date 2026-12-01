@@ -1,8 +1,8 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { and, count, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
@@ -885,6 +885,169 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
       ...device,
       isOnline,
     });
+  });
+
+  const revokeDeviceBodySchema = z.object({
+    reason: z.string().trim().min(3).max(500).optional(),
+  });
+
+  const deviceIdParamSchema = z.object({
+    deviceId: z.string().uuid('Invalid device ID format (must be UUID)'),
+  });
+
+  /**
+   * POST /devices/:deviceId/revoke
+   * Explicitly revokes a single child device association (sets isUnpaired = true, revokes child tokens)
+   * without suspending the parent account or unbinding sibling devices.
+   */
+  app.post('/devices/:deviceId/revoke', async (request, reply) => {
+    const csrfHeader = request.headers['x-csrf-token'];
+    if (
+      !csrfHeader ||
+      typeof csrfHeader !== 'string' ||
+      !request.adminSession ||
+      !constantTimeCompare(sha256(csrfHeader), request.adminSession.csrfTokenHash)
+    ) {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'CSRF token missing or invalid',
+      });
+    }
+
+    const paramParsed = deviceIdParamSchema.safeParse(request.params);
+    if (!paramParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid device ID format (must be UUID)',
+      });
+    }
+
+    const bodyParsed = revokeDeviceBodySchema.safeParse(request.body || {});
+    if (!bodyParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: bodyParsed.error.issues[0]?.message || 'Invalid revocation payload',
+      });
+    }
+
+    const { deviceId } = paramParsed.data;
+    const reason = bodyParsed.data.reason || 'Admin revoked child device association';
+
+    try {
+      let notFound = false;
+      let alreadyUnpaired = false;
+
+      const [deviceSnapshot] = await db
+        .select({ id: childDevices.id })
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceId))
+        .limit(1);
+
+      if (!deviceSnapshot) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
+
+      await db.transaction(async (tx) => {
+        // Pairing and retirement lock sessions before device rows; keep the same order here.
+        await tx
+          .select({ id: pairingSessions.id })
+          .from(pairingSessions)
+          .where(and(eq(pairingSessions.childDeviceId, deviceSnapshot.id), inArray(pairingSessions.status, ['pending', 'connecting'])))
+          .orderBy(desc(pairingSessions.createdAt))
+          .for('update');
+
+        const [lockedDevice] = await tx
+          .select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
+          .from(childDevices)
+          .where(eq(childDevices.id, deviceSnapshot.id))
+          .for('update')
+          .limit(1);
+
+        if (!lockedDevice) {
+          notFound = true;
+          return;
+        }
+        if (lockedDevice.isUnpaired) {
+          alreadyUnpaired = true;
+          return;
+        }
+
+        const now = new Date();
+        await tx
+          .update(childDeviceTokens)
+          .set({ isRevoked: true, revokedAt: now, revocationReason: 'admin_association_revoked' })
+          .where(and(eq(childDeviceTokens.deviceId, lockedDevice.id), eq(childDeviceTokens.isRevoked, false)));
+
+        await tx
+          .update(childDevices)
+          .set({ isUnpaired: true, unpairedAt: now })
+          .where(eq(childDevices.id, lockedDevice.id));
+
+        await tx
+          .update(pairingSessions)
+          .set({ status: 'canceled', qrClaimHash: null })
+          .where(and(eq(pairingSessions.childDeviceId, lockedDevice.id), inArray(pairingSessions.status, ['pending', 'connecting'])));
+
+        if (auditOverrideForTest) {
+          await auditOverrideForTest({
+            adminId: request.adminUser?.id || null,
+            action: 'child_association_revoked',
+            targetType: 'device',
+            targetId: lockedDevice.id,
+            severity: 'warning',
+            ipAddress: request.ip,
+            userAgent: request.headers['user-agent'],
+            metadata: { parentId: lockedDevice.parentId, reason },
+          });
+        } else {
+          await tx.insert(adminControlAuditLogs).values({
+            adminId: request.adminUser?.id || null,
+            action: 'child_association_revoked',
+            targetType: 'device',
+            targetId: lockedDevice.id,
+            severity: 'warning',
+            ipAddress: request.ip ? request.ip.slice(0, 45) : null,
+            userAgent: request.headers['user-agent'] || null,
+            metadata: { parentId: lockedDevice.parentId, reason },
+          });
+        }
+      });
+
+      if (notFound) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
+      if (alreadyUnpaired) {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Device association is already revoked',
+        });
+      }
+
+      return reply.status(200).send({
+        success: true,
+        deviceId,
+        status: 'unpaired',
+        message: 'Child device association revoked',
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Failed to revoke device association with mandatory audit persistence',
+      });
+    }
   });
 
   /**
