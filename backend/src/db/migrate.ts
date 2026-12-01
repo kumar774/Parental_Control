@@ -19,6 +19,7 @@ export interface ObjectGuarantee {
   role?: string;
   privilege?: string;
   disallowedPrivilege?: string;
+  definitionIncludes?: string[];
   retiredIn?: string;
 }
 
@@ -128,7 +129,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_lookup' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_parent' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_expires' },
-    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check' },
+    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check', definitionIncludes: ['password_reset', 'email_verification'] },
   ],
   '0008_system_smtp_settings.sql': [
     { type: 'table', name: 'system_smtp_settings' },
@@ -200,7 +201,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_pending_per_parent', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
   ],
   '0016_complete_pairing_lifecycle_and_cleanup.sql': [
-    { type: 'constraint', table: 'users', name: 'users_binding_code_format_check' },
+    { type: 'constraint', table: 'users', name: 'users_binding_code_format_check', definitionIncludes: ['^[0-9]{9}$'] },
     { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_per_parent' },
   ],
   '0017_child_device_restore_credentials.sql': [
@@ -236,10 +237,8 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'INSERT' },
   ],
   '0020_retire_webauthn_recovery_tables.sql': [],
-  '0021_child_device_recovery_tokens.sql': [
-    { type: 'column', table: 'parent_verification_tokens', name: 'child_device_id', isNullable: 'YES' },
-    { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_child_device' },
-    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check' },
+  '0021_pairing_session_qr_claim.sql': [
+    { type: 'column', table: 'pairing_sessions', name: 'qr_claim_hash', isNullable: 'YES' },
   ],
 };
 
@@ -276,7 +275,7 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
     }
     if (obj.type === 'constraint') {
       const res = await client.query(
-        `SELECT 1 FROM pg_constraint con
+        `SELECT pg_get_constraintdef(con.oid) AS def FROM pg_constraint con
          JOIN pg_class c ON c.oid = con.conrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND con.conname = $1
@@ -284,7 +283,12 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
            AND con.convalidated = true LIMIT 1;`,
         [obj.name, obj.table || null]
       );
-      return res.rows.length > 0;
+      if (res.rows.length === 0) return false;
+      if (obj.definitionIncludes && obj.definitionIncludes.length > 0) {
+        const def = String(res.rows[0].def || '').toLowerCase();
+        return obj.definitionIncludes.every((token) => def.includes(token.toLowerCase()));
+      }
+      return true;
     }
     if (obj.type === 'trigger') {
       const tableExists = await client.query(

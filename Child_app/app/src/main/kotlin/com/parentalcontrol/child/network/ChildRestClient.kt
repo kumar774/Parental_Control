@@ -96,11 +96,11 @@ sealed class QrWaitOutcome {
 }
 
 sealed class ChildStartupClassification {
+    data object Connected : ChildStartupClassification()
     data object NewDevice : ChildStartupClassification()
     data object UnboundDevice : ChildStartupClassification()
     data object IncompleteEnrollment : ChildStartupClassification()
-    data object RecoveryRequired : ChildStartupClassification()
-    data object RevokedOrSuspended : ChildStartupClassification()
+    data object ParentInactive : ChildStartupClassification()
     data class NetworkFailure(val message: String) : ChildStartupClassification()
     data class InvalidResponse(val message: String) : ChildStartupClassification()
 }
@@ -182,7 +182,6 @@ class ChildRestClient(
     data class RestoredBindingResult(
         val restored: Boolean,
         val state: String? = null,
-        val recoveryRequired: Boolean = false,
         val deviceId: String? = null,
         val parentId: String? = null,
         val childName: String? = null,
@@ -194,17 +193,6 @@ class ChildRestClient(
         val policyVersion: String? = null,
         val consentedAt: String? = null,
         val sessionId: String? = null,
-        val message: String? = null
-    )
-
-    data class RecoverDeviceResult(
-        val success: Boolean,
-        val deviceId: String? = null,
-        val parentId: String? = null,
-        val childName: String? = null,
-        val deviceToken: String? = null,
-        val refreshToken: String? = null,
-        val setupStep: Int = 2,
         val message: String? = null
     )
 
@@ -292,15 +280,13 @@ class ChildRestClient(
             val json = JSONObject(result.body)
             val data = json.optJSONObject("data") ?: json
             val state = data.optionalText("state")
-            val recoveryRequired = data.optBoolean("recoveryRequired", state == "recovery_required")
             val isBound = data.optBoolean("IsGuardBind", data.optBoolean("restored", false))
-            if (isBound) {
+            if (isBound && !data.optionalText("UserToken").isNullOrBlank() && !data.optionalText("RefreshToken").isNullOrBlank()) {
                 val deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken")
                 val refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken")
                 return@withContext RestoredBindingResult(
-                    restored = !deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank(),
-                    state = state,
-                    recoveryRequired = recoveryRequired,
+                    restored = true,
+                    state = state ?: "connected",
                     deviceId = data.optionalText("UserId") ?: data.optionalText("deviceId"),
                     parentId = data.optionalText("GuardUserId") ?: data.optionalText("parentId"),
                     childName = data.optionalText("GuardUserName") ?: data.optionalText("childName"),
@@ -314,40 +300,13 @@ class ChildRestClient(
                 return@withContext RestoredBindingResult(
                     restored = false,
                     state = state,
-                    recoveryRequired = recoveryRequired,
-                    message = if (recoveryRequired) "Parent authorization is required to recover this device." else "Device not bound"
+                    message = data.optionalText("message") ?: "Device recognized"
                 )
             }
         } else if (result.code >= 500 || result.code == 429) {
             throw IOException("Server unavailable (HTTP ${result.code})")
         }
-        val legacyResult = executeRequest("/api/v1/child/device/restore-binding", "POST", body.toString())
-        if (legacyResult.code in 200..299) {
-            val json = JSONObject(legacyResult.body)
-            val restored = json.optBoolean("restored", false)
-            if (!restored) {
-                val state = json.optionalText("state")
-                return@withContext RestoredBindingResult(
-                    restored = false,
-                    state = state,
-                    recoveryRequired = json.optBoolean("recoveryRequired", state == "recovery_required"),
-                    message = json.optString("message")
-                )
-            }
-            return@withContext RestoredBindingResult(
-                restored = true,
-                deviceId = json.optionalText("deviceId"),
-                parentId = json.optionalText("parentId"),
-                childName = json.optionalText("childName"),
-                setupStep = json.optInt("setupStep", 4),
-                parentEmail = json.optionalText("parentEmail"),
-                deviceToken = json.optionalText("deviceToken"),
-                refreshToken = json.optionalText("refreshToken")
-            )
-        } else if (legacyResult.code >= 500 || legacyResult.code == 429) {
-            throw IOException("Server unavailable (HTTP ${legacyResult.code})")
-        }
-        RestoredBindingResult(restored = false, message = result.body)
+        throw IOException("Unexpected recognition response (HTTP ${result.code})")
     }
 
     suspend fun waitForQrClaim(
@@ -411,68 +370,16 @@ class ChildRestClient(
         }
     }
 
-    suspend fun recoverDevice(
-        hardwareId: String,
-        recoveryCode: String,
-        installationId: String? = null,
-        requestId: String? = null
-    ): RecoverDeviceResult = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
-            put("hardwareId", hardwareId.trim())
-            put("recoveryCode", recoveryCode.trim())
-            if (!installationId.isNullOrBlank()) {
-                put("installationId", installationId)
-            }
-            if (!requestId.isNullOrBlank()) {
-                put("requestId", requestId)
-            }
-        }
-        val res = executeRequest("/api/v1/child/device/recover", "POST", body.toString())
-        if (res.code in 200..299) {
-            val json = JSONObject(res.body)
-            val deviceToken = json.optionalText("deviceToken") ?: json.optionalText("accessToken")
-            val refreshToken = json.optionalText("refreshToken")
-            val deviceId = json.optionalText("deviceId")
-            val parentId = json.optionalText("parentId")
-            val childName = json.optionalText("childName")
-            val setupStep = json.optInt("setupStep", 2)
-            if (!deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank() && !deviceId.isNullOrBlank() && !parentId.isNullOrBlank()) {
-                RecoverDeviceResult(
-                    success = true,
-                    deviceId = deviceId,
-                    parentId = parentId,
-                    childName = childName,
-                    deviceToken = deviceToken,
-                    refreshToken = refreshToken,
-                    setupStep = setupStep
-                )
-            } else {
-                RecoverDeviceResult(success = false, message = "Incomplete recovery credentials returned")
-            }
-        } else {
-            val msg = try {
-                JSONObject(res.body).optString("message", "Recovery failed (HTTP ${res.code})")
-            } catch (_: Exception) {
-                "Recovery failed (HTTP ${res.code})"
-            }
-            RecoverDeviceResult(success = false, message = msg)
-        }
-    }
-
     suspend fun classifyStartupDevice(hardwareId: String): ChildStartupClassification {
         return try {
             val res = restoreBinding(hardwareId)
             when (res.state) {
+                "connected" -> ChildStartupClassification.Connected
                 "new_device" -> ChildStartupClassification.NewDevice
                 "unbound" -> ChildStartupClassification.UnboundDevice
                 "pairing_incomplete" -> ChildStartupClassification.IncompleteEnrollment
-                "recovery_required" -> ChildStartupClassification.RecoveryRequired
-                "revoked" -> ChildStartupClassification.RevokedOrSuspended
-                null -> if (res.recoveryRequired) {
-                    ChildStartupClassification.RecoveryRequired
-                } else {
-                    ChildStartupClassification.InvalidResponse("Missing authoritative device state")
-                }
+                "parent_inactive" -> ChildStartupClassification.ParentInactive
+                null -> ChildStartupClassification.InvalidResponse("Missing authoritative device state")
                 else -> ChildStartupClassification.InvalidResponse("Unknown device state: ${res.state}")
             }
         } catch (e: kotlinx.coroutines.CancellationException) {

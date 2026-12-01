@@ -2,7 +2,6 @@ package com.parentalcontrol.child.network
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -13,17 +12,14 @@ class ChildStartupAndQrTest {
 
     private lateinit var server: HttpServer
     private lateinit var client: ChildRestClient
-    private val capturedBodies = mutableListOf<String>()
     private var nextCode = 200
     private var nextBody = "{}"
 
     @Before
     fun setUp() {
-        capturedBodies.clear()
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
-            val reqBody = exchange.requestBody.bufferedReader().readText()
-            capturedBodies.add(reqBody)
+            exchange.requestBody.bufferedReader().readText()
             val bytes = nextBody.toByteArray(Charsets.UTF_8)
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(nextCode, bytes.size.toLong())
@@ -41,20 +37,20 @@ class ChildStartupAndQrTest {
     @Test
     fun `classifyStartupDevice maps all authoritative states and never misclassifies outages as new_device`() = runBlocking {
         nextCode = 200
-        nextBody = """{"data":{"IsGuardBind":false,"state":"new_device","recoveryRequired":false}}"""
+        nextBody = """{"data":{"IsGuardBind":false,"state":"new_device"}}"""
         assertEquals(ChildStartupClassification.NewDevice, client.classifyStartupDevice("sn-1"))
 
-        nextBody = """{"data":{"IsGuardBind":false,"state":"unbound","recoveryRequired":false}}"""
+        nextBody = """{"data":{"IsGuardBind":false,"state":"unbound"}}"""
         assertEquals(ChildStartupClassification.UnboundDevice, client.classifyStartupDevice("sn-1"))
 
-        nextBody = """{"data":{"IsGuardBind":false,"state":"pairing_incomplete","recoveryRequired":false}}"""
+        nextBody = """{"data":{"IsGuardBind":false,"state":"pairing_incomplete"}}"""
         assertEquals(ChildStartupClassification.IncompleteEnrollment, client.classifyStartupDevice("sn-1"))
 
-        nextBody = """{"data":{"IsGuardBind":true,"state":"recovery_required","recoveryRequired":true}}"""
-        assertEquals(ChildStartupClassification.RecoveryRequired, client.classifyStartupDevice("sn-1"))
+        nextBody = """{"data":{"IsGuardBind":true,"state":"connected"}}"""
+        assertEquals(ChildStartupClassification.Connected, client.classifyStartupDevice("sn-1"))
 
-        nextBody = """{"data":{"IsGuardBind":false,"state":"revoked","recoveryRequired":false}}"""
-        assertEquals(ChildStartupClassification.RevokedOrSuspended, client.classifyStartupDevice("sn-1"))
+        nextBody = """{"data":{"IsGuardBind":false,"state":"parent_inactive"}}"""
+        assertEquals(ChildStartupClassification.ParentInactive, client.classifyStartupDevice("sn-1"))
 
         nextCode = 503
         nextBody = """{"message":"Service Unavailable"}"""
@@ -86,18 +82,5 @@ class ChildStartupAndQrTest {
         assertEquals("jwt-tok", claimed.deviceToken)
         assertEquals("ref-tok", claimed.refreshToken)
         assertEquals("33333333-3333-4333-8333-333333333333", claimed.deviceId)
-    }
-
-    @Test
-    fun `recoverDevice forwards requestId for lost-response retry idempotency`() = runBlocking {
-        nextCode = 200
-        nextBody = """{"success":true,"deviceToken":"tok-1","refreshToken":"ref-1","deviceId":"dev-1","parentId":"par-1","childName":"Kid"}"""
-        val reqId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-        val res = client.recoverDevice("sn-1", "654321", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", reqId)
-        assertTrue(res.success)
-        assertEquals("dev-1", res.deviceId)
-        val sentJson = JSONObject(capturedBodies.last())
-        assertEquals(reqId, sentJson.getString("requestId"))
-        assertEquals("654321", sentJson.getString("recoveryCode"))
     }
 }

@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.parentalcontrol.child.network.AssociationCheckOutcome
 import com.parentalcontrol.child.network.ChildRestClient
+import com.parentalcontrol.child.network.ChildStartupClassification
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.SetupStage
 import kotlinx.coroutines.CancellationException
@@ -89,6 +90,7 @@ fun ChildPairingSuccessScreen(onSetup: () -> Unit) {
 fun InitialSetupScreen(
     storage: DeviceStorage,
     initialStage: SetupStage = SetupStage.STARTED,
+    allowUnauthenticatedRecognized: Boolean = false,
     onStageChanged: (SetupStage) -> Unit = { storage.setupStage = it },
     onRevoked: (String) -> Unit = {}
 ) {
@@ -97,8 +99,8 @@ fun InitialSetupScreen(
     var passed by remember { mutableStateOf<Boolean?>(if (initialStage == SetupStage.COMPLETED) true else null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(retry, initialStage) {
-        if (initialStage == SetupStage.COMPLETED && retry == 0) {
+    LaunchedEffect(retry, initialStage, allowUnauthenticatedRecognized) {
+        if (initialStage == SetupStage.COMPLETED && retry == 0 && !allowUnauthenticatedRecognized) {
             passed = true
             return@LaunchedEffect
         }
@@ -106,7 +108,40 @@ fun InitialSetupScreen(
         errorMessage = null
         val internet = ContextCompat.checkSelfPermission(context, Manifest.permission.INTERNET) ==
             PackageManager.PERMISSION_GRANTED
-        if (!internet || !storage.isPaired() || storage.getPendingPairAck() != null) {
+        if (!internet) {
+            onStageChanged(SetupStage.TEMPORARY_FAILURE)
+            errorMessage = "Internet permission is required to verify device association."
+            passed = false
+            return@LaunchedEffect
+        }
+        if (allowUnauthenticatedRecognized && !storage.isPaired()) {
+            when (val classification = ChildRestClient.instance.classifyStartupDevice(storage.getHardwareId())) {
+                is ChildStartupClassification.Connected -> {
+                    // Existing association recognized, but local credentials were cleared.
+                    // Stay on Permission Check Page without marking device authenticated.
+                    errorMessage = "Device association is active, but local authentication credentials were cleared. Protected operations remain paused."
+                    passed = false
+                }
+                is ChildStartupClassification.NewDevice,
+                is ChildStartupClassification.UnboundDevice,
+                is ChildStartupClassification.IncompleteEnrollment -> {
+                    onRevoked("Device association was removed or reset.")
+                }
+                is ChildStartupClassification.ParentInactive -> {
+                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
+                    errorMessage = "Guardian account is currently inactive."
+                    passed = false
+                }
+                is ChildStartupClassification.NetworkFailure,
+                is ChildStartupClassification.InvalidResponse -> {
+                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
+                    errorMessage = "Connection unavailable. Please check your network and retry."
+                    passed = false
+                }
+            }
+            return@LaunchedEffect
+        }
+        if (!storage.isPaired() || storage.getPendingPairAck() != null) {
             onStageChanged(SetupStage.TEMPORARY_FAILURE)
             errorMessage = "Check your internet connection and ask your guardian to verify the device association."
             passed = false

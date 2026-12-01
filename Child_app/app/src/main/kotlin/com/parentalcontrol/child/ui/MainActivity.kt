@@ -6,17 +6,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.parentalcontrol.child.BuildConfig
@@ -44,31 +38,20 @@ class MainActivity : ComponentActivity() {
                 var splash by rememberSaveable { mutableStateOf(true) }
                 var startupAttempt by rememberSaveable { mutableIntStateOf(0) }
                 var startupNetworkFailure by rememberSaveable { mutableStateOf(false) }
-                var associationRevoked by rememberSaveable { mutableStateOf(false) }
+                var recognizedWithoutCredentials by rememberSaveable { mutableStateOf(false) }
+                var parentInactive by rememberSaveable { mutableStateOf(false) }
                 var step by rememberSaveable { mutableIntStateOf(if (storage.hasConsent) 2 else 0) }
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
                 var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
                 var setupStage by remember { mutableStateOf(storage.setupStage) }
-                var repairMessage by rememberSaveable {
-                    mutableStateOf(
-                        if (!storage.isPairingFinalized() && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
-                            "Your previous pairing session expired or was revoked. Please pair again."
-                        } else null
-                    )
-                }
-                var isRecoveryPrompt by rememberSaveable { mutableStateOf(false) }
-                var recoveryDeviceName by rememberSaveable { mutableStateOf<String?>(null) }
-                var recoveryError by rememberSaveable { mutableStateOf<String?>(null) }
-                var isRecovering by rememberSaveable { mutableStateOf(false) }
                 var ackTransientMessage by remember { mutableStateOf<String?>(null) }
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
-                val scope = rememberCoroutineScope()
                 val client = remember { com.parentalcontrol.child.network.ChildRestClient.instance }
 
                 LaunchedEffect(Unit) {
                     PairAckRetryManager.ackCompletionFlow.collect { completion ->
                         if (storage.activeSessionId() != completion.sessionId) return@collect
-                        when (val result = completion.result) {
+                        when (completion.result) {
                             AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
                                 pendingAck = false
                                 paired = storage.isPairingFinalized()
@@ -79,15 +62,12 @@ class MainActivity : ComponentActivity() {
                                 pendingAck = false
                                 paired = false
                                 setupStage = SetupStage.NOT_STARTED
-                                repairMessage = result.message
                                 step = if (storage.hasConsent) 2 else 0
                             }
                             is AckRetryResult.TransientPending -> {
-                                ackTransientMessage = result.message
+                                ackTransientMessage = completion.result.message
                             }
-                            is AckRetryResult.StaleDiscarded -> {
-                                // Discard stale session ACK notification
-                            }
+                            is AckRetryResult.StaleDiscarded -> Unit
                         }
                     }
                 }
@@ -95,79 +75,75 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(startupAttempt) {
                     if (splash) {
                         startupNetworkFailure = false
-                        associationRevoked = false
-                        val client = com.parentalcontrol.child.network.ChildRestClient.instance
+                        recognizedWithoutCredentials = false
+                        parentInactive = false
                         if (storage.getPendingPairAck() != null) {
-                            // Stage 1: If pending ACK exists from a previous or interrupted flow, immediately resume authenticated ACK retry
-                            when (val ackResult = PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
-                                is AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                            when (PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
+                                is AckRetryResult.Confirmed, is AckRetryResult.NonePending -> {
                                     if (storage.isPairingFinalized()) {
                                         storage.setupStage = SetupStage.STARTED
                                         paired = true
                                         setupStage = SetupStage.STARTED
                                         step = 2
-                                        repairMessage = null
                                     }
                                 }
-                                is AckRetryResult.StaleDiscarded -> {
-                                    // Stale ACK from previous session discarded; retain active state
-                                }
+                                is AckRetryResult.StaleDiscarded -> Unit
                                 is AckRetryResult.TransientPending -> {
                                     pendingAck = true
                                     paired = false
                                     setupStage = SetupStage.NOT_STARTED
                                     ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
-                                    repairMessage = null
                                 }
                                 is AckRetryResult.TerminalFailure -> {
                                     storage.clearPairingSession()
-                                    storage.markPairingRequiresRepair()
+                                    storage.setupStage = SetupStage.NOT_STARTED
                                     paired = false
                                     setupStage = SetupStage.NOT_STARTED
-                                    repairMessage = ackResult.message
                                     step = if (storage.hasConsent) 2 else 0
                                 }
                             }
                         } else if (storage.isPairingFinalized()) {
-                            // Stage 2: Finalized pairing exists, verify association with guardian and navigate directly to setup
                             if (storage.setupStage == SetupStage.NOT_STARTED) {
                                 storage.setupStage = SetupStage.STARTED
                             }
                             setupStage = storage.setupStage
                             paired = true
                             val associationCheck = runCatching {
-                                val outcome = client.verifyAssociation(storage)
-                                when (outcome) {
+                                when (client.verifyAssociation(storage)) {
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.Associated -> Unit
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.TransientError -> {
                                         startupNetworkFailure = true
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.RevokedOrInvalid -> {
-                                        storage.markPairingRequiresRepair()
+                                        storage.clearPairingSession()
                                         storage.setupStage = SetupStage.NOT_STARTED
                                         setupStage = SetupStage.NOT_STARTED
-                                        associationRevoked = true
                                         paired = false
+                                        step = if (storage.hasConsent) 2 else 0
                                     }
                                 }
                             }
                             if (associationCheck.isFailure) startupNetworkFailure = true
                         } else {
-                            // Stage 3: Unpaired / unfinalized device — single authoritative startup classification
+                            // Centralized startup association classification
                             val hid = storage.getHardwareId()
                             when (client.classifyStartupDevice(hid)) {
+                                is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
+                                    // Existing completed association: navigate directly to Permission Check Page
+                                    // without entering ordinary pairing or fabricating authentication.
+                                    recognizedWithoutCredentials = true
+                                    setupStage = SetupStage.STARTED
+                                    paired = false
+                                }
                                 is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
-                                is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice,
-                                is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice -> {
                                     step = if (storage.hasConsent) 2 else 0
                                 }
-                                is com.parentalcontrol.child.network.ChildStartupClassification.RecoveryRequired -> {
-                                    isRecoveryPrompt = true
-                                    recoveryDeviceName = null
-                                    recoveryError = null
+                                is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                    step = if (storage.hasConsent) 2 else 1
                                 }
-                                is com.parentalcontrol.child.network.ChildStartupClassification.RevokedOrSuspended -> {
-                                    associationRevoked = true
+                                is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
+                                    parentInactive = true
                                     paired = false
                                 }
                                 is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
@@ -211,7 +187,6 @@ class MainActivity : ComponentActivity() {
                                         paired = false
                                         setupStage = SetupStage.NOT_STARTED
                                         pendingAck = false
-                                        repairMessage = res.message
                                         step = if (storage.hasConsent) 2 else 0
                                         return@LaunchedEffect
                                     }
@@ -230,16 +205,19 @@ class MainActivity : ComponentActivity() {
                     startupNetworkFailure -> StartupRetryScreen(onRetry = {
                         startupAttempt++
                         splash = true
-                        repairMessage = null
                     })
-                    associationRevoked -> RevokedAssociationScreen(
-                        onPairAgain = {
-                            storage.clearPairingSession()
-                            storage.setupStage = SetupStage.NOT_STARTED
-                            associationRevoked = false
-                            paired = false
-                            setupStage = SetupStage.NOT_STARTED
-                            repairMessage = null
+                    parentInactive -> ParentInactiveScreen(onRetry = {
+                        parentInactive = false
+                        startupAttempt++
+                        splash = true
+                    })
+                    recognizedWithoutCredentials -> InitialSetupScreen(
+                        storage = storage,
+                        initialStage = SetupStage.STARTED,
+                        allowUnauthenticatedRecognized = true,
+                        onStageChanged = { newStage -> setupStage = newStage },
+                        onRevoked = {
+                            recognizedWithoutCredentials = false
                             step = if (storage.hasConsent) 2 else 0
                         }
                     )
@@ -257,11 +235,10 @@ class MainActivity : ComponentActivity() {
                                 storage.setupStage = newStage
                                 setupStage = newStage
                             },
-                            onRevoked = { message ->
-                                storage.markPairingRequiresRepair()
+                            onRevoked = {
+                                storage.clearPairingSession()
                                 paired = false
                                 setupStage = SetupStage.NOT_STARTED
-                                repairMessage = message
                                 step = if (storage.hasConsent) 2 else 0
                             }
                         )
@@ -269,76 +246,6 @@ class MainActivity : ComponentActivity() {
                     paired -> ChildPairingSuccessScreen {
                         storage.setupStage = SetupStage.STARTED
                         setupStage = SetupStage.STARTED
-                    }
-                    isRecoveryPrompt -> {
-                        val recoveryRequestId = rememberSaveable { java.util.UUID.randomUUID().toString() }
-                        DeviceRecoveryScreen(
-                            deviceName = recoveryDeviceName,
-                            errorMessage = recoveryError,
-                            isRecovering = isRecovering,
-                            onAuthorize = { recoveryCode ->
-                                if (isRecovering) return@DeviceRecoveryScreen
-                                scope.launch {
-                                    isRecovering = true
-                                    recoveryError = null
-                                    try {
-                                        val hid = storage.getHardwareId()
-                                        val result = client.recoverDevice(
-                                            hardwareId = hid,
-                                            recoveryCode = recoveryCode,
-                                            installationId = storage.installationId,
-                                            requestId = recoveryRequestId
-                                        )
-                                        if (result.success && !result.deviceId.isNullOrBlank() && !result.deviceToken.isNullOrBlank() && !result.refreshToken.isNullOrBlank()) {
-                                            storage.savePairingSession(
-                                                deviceId = result.deviceId,
-                                                deviceToken = result.deviceToken,
-                                                parentId = result.parentId ?: "",
-                                                childName = result.childName ?: "Child",
-                                                refreshToken = result.refreshToken
-                                            )
-                                            storage.setupStage = SetupStage.STARTED
-                                            setupStage = SetupStage.STARTED
-                                            paired = true
-                                            isRecoveryPrompt = false
-                                            recoveryError = null
-                                            repairMessage = null
-                                        } else {
-                                            recoveryError = result.message ?: "Failed to authorize recovery code."
-                                        }
-                                    } catch (e: kotlinx.coroutines.CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        recoveryError = e.localizedMessage ?: "Network error while authorizing recovery."
-                                    } finally {
-                                        isRecovering = false
-                                    }
-                                }
-                            },
-                            onCheckConnection = {
-                                recoveryError = null
-                                isRecoveryPrompt = false
-                                repairMessage = null
-                                startupAttempt++
-                                splash = true
-                            }
-                        )
-                    }
-                    repairMessage != null -> {
-                        RepairRequiredScreen(
-                            message = repairMessage!!,
-                            onRetry = {
-                                repairMessage = null
-                                isRecoveryPrompt = false
-                                startupAttempt++
-                                splash = true
-                            },
-                            onPairAgain = {
-                                repairMessage = null
-                                isRecoveryPrompt = false
-                                step = if (storage.hasConsent) 2 else 0
-                            }
-                        )
                     }
                     step == 2 && storage.hasConsent -> ConnectToParentScreen(
                         onNavigateBack = { step = 1 },
@@ -349,9 +256,6 @@ class MainActivity : ComponentActivity() {
                             pendingAck = stillPending
                             paired = isNowPaired
                             setupStage = storage.setupStage
-                            if (!stillPending && !isNowPaired && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
-                                repairMessage = "Your pairing session expired or was rejected. Please pair again."
-                            }
                         }
                     )
                     step == 1 -> {
@@ -389,17 +293,15 @@ private fun StartupRetryScreen(onRetry: () -> Unit) {
 }
 
 @Composable
-private fun RevokedAssociationScreen(onPairAgain: () -> Unit = {}) {
+private fun ParentInactiveScreen(onRetry: () -> Unit) {
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Text("Device access removed", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Text("Guardian account unavailable", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
-        Text("The parent account removed this device. Existing device data has been kept.",
+        Text("This device's association is preserved, but the guardian account is currently inactive.",
             style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
-            Text("Connect to Guardian")
-        }
+        Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Check Connection") }
     }
 }
 
@@ -420,126 +322,6 @@ private fun PendingAckScreen(transientMessage: String?, onRetryNow: () -> Unit) 
             OutlinedButton(onClick = onRetryNow) {
                 Text("Retry now")
             }
-        }
-    }
-}
-
-@Composable
-private fun DeviceRecoveryScreen(
-    deviceName: String?,
-    errorMessage: String? = null,
-    isRecovering: Boolean = false,
-    onAuthorize: (code: String) -> Unit,
-    onCheckConnection: () -> Unit
-) {
-    var code by rememberSaveable { mutableStateOf("") }
-    Column(
-        Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            imageVector = Icons.Default.Lock,
-            contentDescription = null,
-            tint = BrandPurple,
-            modifier = Modifier.size(56.dp)
-        )
-        Spacer(Modifier.height(16.dp))
-        Text(
-            text = "Device Authorization Required",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(
-            text = if (!deviceName.isNullOrBlank()) {
-                "This device ($deviceName) has an active association with your guardian. To reconnect, ask your parent to generate a 6-digit Recovery Code in the Parent app."
-            } else {
-                "This device has an active association with your guardian. To restore connection, ask your parent to generate a 6-digit Recovery Code in the Parent app."
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(24.dp))
-        OutlinedTextField(
-            value = code,
-            onValueChange = { input ->
-                val digits = input.filter { it.isDigit() }.take(6)
-                code = digits
-            },
-            label = { Text("6-Digit Recovery Code") },
-            placeholder = { Text("123456") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !isRecovering
-        )
-        if (!errorMessage.isNullOrBlank()) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = errorMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                textAlign = TextAlign.Center
-            )
-        }
-        Spacer(Modifier.height(24.dp))
-        Button(
-            onClick = { if (code.length == 6) onAuthorize(code) },
-            enabled = code.length == 6 && !isRecovering,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-        ) {
-            if (isRecovering) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = Color.White
-                )
-            } else {
-                Text("Authorize & Restore")
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = onCheckConnection,
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !isRecovering
-        ) {
-            Text("Check Connection")
-        }
-    }
-}
-
-@Composable
-private fun RepairRequiredScreen(
-    message: String,
-    onRetry: () -> Unit = {},
-    onPairAgain: () -> Unit = {}
-) {
-    Column(
-        Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            "Pairing Incomplete",
-            style = MaterialTheme.typography.headlineSmall,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(message, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
-            Text("Check Connection")
-        }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
-            Text("Pair Again")
         }
     }
 }

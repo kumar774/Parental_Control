@@ -62,7 +62,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     var showAcquireHelp by remember { mutableStateOf(false) }
     var showConfirmDialog by remember { mutableStateOf(false) }
     var pendingParentEmail by remember { mutableStateOf("") }
-    val qrClaimToken = remember { "${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "") }
+    var qrClaimToken by remember { mutableStateOf("${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "")) }
 
     fun clear() {
         storage.clearEnrollment()
@@ -214,6 +214,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
         val hid = storage.getHardwareId()
         var waitAttempts = 0
         while (waitAttempts < 24 && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            if (busy || showConfirmDialog) {
+                delay(500)
+                continue
+            }
             waitAttempts++
             val waitOutcome = runCatching {
                 client.waitForQrClaim(hid, qrClaimToken, storage.installationId)
@@ -224,6 +228,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
 
             when (waitOutcome) {
                 is com.parentalcontrol.child.network.QrWaitOutcome.Ready -> {
+                    if (busy || storage.isPairingFinalized() || storage.getPendingPairAck() != null) return@LaunchedEffect
                     busy = true
                     error = ""
                     try {
@@ -284,6 +289,10 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                     delay(2000)
                 }
             }
+        }
+        // Coordinate QR expiry with listener: rotate to a fresh QR claim token if still unpaired
+        if (!busy && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            qrClaimToken = "${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "")
         }
     }
 

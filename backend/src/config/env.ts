@@ -55,6 +55,11 @@ export const envSchema = z
       .length(64, 'IDENTIFIER_RATE_LIMIT_KEY must be exactly 64 hex characters (32 bytes)')
       .regex(/^[0-9a-fA-F]+$/, 'IDENTIFIER_RATE_LIMIT_KEY must be a valid hex string')
       .optional(),
+    IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY: z
+      .string()
+      .length(64, 'IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]+$/, 'IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY must be a valid hex string')
+      .optional(),
 
     MOBILE_DOWNLOAD_ORIGINS: z.string().default('https://github.com,https://releases.parentalcontrol.local'),
 
@@ -67,6 +72,11 @@ export const envSchema = z
       .min(32, 'JWT_ACCESS_SECRET must be at least 32 characters')
       .optional(),
     VERIFICATION_OTP_HMAC_KEY: z.string().length(64).regex(/^[0-9a-fA-F]{64}$/).optional(),
+    VERIFICATION_OTP_PREVIOUS_KEY: z
+      .string()
+      .length(64, 'VERIFICATION_OTP_PREVIOUS_KEY must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]{64}$/, 'VERIFICATION_OTP_PREVIOUS_KEY must be a valid hex string')
+      .optional(),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';
@@ -85,6 +95,22 @@ export const envSchema = z
           message:
             'Production security violation: ENCRYPTION_MASTER_KEY cannot use known development default key.',
           path: ['ENCRYPTION_MASTER_KEY'],
+        });
+      }
+      if (data.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY?.toLowerCase() === KNOWN_DEV_RATE_LIMIT_KEY.toLowerCase()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Production security violation: IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY cannot use known development default key.',
+          path: ['IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY'],
+        });
+      }
+      if (data.VERIFICATION_OTP_PREVIOUS_KEY?.toLowerCase() === KNOWN_DEV_OTP_HMAC_KEY.toLowerCase()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Production security violation: VERIFICATION_OTP_PREVIOUS_KEY cannot use known development default key.',
+          path: ['VERIFICATION_OTP_PREVIOUS_KEY'],
         });
       }
     }

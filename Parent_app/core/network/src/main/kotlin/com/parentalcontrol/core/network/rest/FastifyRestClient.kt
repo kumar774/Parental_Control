@@ -650,48 +650,6 @@ class FastifyRestClient(
 
     data class PermanentBindCode(val code: String, val sessionId: String?)
 
-    data class RecoveryCodeDto(
-        val recoveryCode: String,
-        val expiresInSeconds: Int,
-        val deviceId: String,
-        val childName: String
-    )
-
-    suspend fun generateRecoveryCode(deviceId: String): Result<RecoveryCodeDto> = withContext(Dispatchers.IO) {
-        val token = accessToken
-        if (token.isNullOrBlank()) {
-            return@withContext Result.failure(Exception("Authentication required to generate recovery code"))
-        }
-        try {
-            val validDeviceId = java.util.UUID.fromString(deviceId.trim()).toString()
-            val response = executePost("/api/v1/devices/$validDeviceId/recovery-code", "{}", token)
-            if (response.statusCode in 200..299) {
-                val json = JSONObject(response.body)
-                val code = json.optString("recoveryCode", "")
-                if (code.length != 6) {
-                    return@withContext Result.failure(Exception("Invalid recovery code returned by server"))
-                }
-                Result.success(
-                    RecoveryCodeDto(
-                        recoveryCode = code,
-                        expiresInSeconds = json.optInt("expiresInSeconds", 900),
-                        deviceId = json.optString("deviceId", validDeviceId),
-                        childName = json.optString("childName", "Child Device")
-                    )
-                )
-            } else {
-                val errorMsg = try {
-                    JSONObject(response.body).optString("message", "Failed to generate recovery code")
-                } catch (_: Exception) {
-                    "Failed to generate recovery code (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(errorMsg))
-            }
-        } catch (e: Exception) {
-            Result.failure(Exception(toUserFriendlyError(e)))
-        }
-    }
-
     suspend fun getPermanentBindCode(): Result<PermanentBindCode> = withContext(Dispatchers.IO) {
         val token = accessToken
         if (token.isNullOrBlank()) {

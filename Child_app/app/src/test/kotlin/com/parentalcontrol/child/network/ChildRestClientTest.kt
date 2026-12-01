@@ -401,44 +401,6 @@ class ChildRestClientTest {
     }
 
     @Test
-    fun recoverDevice_handlesSuccessAndFailures() = runBlocking {
-        val client = ChildRestClient("https://test.invalid")
-
-        // 1. Success response
-        client.requestOverride = { path, method, body, _, _ ->
-            assertEquals("/api/v1/child/device/recover", path)
-            assertEquals("POST", method)
-            assertTrue(body!!.contains("123456"))
-            ChildRestClient.HttpResponse(
-                200,
-                """{"statusCode":200,"success":true,"deviceId":"d-uuid","parentId":"p-uuid","childName":"Child","accessToken":"at-token","refreshToken":"rt-token","setupStep":2}"""
-            )
-        }
-        val success = client.recoverDevice("hardware-123", "123456")
-        assertTrue(success.success)
-        assertEquals("d-uuid", success.deviceId)
-        assertEquals("p-uuid", success.parentId)
-        assertEquals("at-token", success.deviceToken)
-        assertEquals("rt-token", success.refreshToken)
-
-        // 2. Invalid code 400
-        client.requestOverride = { _, _, _, _, _ ->
-            ChildRestClient.HttpResponse(400, """{"statusCode":400,"message":"Invalid recovery code"}""")
-        }
-        val invalid = client.recoverDevice("hardware-123", "999999")
-        assertFalse(invalid.success)
-        assertEquals("Invalid recovery code", invalid.message)
-
-        // 3. Lockout 429
-        client.requestOverride = { _, _, _, _, _ ->
-            ChildRestClient.HttpResponse(429, """{"statusCode":429,"message":"Too many incorrect attempts"}""")
-        }
-        val lockout = client.recoverDevice("hardware-123", "999999")
-        assertFalse(lockout.success)
-        assertEquals("Too many incorrect attempts", lockout.message)
-    }
-
-    @Test
     fun restoreBinding_throwsOnServerOutage500Or429() = runBlocking {
         val client = ChildRestClient("https://test.invalid")
 

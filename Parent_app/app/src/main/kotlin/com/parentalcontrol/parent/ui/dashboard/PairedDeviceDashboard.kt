@@ -268,9 +268,6 @@ fun PairedDeviceDashboard(
     var attempt by remember { mutableIntStateOf(0) }
     var showDevicePickerSheet by remember { mutableStateOf(false) }
     var blockAllApps by remember { mutableStateOf(false) }
-    var recoveryCodeResult by remember { mutableStateOf<FastifyRestClient.RecoveryCodeDto?>(null) }
-    var recoveryError by remember { mutableStateOf<String?>(null) }
-    var generatingRecoveryForId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(account, attempt) {
         loading = true
@@ -897,41 +894,6 @@ fun PairedDeviceDashboard(
                                 tint = ParentPurple,
                                 modifier = Modifier.size(22.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        IconButton(
-                            onClick = {
-                                if (generatingRecoveryForId != null) return@IconButton
-                                generatingRecoveryForId = item.id
-                                recoveryError = null
-                                scope.launch {
-                                    FastifyRestClient.shared.generateRecoveryCode(item.id)
-                                        .onSuccess { dto ->
-                                            showDevicePickerSheet = false
-                                            recoveryCodeResult = dto
-                                        }
-                                        .onFailure { err ->
-                                            recoveryError = err.message ?: "Failed to generate recovery code"
-                                        }
-                                    generatingRecoveryForId = null
-                                }
-                            },
-                            enabled = generatingRecoveryForId == null
-                        ) {
-                            if (generatingRecoveryForId == item.id) {
-                                CircularProgressIndicator(
-                                    color = ParentPurple,
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Default.VpnKey,
-                                    contentDescription = "Generate Recovery Code",
-                                    tint = ParentPurple,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
                         }
                     }
                     if (item != devices.last()) {
@@ -944,55 +906,6 @@ fun PairedDeviceDashboard(
                 }
             }
         }
-    }
-
-    if (recoveryCodeResult != null || recoveryError != null) {
-        AlertDialog(
-            onDismissRequest = {
-                recoveryCodeResult = null
-                recoveryError = null
-            },
-            title = {
-                Text(
-                    text = if (recoveryCodeResult != null) "Device Recovery Code" else "Recovery Unavailable",
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                val dto = recoveryCodeResult
-                if (dto != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Enter this 6-digit code on ${dto.childName} to restore its existing connection:",
-                            fontSize = 14.sp,
-                            color = ParentTextMuted
-                        )
-                        Text(
-                            text = dto.recoveryCode,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = ParentPurple,
-                            letterSpacing = 4.sp
-                        )
-                        Text(
-                            text = "Single-use • Expires in ${dto.expiresInSeconds / 60} minutes",
-                            fontSize = 12.sp,
-                            color = ParentTextMuted
-                        )
-                    }
-                } else {
-                    Text(recoveryError ?: "Unable to generate recovery code.")
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    recoveryCodeResult = null
-                    recoveryError = null
-                }) {
-                    Text("Done", color = ParentPurple)
-                }
-            }
-        )
     }
 }
 

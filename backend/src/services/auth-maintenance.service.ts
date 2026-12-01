@@ -427,8 +427,7 @@ export async function pruneExpiredRefreshTokens(
 ): Promise<number> {
   if (
     process.env.NODE_ENV === 'production' &&
-    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true' &&
-    process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING !== 'true'
+    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true'
   ) {
     console.warn(
       '[AuthMaintenance] Skipping unapproved direct production refresh-token pruning. Set PARENT_AUTH_RETENTION_POLICY_APPROVED=true to enable.'
@@ -510,8 +509,7 @@ export async function pruneExpiredVerificationTokens(
 ): Promise<number> {
   if (
     process.env.NODE_ENV === 'production' &&
-    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true' &&
-    process.env.ALLOW_UNSAFE_OTP_PRUNING !== 'true'
+    process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED !== 'true'
   ) {
     console.warn(
       '[AuthMaintenance] Skipping unapproved direct production verification-token pruning. Set PARENT_AUTH_RETENTION_POLICY_APPROVED=true to enable.'

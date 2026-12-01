@@ -5,25 +5,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pool } from '../../src/db';
-import { hashRecoveryCode } from '../../src/services/enrollment.service';
+import { envSchema } from '../../src/config/env';
 import { getPreviousRateLimitHmacKey } from '../../src/middleware/parent-rate-limiter';
 import { getPreviousOtpSecret, isVerificationOtpMatch } from '../../src/routes/parent/auth.routes';
 import { pruneExpiredRefreshTokens, pruneExpiredVerificationTokens } from '../../src/services/auth-maintenance.service';
 
-describe('Adversarial Security, Recovery & Pairing Regression Suite', () => {
-  it('AC-8C: hashRecoveryCode uses keyed HMAC bound to deviceId and rejects plain SHA-256', () => {
-    const devA = crypto.randomUUID();
-    const devB = crypto.randomUUID();
-    const code = '482913';
+describe('Adversarial Security, Pairing & Migration Regression Suite', () => {
+  it('AC-12: envSchema rejects malformed previous keys at startup', () => {
+    const baseEnv = {
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgres://user:pass@127.0.0.1:5432/db',
+      ENCRYPTION_MASTER_KEY: 'a'.repeat(64),
+      IDENTIFIER_RATE_LIMIT_KEY: 'b'.repeat(64),
+      JWT_ACCESS_SECRET: 'c'.repeat(64),
+      VERIFICATION_OTP_HMAC_KEY: 'd'.repeat(64),
+    };
 
-    const hmacA = hashRecoveryCode(devA, code);
-    const hmacB = hashRecoveryCode(devB, code);
-    const plainSha = crypto.createHash('sha256').update(code).digest('hex');
+    const badRl = envSchema.safeParse({ ...baseEnv, IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY: 'invalid' });
+    assert.equal(badRl.success, false, 'envSchema must reject malformed IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY');
 
-    assert.equal(hmacA.length, 64);
-    assert.notEqual(hmacA, plainSha, 'Recovery hash must never be plain SHA-256');
-    assert.notEqual(hmacA, hmacB, 'Recovery hash must be bound to exact deviceId');
-    assert.equal(hashRecoveryCode(devA, ` ${code} `), hmacA, 'Trimmed code must produce deterministic HMAC');
+    const badOtp = envSchema.safeParse({ ...baseEnv, VERIFICATION_OTP_PREVIOUS_KEY: 'invalid' });
+    assert.equal(badOtp.success, false, 'envSchema must reject malformed VERIFICATION_OTP_PREVIOUS_KEY');
   });
 
   it('AC-14A: getPreviousRateLimitHmacKey rejects malformed keys instead of silently ignoring them', () => {
@@ -78,22 +80,30 @@ describe('Adversarial Security, Recovery & Pairing Regression Suite', () => {
     }
   });
 
-  it('AC-14C: direct pruneExpiredRefreshTokens and pruneExpiredVerificationTokens enforce retention approval in production', async () => {
+  it('AC-14C: direct pruneExpiredRefreshTokens and pruneExpiredVerificationTokens enforce retention approval even when ALLOW_UNSAFE flags are set', async () => {
     const originalNodeEnv = process.env.NODE_ENV;
     const originalApproved = process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+    const originalUnsafeRefresh = process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING;
+    const originalUnsafeOtp = process.env.ALLOW_UNSAFE_OTP_PRUNING;
     try {
       process.env.NODE_ENV = 'production';
       delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+      process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING = 'true';
+      process.env.ALLOW_UNSAFE_OTP_PRUNING = 'true';
 
       const deletedRefresh = await pruneExpiredRefreshTokens(30);
       const deletedOtp = await pruneExpiredVerificationTokens(48);
 
-      assert.equal(deletedRefresh, 0, 'Direct refresh pruning in production must be blocked without approval');
-      assert.equal(deletedOtp, 0, 'Direct OTP pruning in production must be blocked without approval');
+      assert.equal(deletedRefresh, 0, 'ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING must not bypass owner approval');
+      assert.equal(deletedOtp, 0, 'ALLOW_UNSAFE_OTP_PRUNING must not bypass owner approval');
     } finally {
       process.env.NODE_ENV = originalNodeEnv;
       if (originalApproved !== undefined) process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED = originalApproved;
       else delete process.env.PARENT_AUTH_RETENTION_POLICY_APPROVED;
+      if (originalUnsafeRefresh !== undefined) process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING = originalUnsafeRefresh;
+      else delete process.env.ALLOW_UNSAFE_REFRESH_TOKEN_PRUNING;
+      if (originalUnsafeOtp !== undefined) process.env.ALLOW_UNSAFE_OTP_PRUNING = originalUnsafeOtp;
+      else delete process.env.ALLOW_UNSAFE_OTP_PRUNING;
     }
   });
 
