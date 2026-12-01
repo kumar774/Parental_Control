@@ -1,5 +1,13 @@
 # Development History
 
+## 2026-12-01 — Direct targeted GitHub correction (verification pending)
+
+- Parent and Child removal routes return success only after commit; cancel unfinished authorization and validate current ownership.
+- Separate invalid credentials and malformed responses from authoritative unbind. Reclassify terminal ACK and already-connected navigation paths centrally. Parent dashboard takes priority over saved setup intent.
+- Align enrollment locks and current QR target validation; reuse the existing session and credential row for authorized delivery retries. Manual activation requires an explicit current Parent enrollment; persist a private retry capability in encrypted Child storage. No new schema or recovery feature.
+- Add Admin revoke action to the existing device details view and verify mandatory audit rollback. Scope stale refresh-token effects to the originating enrollment generation.
+- Added regression assertions; GitHub CI and physical acceptance have not yet been executed for this correction. Full automatic authenticated restoration after complete credential loss remains blocked under the approved constraints.
+
 ## 2026-12-01 (Targeted Corrections) — Auth vs Association Separation, QR Hardening & Admin Revocation
 
 - **Authentication vs Association Separation**:

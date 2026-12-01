@@ -518,12 +518,12 @@ export const adminApi = {
   /**
    * Explicitly revokes a child device association (sets isUnpaired = true and revokes device tokens)
    */
-  async revokeDeviceAssociation(id: string, reason?: string): Promise<{ success: boolean; deviceId: string; status: string; message: string }> {
+  async revokeDeviceAssociation(id: string, reason?: string, expectedParentId?: string): Promise<{ success: boolean; deviceId: string; status: string; message: string }> {
     return request(
       `/devices/${encodeURIComponent(id)}/revoke`,
       {
         method: 'POST',
-        body: JSON.stringify(reason ? { reason } : {}),
+        body: JSON.stringify({ ...(reason ? { reason } : {}), ...(expectedParentId ? { expectedParentId } : {}) }),
       },
       DASHBOARD_BASE_URL
     );

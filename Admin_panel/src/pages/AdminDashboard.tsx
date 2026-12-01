@@ -136,6 +136,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [selectedDevice, setSelectedDevice] = useState<DashboardDevice | null>(null);
+  const [revokingDevice, setRevokingDevice] = useState(false);
+  const [deviceRevokeError, setDeviceRevokeError] = useState<string | null>(null);
 
   // Audit Logs State
   const [auditLogs, setAuditLogs] = useState<DashboardAuditLog[]>([]);
@@ -232,6 +234,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setDevicesLoading(false);
     }
   }, [devicesPage, devicesSearch, devicesConnection]);
+
+  const handleRevokeDevice = async () => {
+    if (!selectedDevice || revokingDevice) return;
+    const target = selectedDevice;
+    if (!window.confirm('Revoke this child device association? The device will need authorized pairing again. Other devices will not be removed.')) return;
+    setDeviceRevokeError(null);
+    setRevokingDevice(true);
+    try {
+      await adminApi.revokeDeviceAssociation(target.id, 'Explicit administrator revocation', target.parentId);
+      setSelectedDevice(current => current?.id === target.id ? null : current);
+      await fetchDevices();
+    } catch (err: any) {
+      setDeviceRevokeError(err.message || 'Failed to revoke device association');
+    } finally {
+      setRevokingDevice(false);
+    }
+  };
 
   const fetchAuditLogs = useCallback(async () => {
     setAuditLoading(true);
@@ -1486,7 +1505,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => setSelectedDevice(device)}
+                              onClick={() => { setDeviceRevokeError(null); setSelectedDevice(device); }}
                               className="px-3 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-300 text-xs font-medium border border-indigo-500/20 transition-colors"
                             >
                               Inspect
@@ -1561,7 +1580,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setSelectedDevice(device)}
+                          onClick={() => { setDeviceRevokeError(null); setSelectedDevice(device); }}
                           className="px-3 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-300 text-xs font-medium border border-indigo-500/20 transition-colors shrink-0"
                         >
                           Inspect
@@ -1711,6 +1730,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {deviceRevokeError && <p role="alert" className="text-xs text-rose-400">{deviceRevokeError}</p>}
+                  <button type="button" disabled={revokingDevice} onClick={handleRevokeDevice}
+                    className="w-full p-2 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs font-semibold disabled:opacity-50">
+                    {revokingDevice ? 'Revoking association…' : 'Revoke device association'}
+                  </button>
 
                   {/* Administrative Remote Commands */}
                   <div className="space-y-2">

@@ -52,7 +52,8 @@ import java.util.UUID
 fun ConnectToParentScreen(
     onNavigateBack: () -> Unit,
     onCredentialsStored: () -> Unit,
-    onAlreadyConnected: () -> Unit = {}
+    onAlreadyConnected: () -> Unit = {},
+    resumeIncompleteEnrollment: Boolean = false
 ) {
     val context = LocalContext.current
     val storage = remember { DeviceStorage.getInstance(context) }
@@ -66,7 +67,8 @@ fun ConnectToParentScreen(
     var showAcquireHelp by remember { mutableStateOf(false) }
     var showConfirmDialog by remember { mutableStateOf(false) }
     var pendingParentEmail by remember { mutableStateOf("") }
-    var qrClaimToken by remember { mutableStateOf("${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "")) }
+    var qrClaimToken by remember { mutableStateOf(storage.getOrCreateQrClaimToken()) }
+    var qrWaitRetry by remember { mutableIntStateOf(0) }
 
     fun clear() {
         storage.clearEnrollment()
@@ -117,7 +119,14 @@ fun ConnectToParentScreen(
         scope.launch {
             try {
                 val hid = storage.getHardwareId()
-                val result = client.activateHardwareCode(currentCode, hid)
+                val operation = storage.enrollment()?.takeIf {
+                    it.code == currentCode && it.confirmed && it.requestId.matches(Regex("[a-f0-9]{64}"))
+                } ?: Enrollment(
+                    requestId = ("${UUID.randomUUID()}${UUID.randomUUID()}").replace("-", ""),
+                    code = currentCode, confirmed = true
+                ).also { storage.saveEnrollment(it) }
+                attempt = operation
+                val result = client.activateHardwareCode(currentCode, hid, operationToken = operation.requestId)
                 val isValidNewEnrollment = result.success &&
                     !result.deviceId.isNullOrBlank() &&
                     !result.parentId.isNullOrBlank() &&
@@ -158,10 +167,11 @@ fun ConnectToParentScreen(
                         is AckOutcome.PermanentFailure -> {
                             if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
                                 error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                                onAlreadyConnected()
                             }
                         }
                     }
-                } else if (result.alreadyConnected || result.success) {
+                } else if (result.alreadyConnected) {
                     if (storage.isPairingFinalized() && !storage.getSession().deviceToken.isNullOrBlank()) {
                         storage.setupStage = SetupStage.STARTED
                         onCredentialsStored()
@@ -186,6 +196,13 @@ fun ConnectToParentScreen(
     }
     BackHandler { back() }
 
+    LaunchedEffect(resumeIncompleteEnrollment) {
+        if (resumeIncompleteEnrollment && attempt?.confirmed == true &&
+            attempt?.requestId?.matches(Regex("[a-f0-9]{64}")) == true &&
+            storage.getPendingPairAck() == null
+        ) confirmBinding()
+    }
+
     LaunchedEffect(Unit) {
         PairAckRetryManager.ackCompletionFlow.collect { completion ->
             if (storage.activeSessionId() != completion.sessionId) return@collect
@@ -200,10 +217,10 @@ fun ConnectToParentScreen(
                     // Stale retry result from obsolete session; ignore
                 }
                 is AckRetryResult.TerminalFailure -> {
-                    storage.clearPairingSession()
-                    storage.markPairingRequiresRepair()
-                    error = outcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                    // The retry manager has already applied its session-scoped terminal mutation.
+                    // Reclassify the association instead of clearing unrelated local state.
                     busy = false
+                    onAlreadyConnected()
                 }
                 is AckRetryResult.TransientPending -> {
                     message = "Connection awaiting confirmation. Retrying in background..."
@@ -214,9 +231,10 @@ fun ConnectToParentScreen(
 
     // Event-driven QR enrollment completion listener (replaces generic 3s restoreBinding polling).
     // Scoped strictly to qrClaimToken; stops on success, cancellation, expiry, or leaving screen.
-    LaunchedEffect(qrClaimToken) {
+    LaunchedEffect(qrClaimToken, qrWaitRetry) {
         val hid = storage.getHardwareId()
         var waitAttempts = 0
+        var claimWasReady = false
         while (waitAttempts < 24 && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
             if (busy || showConfirmDialog) {
                 delay(500)
@@ -232,7 +250,9 @@ fun ConnectToParentScreen(
 
             when (waitOutcome) {
                 is com.parentalcontrol.child.network.QrWaitOutcome.Ready -> {
-                    if (busy || storage.isPairingFinalized() || storage.getPendingPairAck() != null) return@LaunchedEffect
+                    claimWasReady = true
+                    if (storage.isPairingFinalized() || storage.getPendingPairAck() != null) return@LaunchedEffect
+                    if (busy || showConfirmDialog) { delay(500); continue }
                     busy = true
                     error = ""
                     try {
@@ -271,6 +291,8 @@ fun ConnectToParentScreen(
                                 is AckOutcome.PermanentFailure -> {
                                     if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
                                         error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                        onAlreadyConnected()
+                                        return@LaunchedEffect
                                     }
                                 }
                             }
@@ -284,7 +306,7 @@ fun ConnectToParentScreen(
                     } finally {
                         busy = false
                     }
-                    return@LaunchedEffect
+                    delay(1000)
                 }
                 is com.parentalcontrol.child.network.QrWaitOutcome.Waiting -> {
                     // Long-poll returned after 25s without scan; continue bounded wait
@@ -295,8 +317,10 @@ fun ConnectToParentScreen(
             }
         }
         // Coordinate QR expiry with listener: rotate to a fresh QR claim token if still unpaired
-        if (!busy && !showConfirmDialog && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
-            qrClaimToken = "${UUID.randomUUID()}${UUID.randomUUID()}".replace("-", "")
+        if (!claimWasReady && !busy && !showConfirmDialog && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            qrClaimToken = storage.rotateQrClaimToken()
+        } else if (claimWasReady && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            error = "Connection confirmation is unavailable. Check the connection and retry."
         }
     }
 
@@ -507,7 +531,10 @@ fun ConnectToParentScreen(
 
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (message.isNotBlank()) Text(message, fontSize = 13.sp, color = Color(0xFF475569))
-        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+        if (error.isNotBlank()) {
+            Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+            TextButton(onClick = { error = ""; qrWaitRetry++ }, enabled = !busy) { Text("Retry connection") }
+        }
     }
 
     if (showAcquireHelp) {

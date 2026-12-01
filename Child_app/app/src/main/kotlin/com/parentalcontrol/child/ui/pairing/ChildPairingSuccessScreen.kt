@@ -114,7 +114,7 @@ fun InitialSetupScreen(
             passed = false
             return@LaunchedEffect
         }
-        if (allowUnauthenticatedRecognized && !storage.isPaired()) {
+        if (allowUnauthenticatedRecognized) {
             if (retry == 0) {
                 // Splash already classified this device as Connected without local credentials.
                 // Render the unauthenticated Permission Check state directly without a duplicate network call.
@@ -130,9 +130,13 @@ fun InitialSetupScreen(
                     passed = false
                 }
                 is ChildStartupClassification.NewDevice,
-                is ChildStartupClassification.UnboundDevice,
-                is ChildStartupClassification.IncompleteEnrollment -> {
+                is ChildStartupClassification.UnboundDevice -> {
                     onRevoked("Device association was removed or reset.")
+                }
+                is ChildStartupClassification.IncompleteEnrollment -> {
+                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
+                    errorMessage = "Device enrollment is incomplete. Please retry the connection check."
+                    passed = false
                 }
                 is ChildStartupClassification.ParentInactive -> {
                     onStageChanged(SetupStage.TEMPORARY_FAILURE)

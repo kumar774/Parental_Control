@@ -849,7 +849,7 @@ class FastifyRestClient(
             val response = executeGet("/api/v1/devices", accessToken)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val array = json.optJSONArray("devices") ?: org.json.JSONArray()
+                val array = json.getJSONArray("devices")
                 val list = mutableListOf<DeviceDto>()
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)

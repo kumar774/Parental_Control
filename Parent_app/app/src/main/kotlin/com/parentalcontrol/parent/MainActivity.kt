@@ -431,8 +431,17 @@ fun ParentAppMainContent(
         if (resumeParentSetupAfterSignIn) {
             resumeParentSetupAfterSignIn = false
             allowAutoResumeOnboarding = false
-            navManager.navigateTo(AppScreen.CHOOSE_DEVICE_TYPE)
-            navManager.navigateTo(AppScreen.PARENT_CONSENT)
+            val sessionToken = FastifyRestClient.shared.accessToken
+            scope.launch {
+                val devices = FastifyRestClient.shared.getDevices().getOrNull()
+                if (devices != null && devices.isEmpty() &&
+                    isSessionAuthenticated && currentScreen == AppScreen.MAIN_SHELL &&
+                    sessionToken == FastifyRestClient.shared.accessToken
+                ) {
+                    navManager.navigateTo(AppScreen.CHOOSE_DEVICE_TYPE)
+                    navManager.navigateTo(AppScreen.PARENT_CONSENT)
+                }
+            }
         }
     }
 
@@ -478,7 +487,16 @@ fun ParentAppMainContent(
                     isSessionAuthenticated = true
                     navManager.hasAuthenticatedSession = true
                     sessionRestorationManager.markSessionVerified()
-                    navManager.restoreState(hasValidAuthSession = true)
+                    if (currentScreen in setOf(AppScreen.CHOOSE_DEVICE_TYPE, AppScreen.PARENT_CONSENT, AppScreen.DEVICE_PAIRING, AppScreen.QR_SCANNER)) {
+                        val devices = FastifyRestClient.shared.getDevices().getOrNull()
+                        if (devices == null || devices.isNotEmpty()) {
+                            navManager.navigateToAuthenticatedRoot()
+                        } else {
+                            navManager.restoreState(hasValidAuthSession = true)
+                        }
+                    } else {
+                        navManager.restoreState(hasValidAuthSession = true)
+                    }
                     isVerifyingRestoration = false
                 }
                 SessionVerificationResult.UnverifiedEmail -> {
@@ -804,7 +822,14 @@ fun ParentAppMainContent(
                                             isSessionAuthenticated = true
                                             navManager.hasAuthenticatedSession = true
                                             sessionRestorationManager.markSessionVerified()
-                                            navManager.navigateTo(restoredTargetScreen!!)
+                                            val target = restoredTargetScreen!!
+                                            if (target in setOf(AppScreen.CHOOSE_DEVICE_TYPE, AppScreen.PARENT_CONSENT, AppScreen.DEVICE_PAIRING, AppScreen.QR_SCANNER)) {
+                                                val devices = FastifyRestClient.shared.getDevices().getOrNull()
+                                                if (devices == null || devices.isNotEmpty()) navManager.navigateToAuthenticatedRoot()
+                                                else navManager.navigateTo(target)
+                                            } else {
+                                                navManager.navigateTo(target)
+                                            }
                                         } else {
                                             proceedToMainDashboard()
                                         }

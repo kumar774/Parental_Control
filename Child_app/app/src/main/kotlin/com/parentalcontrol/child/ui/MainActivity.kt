@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
                 var startupNetworkFailure by rememberSaveable { mutableStateOf(false) }
                 var recognizedWithoutCredentials by rememberSaveable { mutableStateOf(false) }
                 var parentInactive by rememberSaveable { mutableStateOf(false) }
+                var resumeIncompleteEnrollment by remember { mutableStateOf(false) }
                 var step by rememberSaveable { mutableIntStateOf(if (storage.hasConsent) 2 else 0) }
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
                 var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
@@ -47,6 +48,15 @@ class MainActivity : ComponentActivity() {
                 var ackTransientMessage by remember { mutableStateOf<String?>(null) }
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
                 val client = remember { com.parentalcontrol.child.network.ChildRestClient.instance }
+
+                fun recheckAssociation() {
+                    pendingAck = false
+                    paired = false
+                    recognizedWithoutCredentials = false
+                    parentInactive = false
+                    startupAttempt++
+                    splash = true
+                }
 
                 LaunchedEffect(Unit) {
                     PairAckRetryManager.ackCompletionFlow.collect { completion ->
@@ -59,10 +69,7 @@ class MainActivity : ComponentActivity() {
                                 ackTransientMessage = null
                             }
                             is AckRetryResult.TerminalFailure -> {
-                                pendingAck = false
-                                paired = false
-                                setupStage = SetupStage.NOT_STARTED
-                                step = if (storage.hasConsent) 2 else 0
+                                recheckAssociation()
                             }
                             is AckRetryResult.TransientPending -> {
                                 ackTransientMessage = completion.result.message
@@ -75,6 +82,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(startupAttempt) {
                     if (splash) {
                         startupNetworkFailure = false
+                        resumeIncompleteEnrollment = false
                         recognizedWithoutCredentials = false
                         parentInactive = false
                         if (storage.getPendingPairAck() != null) {
@@ -95,11 +103,8 @@ class MainActivity : ComponentActivity() {
                                     ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
                                 }
                                 is AckRetryResult.TerminalFailure -> {
-                                    storage.clearPairingSession()
-                                    storage.setupStage = SetupStage.NOT_STARTED
-                                    paired = false
-                                    setupStage = SetupStage.NOT_STARTED
-                                    step = if (storage.hasConsent) 2 else 0
+                                    recheckAssociation()
+                                    return@LaunchedEffect
                                 }
                             }
                         } else if (storage.isPairingFinalized()) {
@@ -115,11 +120,10 @@ class MainActivity : ComponentActivity() {
                                         startupNetworkFailure = true
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.AssociationUnbound -> {
+                                        // Verify current hardware association before allowing fresh enrollment.
                                         storage.clearPairingSession()
-                                        storage.setupStage = SetupStage.NOT_STARTED
-                                        setupStage = SetupStage.NOT_STARTED
-                                        paired = false
-                                        step = if (storage.hasConsent) 2 else 0
+                                        recheckAssociation()
+                                        return@LaunchedEffect
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.ParentInactive -> {
                                         parentInactive = true
@@ -138,13 +142,18 @@ class MainActivity : ComponentActivity() {
                                                 paired = false
                                             }
                                             is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
-                                            is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice,
-                                            is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice -> {
                                                 storage.clearPairingSession()
                                                 storage.setupStage = SetupStage.NOT_STARTED
                                                 setupStage = SetupStage.NOT_STARTED
                                                 paired = false
                                                 step = if (storage.hasConsent) 2 else 0
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                                resumeIncompleteEnrollment = true
+                                                paired = false
+                                                setupStage = SetupStage.NOT_STARTED
+                                                step = if (storage.hasConsent) 2 else 1
                                             }
                                             is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
                                             is com.parentalcontrol.child.network.ChildStartupClassification.InvalidResponse -> {
@@ -171,6 +180,7 @@ class MainActivity : ComponentActivity() {
                                     step = if (storage.hasConsent) 2 else 0
                                 }
                                 is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                    resumeIncompleteEnrollment = true
                                     step = if (storage.hasConsent) 2 else 1
                                 }
                                 is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
@@ -215,10 +225,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                     is AckRetryResult.TerminalFailure -> {
                                         ackTransientMessage = null
-                                        paired = false
-                                        setupStage = SetupStage.NOT_STARTED
-                                        pendingAck = false
-                                        step = if (storage.hasConsent) 2 else 0
+                                        recheckAssociation()
                                         return@LaunchedEffect
                                     }
                                     is AckRetryResult.TransientPending -> {
@@ -248,8 +255,7 @@ class MainActivity : ComponentActivity() {
                         allowUnauthenticatedRecognized = true,
                         onStageChanged = { newStage -> setupStage = newStage },
                         onRevoked = {
-                            recognizedWithoutCredentials = false
-                            step = if (storage.hasConsent) 2 else 0
+                            recheckAssociation()
                         }
                     )
                     paired && setupStage != SetupStage.NOT_STARTED -> {
@@ -268,9 +274,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onRevoked = {
                                 storage.clearPairingSession()
-                                paired = false
-                                setupStage = SetupStage.NOT_STARTED
-                                step = if (storage.hasConsent) 2 else 0
+                                recheckAssociation()
                             }
                         )
                     }
@@ -279,6 +283,7 @@ class MainActivity : ComponentActivity() {
                         setupStage = SetupStage.STARTED
                     }
                     step == 2 && storage.hasConsent -> ConnectToParentScreen(
+                        resumeIncompleteEnrollment = resumeIncompleteEnrollment,
                         onNavigateBack = { step = 1 },
                         onCredentialsStored = {
                             ackTransientMessage = null
@@ -289,9 +294,7 @@ class MainActivity : ComponentActivity() {
                             setupStage = storage.setupStage
                         },
                         onAlreadyConnected = {
-                            recognizedWithoutCredentials = true
-                            setupStage = SetupStage.STARTED
-                            paired = false
+                            recheckAssociation()
                         }
                     )
                     step == 1 -> {

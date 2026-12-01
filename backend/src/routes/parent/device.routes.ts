@@ -169,7 +169,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
 
         const onPaired = (data: { deviceId: string; childName?: string }) => {
           if (timer) clearTimeout(timer);
-          request.raw.removeListener('close', onClose);
+          reply.raw.removeListener('close', onClose);
           const name = data.childName || 'Child Device';
           resolve({
             status: 'paired',
@@ -182,15 +182,16 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         const onClose = () => {
           if (timer) clearTimeout(timer);
           pairingEventBus.removeListener(eventName, onPaired);
+          resolve({ status: 'waiting' });
         };
 
         const eventName = `paired:${sessionId}`;
         pairingEventBus.once(eventName, onPaired);
-        request.raw.once('close', onClose);
+        reply.raw.once('close', onClose);
 
         timer = setTimeout(() => {
           pairingEventBus.removeListener(eventName, onPaired);
-          request.raw.removeListener('close', onClose);
+          reply.raw.removeListener('close', onClose);
           resolve({
             status: 'waiting',
           });
@@ -411,10 +412,11 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     const { deviceId } = request.params as { deviceId: string };
     const parent = request.parentUser!;
 
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
+      const respond = <T>(statusCode: number, body: T) => ({ statusCode, body });
       const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
         .where(and(eq(parentUsers.id, parent.id), eq(parentUsers.status, 'active'))).for('update').limit(1);
-      if (!activeParent) return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Guardian account is inactive' });
+      if (!activeParent) return respond(403, { statusCode: 403, error: 'Forbidden', message: 'Guardian account is inactive' });
       const [deviceSnapshot] = await tx
         .select({ id: childDevices.id, parentId: childDevices.parentId })
         .from(childDevices)
@@ -422,7 +424,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         .limit(1);
 
       if (!deviceSnapshot) {
-        return reply.status(404).send({
+        return respond(404, {
           statusCode: 404,
           error: 'Not Found',
           message: 'Device not found',
@@ -430,7 +432,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       }
 
       if (deviceSnapshot.parentId !== parent.id) {
-        return reply.status(403).send({
+        return respond(403, {
           statusCode: 403,
           error: 'Forbidden',
           message: 'Access denied: you do not own this device',
@@ -444,10 +446,10 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       const [device] = await tx.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
         .from(childDevices).where(eq(childDevices.id, deviceSnapshot.id)).for('update').limit(1);
       if (!device || device.parentId !== parent.id) {
-        return reply.status(409).send({ statusCode: 409, error: 'Conflict', message: 'Device association changed during removal.' });
+        return respond(409, { statusCode: 409, error: 'Conflict', message: 'Device association changed during removal.' });
       }
       if (device.isUnpaired) {
-        return reply.status(200).send({ statusCode: 200, status: 'unpaired', message: 'Device already removed', deviceId: device.id });
+        return respond(200, { statusCode: 200, status: 'unpaired', message: 'Device already removed', deviceId: device.id });
       }
 
       // 1. Revoke all active credentials for device (preserving historical revocation reasons)
@@ -472,7 +474,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       // 3. Clear active unfinished pairing sessions (preserve historical paired sessions)
       await tx
         .update(pairingSessions)
-        .set({ status: 'canceled' })
+        .set({ status: 'canceled', qrClaimHash: null })
         .where(
           and(
             eq(pairingSessions.childDeviceId, device.id),
@@ -480,13 +482,14 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
           )
         );
 
-      return reply.status(200).send({
+      return respond(200, {
         statusCode: 200,
         status: 'unpaired',
         message: 'Device removed and credentials revoked successfully',
         deviceId: device.id,
       });
     });
+    return reply.status(result.statusCode).send(result.body);
   };
 
   app.delete('/:deviceId', { preHandler: [requireParentAuth] }, removeDeviceHandler);

@@ -1744,6 +1744,23 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     });
     assert.equal(resNoCsrf.statusCode, 403);
 
+    // Audit persistence failure must not leave a successfully revoked association.
+    setControlAuditOverrideForTest(async () => { throw new Error('Simulated revoke audit failure'); });
+    try {
+      const failed = await readyApp!.inject({
+        method: 'POST', url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+        headers: { cookie: `admin_session=${sessionToken}`, 'x-csrf-token': csrfToken },
+        payload: { expectedParentId: parentId, reason: 'Audit rollback test' },
+      });
+      assert.equal(failed.statusCode, 500);
+      const [device] = await db.select().from(childDevices).where(eq(childDevices.id, targetDeviceId));
+      const [token] = await db.select().from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, targetDeviceId));
+      assert.equal(device?.isUnpaired, false);
+      assert.equal(token?.isRevoked, false);
+    } finally {
+      setControlAuditOverrideForTest(null);
+    }
+
     // Revokes target device with valid CSRF
     const resOk = await readyApp!.inject({
       method: 'POST',
@@ -1756,6 +1773,8 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     });
     assert.equal(resOk.statusCode, 200);
     assert.equal(resOk.json().status, 'unpaired');
+    const auditRows = await db.select().from(adminControlAuditLogs).where(eq(adminControlAuditLogs.targetId, targetDeviceId));
+    assert.ok(auditRows.some(row => row.action === 'child_association_revoked'), 'Committed revocation must have a mandatory audit record');
 
     // Second call returns 409 Conflict
     const resAgain = await readyApp!.inject({

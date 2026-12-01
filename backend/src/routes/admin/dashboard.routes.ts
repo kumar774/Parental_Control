@@ -888,6 +888,7 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
   });
 
   const revokeDeviceBodySchema = z.object({
+    expectedParentId: z.string().uuid().optional(),
     reason: z.string().trim().min(3).max(500).optional(),
   });
 
@@ -939,9 +940,10 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
     try {
       let notFound = false;
       let alreadyUnpaired = false;
+      let associationChanged = false;
 
       const [deviceSnapshot] = await db
-        .select({ id: childDevices.id })
+        .select({ id: childDevices.id, parentId: childDevices.parentId, bindingCompletedAt: childDevices.bindingCompletedAt })
         .from(childDevices)
         .where(eq(childDevices.id, deviceId))
         .limit(1);
@@ -954,7 +956,12 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         });
       }
 
+      if (bodyParsed.data.expectedParentId && bodyParsed.data.expectedParentId !== deviceSnapshot.parentId) {
+        return reply.status(409).send({ statusCode: 409, message: 'Device association changed; refresh before revoking' });
+      }
       await db.transaction(async (tx) => {
+        await tx.select({ id: parentUsers.id }).from(parentUsers)
+          .where(eq(parentUsers.id, deviceSnapshot.parentId)).for('update').limit(1);
         // Pairing and retirement lock sessions before device rows; keep the same order here.
         await tx
           .select({ id: pairingSessions.id })
@@ -964,7 +971,7 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           .for('update');
 
         const [lockedDevice] = await tx
-          .select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
+          .select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired, bindingCompletedAt: childDevices.bindingCompletedAt })
           .from(childDevices)
           .where(eq(childDevices.id, deviceSnapshot.id))
           .for('update')
@@ -972,6 +979,11 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
 
         if (!lockedDevice) {
           notFound = true;
+          return;
+        }
+        if (lockedDevice.parentId !== deviceSnapshot.parentId ||
+            lockedDevice.bindingCompletedAt?.getTime() !== deviceSnapshot.bindingCompletedAt?.getTime()) {
+          associationChanged = true;
           return;
         }
         if (lockedDevice.isUnpaired) {
@@ -1026,6 +1038,9 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           error: 'Not Found',
           message: 'Device not found',
         });
+      }
+      if (associationChanged) {
+        return reply.status(409).send({ statusCode: 409, message: 'Device association changed; refresh before revoking' });
       }
       if (alreadyUnpaired) {
         return reply.status(409).send({

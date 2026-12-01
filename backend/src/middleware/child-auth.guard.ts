@@ -102,7 +102,7 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
     )
     .limit(1);
 
-  if (!tokenRecord) {
+  if (!tokenRecord || tokenRecord.parentId !== device.parentId || decoded.parentId !== device.parentId) {
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',

@@ -88,21 +88,22 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
 
       const onBound = (data: { sessionId: string; deviceId: string }) => {
         if (timer) clearTimeout(timer);
-        request.raw.removeListener('close', onClose);
+        reply.raw.removeListener('close', onClose);
         resolve({ status: 'ready', sessionId: data.sessionId });
       };
 
       const onClose = () => {
         if (timer) clearTimeout(timer);
         pairingEventBus.removeListener(eventName, onBound);
+        resolve({ status: 'waiting' });
       };
 
       pairingEventBus.once(eventName, onBound);
-      request.raw.once('close', onClose);
+      reply.raw.once('close', onClose);
 
       timer = setTimeout(() => {
         pairingEventBus.removeListener(eventName, onBound);
-        request.raw.removeListener('close', onClose);
+        reply.raw.removeListener('close', onClose);
         resolve({ status: 'waiting' });
       }, 25000);
     });
@@ -134,6 +135,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     cdkey: z.string().optional(),
     IsGuardUserActive: z.boolean().optional(),
     isGuardUserActive: z.boolean().optional(),
+    operationToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   });
 
   const handleChildActive = async (request: any, reply: any) => {
@@ -154,6 +156,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       model: b.Model || b.model,
       mac: b.MAC || b.mac,
       isGuardUserActive: b.IsGuardUserActive ?? b.isGuardUserActive ?? true,
+      operationToken: b.operationToken,
     });
   };
 
@@ -217,6 +220,9 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     const body = z.object({sessionId:z.string().uuid()}).safeParse(request.body);
     if (!body.success) return reply.code(400).send({message:'Invalid session'});
     const device = request.childDevice!;
+    if (request.childTokenRecord?.pairingSessionId !== body.data.sessionId) {
+      return reply.code(409).send({ code: 'ENROLLMENT_STALE_SESSION', message: 'Credentials do not authorize this enrollment session' });
+    }
     return ackChildWithDeviceAuth(device.id, device.parentId, body.data.sessionId);
   });
 
@@ -316,12 +322,19 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             tokenRecord.revokedAt &&
             Date.now() - new Date(tokenRecord.revokedAt).getTime() < 1500;
 
-          if (!isRecentRotation) {
-            // genuine replay attack or expired token presented: revoke all active tokens for device
-            await tx
-              .update(childDeviceTokens)
+          if (!isRecentRotation && tokenRecord.revocationReason === 'rotated' && tokenRecord.pairingSessionId) {
+            // A genuine replay can revoke only live credentials in its own enrollment generation.
+            await tx.update(childDeviceTokens)
               .set({ isRevoked: true, revokedAt: new Date(), revocationReason: 'replay_detected' })
-              .where(eq(childDeviceTokens.deviceId, tokenRecord.deviceId));
+              .where(and(eq(childDeviceTokens.deviceId, tokenRecord.deviceId),
+                eq(childDeviceTokens.parentId, tokenRecord.parentId),
+                eq(childDeviceTokens.pairingSessionId, tokenRecord.pairingSessionId),
+                eq(childDeviceTokens.isRevoked, false)));
+          } else if (!tokenRecord.isRevoked) {
+            // Expiration is not evidence of an attack on other credentials.
+            await tx.update(childDeviceTokens)
+              .set({ isRevoked: true, revokedAt: new Date(), revocationReason: 'expired' })
+              .where(and(eq(childDeviceTokens.id, tokenRecord.id), eq(childDeviceTokens.isRevoked, false)));
           }
 
           return {
@@ -479,10 +492,12 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
 
     const parsed = childUnpairSchema.safeParse(request.body || {});
-    const bodyRefreshToken = parsed.success ? parsed.data.refreshToken : undefined;
+    if (!parsed.success) return reply.status(400).send({ statusCode: 400, message: 'Invalid unpair payload' });
+    const bodyRefreshToken = parsed.data.refreshToken;
     const authHeader = request.headers.authorization;
 
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
+      const respond = <T>(statusCode: number, body: T) => ({ statusCode, body });
       let targetDeviceId: string | null = null;
       let candidateTokenId: string | null = null;
       let candidateParentId: string | null = null;
@@ -540,12 +555,16 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       }
 
       if (!targetDeviceId) {
-        return reply.status(401).send({
+        return respond(401, {
           statusCode: 401,
           error: 'Unauthorized',
           message: 'Authentication required to unpair device (valid access token or refresh token required)',
         });
       }
+
+      // Use the same parent -> session -> device -> credential lock order as enrollment.
+      await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(eq(parentUsers.id, candidateParentId!)).for('update').limit(1);
 
       // Pairing ACK and retirement lock session rows before the device row.
       await tx.select({ id: pairingSessions.id }).from(pairingSessions)
@@ -560,7 +579,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         .limit(1);
 
       if (!device) {
-        return reply.status(404).send({
+        return respond(404, {
           statusCode: 404,
           error: 'Not Found',
           message: 'Child device not found',
@@ -570,16 +589,16 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       const [tokenRecord] = await tx.select().from(childDeviceTokens)
         .where(and(eq(childDeviceTokens.id, candidateTokenId!), eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.parentId, candidateParentId!)))
         .for('update').limit(1);
-      if (!tokenRecord) {
-        return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Authentication required to unpair device' });
+      if (!tokenRecord || device.parentId !== candidateParentId || (candidateWasRefresh && tokenRecord.expiresAt.getTime() <= Date.now())) {
+        return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Authentication required to unpair device' });
       }
 
       // Idempotent: if device already unpaired, return explicit unpair status
       if (device.isUnpaired) {
         if (!candidateWasRefresh || !tokenRecord.isRevoked || tokenRecord.revocationReason !== 'child_unpair') {
-          return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Device association was removed by its parent' });
+          return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Device association was removed by its parent' });
         }
-        return reply.status(200).send({
+        return respond(200, {
           statusCode: 200,
           status: 'unpaired',
           message: 'Device already unpaired',
@@ -587,7 +606,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         });
       }
       if (tokenRecord.isRevoked) {
-        return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', message: 'Device credentials have been revoked' });
+        return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Device credentials have been revoked' });
       }
 
       // 1. Revoke all active credentials for device (preserving historical revocation reasons)
@@ -611,7 +630,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       // 3. Clear any active unfinished pairing sessions (preserve historical paired sessions)
       await tx
         .update(pairingSessions)
-        .set({ status: 'canceled' })
+        .set({ status: 'canceled', qrClaimHash: null })
         .where(
           and(
             eq(pairingSessions.childDeviceId, device.id),
@@ -619,12 +638,13 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
           )
         );
 
-      return reply.status(200).send({
+      return respond(200, {
         statusCode: 200,
         status: 'unpaired',
         message: 'Device unpaired and credentials revoked successfully',
         deviceId: device.id,
       });
     });
+    return reply.status(result.statusCode).send(result.body);
   });
 };

@@ -327,6 +327,14 @@ class ChildRestClientTest {
         assertEquals(12L, rl.retryAfterSeconds)
 
         // Generic authorization failures remain ambiguous; only the explicit revocation code is terminal.
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(404, "{}") }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
+        assertTrue(storage.isPaired())
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(200, "{}") }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
+        assertTrue(storage.isPaired())
+
         client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(503, "{}") }
         assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
         assertTrue(storage.isPaired()) // MUST NOT erase pairing on transient error!

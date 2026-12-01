@@ -336,6 +336,12 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
   it('5. Concurrency on Pairing with Row Locking allows exactly ONE clean device row', async () => {
     const sn = `SN-CONCUR-${Date.now()}`;
 
+    const approved = await app.inject({
+      method: 'GET', url: '/api/v1/devices/guards/bind-code',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(approved.statusCode, 200, approved.body);
+
     // Child presents code + SN
     await app.inject({
       method: 'POST',
@@ -632,6 +638,19 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
         .where(eq(childDevices.id, initialPair.deviceId));
       assert.equal(unpairedDevice?.isUnpaired, true);
 
+      // A permanent code alone does not start another enrollment.
+      const unauthorizedReEnroll = await app.inject({
+        method: 'POST', url: '/api/v1/child/systems/active',
+        payload: { SN: sn, Cdkey: foreignCode },
+      });
+      assert.equal(unauthorizedReEnroll.statusCode, 409);
+      assert.equal(JSON.parse(unauthorizedReEnroll.body).code, 'ENROLLMENT_UNAVAILABLE');
+      const foreignApproval = await app.inject({
+        method: 'GET', url: '/api/v1/devices/guards/bind-code',
+        headers: { authorization: `Bearer ${foreignParentToken}` },
+      });
+      assert.equal(foreignApproval.statusCode, 200, foreignApproval.body);
+
       // 4. Foreign family enrolls unbound device -> succeeds with fresh session and isolated profile
       const foreignEnrollRes = await app.inject({
         method: 'POST',
@@ -801,6 +820,12 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(revokeRes.statusCode, 200);
 
+    const newApproval = await app.inject({
+      method: 'GET', url: '/api/v1/devices/guards/bind-code',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(newApproval.statusCode, 200, newApproval.body);
+
     // Re-enroll using permanent binding code on /systems/active
     const reEnrollRes = await app.inject({
       method: 'POST',
@@ -813,6 +838,12 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(reEnrollJson.data.childDeviceId, initialPair.deviceId, 'Must reuse the exact same child device row');
     assert.ok(reEnrollJson.data.token, 'Must issue fresh access token');
     assert.ok(reEnrollJson.data.refreshToken, 'Must issue fresh refresh token');
+    const staleRefresh = await app.inject({ method: 'POST', url: '/api/v1/child/refresh-token',
+      payload: { refreshToken: initialPair.refreshToken, deviceId: initialPair.deviceId } });
+    assert.equal(staleRefresh.statusCode, 401);
+    const [currentToken] = await conn.db.select().from(childDeviceTokens)
+      .where(and(eq(childDeviceTokens.deviceId, initialPair.deviceId), eq(childDeviceTokens.isRevoked, false)));
+    assert.ok(currentToken, 'Old association refresh must not revoke the newly enrolled device credential');
 
     // Confirm database row count remains exactly 1 (zero duplicate rows)
     const [deviceCount] = await conn.db
@@ -1038,6 +1069,12 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       });
       assert.equal(unbindRes.statusCode, 200);
 
+      const approvalB = await app.inject({
+        method: 'GET', url: '/api/v1/devices/guards/bind-code',
+        headers: { authorization: `Bearer ${parentBAccessToken}` },
+      });
+      assert.equal(approvalB.statusCode, 200, approvalB.body);
+
       // 4. Enroll same device under Parent B via permanent binding code
       const activateResB = await app.inject({
         method: 'POST',
@@ -1130,6 +1167,36 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     }
   });
 
+  it('18a. Manual enrollment requires current Parent authorization and retries preserve the same credentials', async () => {
+    const sn = 'SN-MANUAL-RETRY-' + crypto.randomUUID();
+    const operationToken = crypto.randomBytes(32).toString('hex');
+    const payload = { SN: sn, Cdkey: parentBindingCode, operationToken };
+    const denied = await app.inject({ method: 'POST', url: '/api/v1/child/systems/active', payload });
+    assert.equal(denied.statusCode, 409);
+    assert.equal(JSON.parse(denied.body).code, 'ENROLLMENT_UNAVAILABLE');
+    const approval = await app.inject({
+      method: 'GET', url: '/api/v1/devices/guards/bind-code',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(approval.statusCode, 200, approval.body);
+    const first = await app.inject({ method: 'POST', url: '/api/v1/child/systems/active', payload });
+    assert.equal(first.statusCode, 200, first.body);
+    const data = JSON.parse(first.body).data;
+    const wrong = await app.inject({ method: 'POST', url: '/api/v1/child/systems/active',
+      payload: { ...payload, operationToken: crypto.randomBytes(32).toString('hex') } });
+    assert.equal(wrong.statusCode, 409);
+    const retry = await app.inject({ method: 'POST', url: '/api/v1/child/systems/active', payload });
+    assert.equal(retry.statusCode, 200, retry.body);
+    assert.equal(JSON.parse(retry.body).data.refreshToken, data.refreshToken);
+    assert.equal(JSON.parse(retry.body).data.token, data.token);
+    const [count] = await conn.db.select({ count: sql<number>`count(*)::int` })
+      .from(childDeviceTokens).where(eq(childDeviceTokens.pairingSessionId, data.sessionId));
+    assert.equal(count?.count, 1);
+    const ack = await app.inject({ method: 'POST', url: '/api/v1/child/setup/ack',
+      headers: { authorization: `Bearer ${data.token}` }, payload: { sessionId: data.sessionId } });
+    assert.equal(ack.statusCode, 200, ack.body);
+  });
+
   it('19. QR Pairing end-to-end with DB-persisted qrClaimHash, connected & unbound state classification, and post-ACK claim rejection', async () => {
     const sn = `SN-QR-FLOW-${Date.now()}`;
     const claimToken = `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
@@ -1180,6 +1247,17 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(claimData.childDeviceId, bindData.deviceId);
     assert.ok(claimData.token);
     assert.ok(claimData.refreshToken);
+
+    // A lost response can be retried using the same authorized capability before ACK.
+    const retryClaim = await app.inject({
+      method: 'POST', url: '/api/v1/child/qr-claim', payload: { sn, claimToken },
+    });
+    assert.equal(retryClaim.statusCode, 200, retryClaim.body);
+    assert.equal(JSON.parse(retryClaim.body).data.refreshToken, claimData.refreshToken);
+    assert.equal(JSON.parse(retryClaim.body).data.token, claimData.token);
+    const [deliveryCount] = await conn.db.select({ count: sql<number>`count(*)::int` })
+      .from(childDeviceTokens).where(eq(childDeviceTokens.pairingSessionId, claimData.sessionId));
+    assert.equal(deliveryCount?.count, 1, 'QR retries must not create additional credential rows');
 
     // 5. Child completes ACK (which clears qrClaimHash)
     const ackRes = await app.inject({

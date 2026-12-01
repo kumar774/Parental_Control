@@ -1,18 +1,11 @@
-# Current Status & Task Ledger
+# Current status and verification ledger
 
-Last updated: 2026-12-01 (Asia/Kolkata)
-Current Branch: `feat/onboarding-auth-pairing`
-Baseline Commit: `73328c76e6a126f46bf2d8c6e58112c63fb83241`
+Baseline: `62d061c834bfc9d488bf5923028eaa926ae45310` — PR #11, feat/onboarding-auth-pairing.
 
----
+The baseline remote run 46598477158 passed 169 unit and 22 database safety tests, and 196/197 real PostgreSQL tests. Test 10b failed on immediate post-unbind state (HTTP 200 before transaction commit). Android and Admin CI passed.
 
-## 1. Verification Status
+This correction addresses the transaction response boundary, association navigation, QR and manual enrollment delivery, stale refresh-token handling, Admin revocation UI/audit and Parent dashboard priority. No new tables, recovery screens, recovery APIs or generic startup polling. Existing permanent binding code and approved screen layout preserved.
 
-| Component / Area | Status | Notes |
-|---|---|---|
-| **Backend Typecheck & Unit/Mock Suite** | **PASS** | `tsc --noEmit`: 0 errors; `npm test`: **169/169 PASS** + **22/22** safety preflight PASS |
-| **Admin Panel Typecheck, Tests & Build** | **PASS** | `tsc --noEmit`: 0 errors; `npm test`: **41/41 PASS**; `vite build`: PASS |
-| **Child App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `assembleDebug`: **BUILD SUCCESSFUL** |
-| **Parent App Build & Unit Tests** | **PASS** | `testDebugUnitTest` & `assembleDebug`: **BUILD SUCCESSFUL** |
-| **Real PostgreSQL CI Suite (`test:real-pg`)** | **PENDING CI** | Migration runner `0000..0021` (22/22) applied cleanly on `auth001_local_disposable_test`; Test 11 updated to `state: 'connected'`. Full 13-suite run executes in GitHub Actions on push (local PG `parental_admin` superuser role hits `0001` grant check when re-invoked per suite). |
-| **Physical Device APKs & Install** | **PASS** | Both `com.parentalcontrol.child.debug` & `com.parentalcontrol.parent.debug` built, installed, and launched on `100.80.27.76:5555` |
+**Verification: PENDING CI.** Regression tests were added/updated, not executed locally in this GitHub-only environment. Do not mark the branch ready to merge until the exact commit passes CI and actual physical QR/manual pairing, Clear Data, reinstall, unbind and Admin revoke are demonstrated.
+
+**Known blocker:** Android recognition is not authentication. If all trusted credentials disappear, the existing Permission Check Page may be displayed, but protected backend functions cannot be authenticated without trusted proof. Owner rejects recovery codes, Parent recovery actions and new recovery mechanisms. Do not bypass authentication or claim full recovery.

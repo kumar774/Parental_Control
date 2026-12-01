@@ -232,7 +232,8 @@ class ChildRestClient(
         cdkey: String,
         sn: String,
         brand: String = Build.BRAND,
-        model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        operationToken: String? = null
     ): PairResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("SN", sn)
@@ -241,6 +242,7 @@ class ChildRestClient(
             put("Model", model)
             put("MAC", "")
             put("IsGuardUserActive", true)
+            if (!operationToken.isNullOrBlank()) put("operationToken", operationToken)
         }
         val res = executeRequest("/api/v1/child/systems/active", "POST", body.toString())
         if (res.code in 200..299) {
@@ -260,7 +262,8 @@ class ChildRestClient(
         } else {
             PairResult(
                 success = false,
-                message = try { JSONObject(res.body).optString("message", "Activation failed") } catch (_: Exception) { "Activation failed (HTTP ${res.code})" }
+                message = try { JSONObject(res.body).optString("message", "Activation failed") } catch (_: Exception) { "Activation failed (HTTP ${res.code})" },
+                alreadyConnected = res.code == 409 && res.backendCode() in setOf("DEVICE_ALREADY_ENROLLED", "DEVICE_ALREADY_BOUND")
             )
         }
     }
@@ -441,10 +444,10 @@ class ChildRestClient(
                     ) {
                         AssociationCheckOutcome.Associated
                     } else {
-                        AssociationCheckOutcome.AssociationUnbound(200, "Device association is no longer valid.")
+                        AssociationCheckOutcome.TransientError(200, "Unexpected association verification response.")
                     }
                 }
-                response.code == 404 || code in setOf("ASSOCIATION_REVOKED", "INVALID_DEVICE") -> {
+                response.code in setOf(401, 403, 404) && code == "ASSOCIATION_REVOKED" -> {
                     AssociationCheckOutcome.AssociationUnbound(
                         response.code,
                         "Device pairing was revoked or removed."
@@ -460,6 +463,7 @@ class ChildRestClient(
                     "CHILD_TOKEN_REVOKED",
                     "CHILD_TOKEN_EXPIRED",
                     "INVALID_CHILD_TOKEN",
+                    "INVALID_DEVICE",
                     "REFRESH_TOKEN_REVOKED",
                     "REFRESH_TOKEN_INVALID"
                 ) -> {

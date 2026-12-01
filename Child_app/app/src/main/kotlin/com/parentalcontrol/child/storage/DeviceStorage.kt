@@ -145,7 +145,20 @@ class DeviceStorage internal constructor(
             .putBoolean("confirmed", value.confirmed).commit())
     }
 
-    private fun SharedPreferences.Editor.removeEnrollment() = remove("requestId")
+    // Persist only the temporary enrollment capability in encrypted preferences.
+    // It is removed atomically when credentials are stored or enrollment is canceled.
+    @Synchronized
+    fun getOrCreateQrClaimToken(): String =
+        prefs.getString("qr_claim_token", null) ?: rotateQrClaimToken()
+
+    @Synchronized
+    fun rotateQrClaimToken(): String {
+        val token = (java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID().toString()).replace("-", "")
+        check(prefs.edit().putString("qr_claim_token", token).commit())
+        return token
+    }
+
+    private fun SharedPreferences.Editor.removeEnrollment() = remove("requestId").remove("qr_claim_token")
         .remove("code").remove("sid").remove("poll").remove("expiry").remove("qr")
         .remove("email").remove("confirmed")
 
