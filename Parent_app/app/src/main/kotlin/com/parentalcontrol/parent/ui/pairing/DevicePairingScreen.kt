@@ -131,6 +131,7 @@ import com.parentalcontrol.core.designsystem.theme.TextSecondary
 import com.parentalcontrol.core.designsystem.theme.liquidGlassCard
 import com.parentalcontrol.core.network.rest.FastifyRestClient
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
@@ -423,15 +424,32 @@ fun DevicePairingScreen(
 
     LaunchedEffect(session, status, pairingConsumed) {
         val currentSession = session ?: return@LaunchedEffect
-        if (status == "paired" || pairingConsumed) return@LaunchedEffect
-        while (session == currentSession && status != "paired" && !pairingConsumed) {
+        if (status in setOf("paired", "expired", "canceled") || pairingConsumed) return@LaunchedEffect
+        var failures = 0
+        while (session == currentSession && status !in setOf("paired", "expired", "canceled") && !pairingConsumed) {
             val res = client.waitForPairingEvent(currentSession)
-            res.onSuccess { event ->
-                val pairedDeviceId = event.deviceId
-                if (event.status == "paired" && !pairedDeviceId.isNullOrBlank()) {
-                    handlePairingSuccess(currentSession, pairedDeviceId, event.deviceName.orEmpty())
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val event = res.getOrNull()
+            if (event == null) {
+                failures++
+                if (failures >= 3) {
+                    message = "Connection check unavailable. Use Check binding status."
                     return@LaunchedEffect
                 }
+                delay(2000L * failures)
+                continue
+            }
+            failures = 0
+            val pairedDeviceId = event.deviceId
+            if (event.status == "paired" && !pairedDeviceId.isNullOrBlank()) {
+                handlePairingSuccess(currentSession, pairedDeviceId, event.deviceName.orEmpty())
+                return@LaunchedEffect
+            }
+            if (event.status in setOf("expired", "canceled")) {
+                status = event.status
+                approvalCode = null
+                message = "Pairing session ended. Reload the binding code to begin again."
+                return@LaunchedEffect
             }
             delay(1000)
         }

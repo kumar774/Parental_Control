@@ -451,7 +451,7 @@ export async function isMigrationRetiredSatisfied(
   return false;
 }
 
-export async function runMigrations(customClient?: any) {
+export async function runMigrations(customClient?: any, options: { repairMissingQrClaimColumn?: boolean } = {}) {
   if (process.env.NODE_ENV === 'test') {
     const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
     const verifiedRunId = (process as NodeJS.Process & { [key: symbol]: string | undefined })[
@@ -592,6 +592,33 @@ export async function runMigrations(customClient?: any) {
         }
       }
 
+      // The 0021 additive migration may be recorded in an older local database
+      // although its column is missing. Only an explicit migrator invocation may
+      // repair this exact absent column; all other drift still fails closed.
+      if (scriptName === '0021_pairing_session_qr_claim.sql' && recordedApplied && passedCount === 0
+        && options.repairMissingQrClaimColumn) {
+        const catalog = await client.query(
+          "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pairing_sessions' AND column_name = 'qr_claim_hash'"
+        );
+        if (catalog.rows.length === 0) {
+          const repairSql = fs.readFileSync(path.resolve(__dirname, '../../drizzle', scriptName), 'utf8');
+          await client.query('BEGIN');
+          try {
+            await client.query(repairSql);
+            const guarantee = guarantees[0];
+            if (!guarantee || !(await checkObjectExists(client, guarantee))) {
+              throw new Error('[Migration Runner] QR claim column repair verification failed.');
+            }
+            await client.query('COMMIT');
+            console.log('[Migration Runner] Repaired missing 0021 QR claim column; existing migration record preserved.');
+          } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+          }
+          continue;
+        }
+      }
+
       const partialNameMatches: string[] = [];
       if (passedCount === 0) {
         for (const guarantee of guarantees) {
@@ -705,7 +732,7 @@ export async function runMigrations(customClient?: any) {
 
 // Allow direct execution: `tsx src/db/migrate.ts`
 if (process.argv[1] && process.argv[1].endsWith('migrate.ts')) {
-  runMigrations()
+  runMigrations(undefined, { repairMissingQrClaimColumn: process.argv.includes('--repair-missing-qr-claim-column') })
     .then(async ({ appliedCount }) => {
       console.log(`[Migration Runner] Finished successfully (${appliedCount} applied).`);
       await pool.end().catch(() => {});

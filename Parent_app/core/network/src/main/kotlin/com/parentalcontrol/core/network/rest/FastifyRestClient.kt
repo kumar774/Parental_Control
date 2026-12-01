@@ -2229,7 +2229,8 @@ class FastifyRestClient(
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = method
                 conn.connectTimeout = 3000
-                conn.readTimeout = 4000
+                // The pairing-event endpoint is a bounded 30-second long poll.
+                conn.readTimeout = if (path.startsWith("/api/v1/devices/guards/pairing-event/")) 35000 else 4000
                 conn.setRequestProperty("Accept", "application/json")
                 if (!bearerToken.isNullOrBlank()) {
                     conn.setRequestProperty("Authorization", "Bearer $bearerToken")

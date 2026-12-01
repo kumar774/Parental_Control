@@ -122,30 +122,8 @@ fun InitialSetupScreen(
                 passed = false
                 return@LaunchedEffect
             }
-            when (val classification = ChildRestClient.instance.classifyStartupDevice(storage.getHardwareId())) {
-                is ChildStartupClassification.Connected -> {
-                    // Existing association recognized, but local credentials were cleared.
-                    // Stay on Permission Check Page without marking device authenticated.
-                    errorMessage = "This device is still linked, but its secure sign-in is missing. Ask your guardian to remove this device in the Parent App and pair it again. Protected features stay paused until authorized."
-                    passed = false
-                }
-                is ChildStartupClassification.NewDevice,
-                is ChildStartupClassification.UnboundDevice -> {
-                    onRevoked("Device association was removed or reset.")
-                }
-                is ChildStartupClassification.IncompleteEnrollment -> {
-                    onRevoked("Device enrollment is incomplete.")
-                }
-                is ChildStartupClassification.ParentInactive -> {
-                    onRevoked("Guardian account is currently inactive.")
-                }
-                is ChildStartupClassification.NetworkFailure,
-                is ChildStartupClassification.InvalidResponse -> {
-                    onStageChanged(SetupStage.TEMPORARY_FAILURE)
-                    errorMessage = "Connection unavailable. Please check your network and retry."
-                    passed = false
-                }
-            }
+            // Re-evaluate credentials and association together through startup.
+            onRevoked("Recheck device connection.")
             return@LaunchedEffect
         }
         if (!storage.isPaired() || storage.getPendingPairAck() != null) {

@@ -74,18 +74,6 @@ internal fun resolveDashboardState(
 
     if (devices.isEmpty()) return DashboardRouteDecision.OpenDeviceTypeSelection
 
-    if (completedDevices.isEmpty() && unfinishedSetupDevice != null) {
-        return if (allowAutoResumeOnboarding) {
-            DashboardRouteDecision.OpenDeviceSetup(unfinishedSetupDevice)
-        } else {
-            DashboardRouteDecision.ShowDashboard(
-                devices = devices,
-                selectedDeviceId = selectedDeviceId ?: unfinishedSetupDevice.id,
-                pendingSetupDevice = unfinishedSetupDevice
-            )
-        }
-    }
-
     val resolvedSelectedId = completedDevices.firstOrNull { it.id == selectedDeviceId }?.id
         ?: devices.firstOrNull { it.id == selectedDeviceId }?.id
         ?: completedDevices.firstOrNull()?.id
@@ -283,11 +271,9 @@ fun PairedDeviceDashboard(
             // Unknown consent must not authorize a new enrollment.
             consent = false
             val list = client.getDevices().getOrThrow()
-            val enrollment = if (list.isNotEmpty()) client.getOnboarding().getOrNull() else null
             currentCoroutineContext().ensureActive()
             onHasConnectedChild(list.isNotEmpty())
-            consent = enrollment?.consentAccepted == true
-            when (val decision = resolveDashboardState(list, enrollment, selected, allowAutoResumeOnboarding)) {
+            when (val decision = resolveDashboardState(list, null, selected, allowAutoResumeOnboarding)) {
                 DashboardRouteDecision.OpenDeviceTypeSelection -> {
                     onAutoResumeConsumed()
                     onSelectType()
@@ -303,6 +289,11 @@ fun PairedDeviceDashboard(
                     if (decision.selectedDeviceId != null) {
                         storage.edit().putString(account, decision.selectedDeviceId).apply()
                     }
+                    // Render the authorized device list before optional consent metadata.
+                    loading = false
+                    val enrollment = client.getOnboarding().getOrNull()
+                    currentCoroutineContext().ensureActive()
+                    consent = enrollment?.consentAccepted == true
                 }
             }
         } catch (e: CancellationException) {

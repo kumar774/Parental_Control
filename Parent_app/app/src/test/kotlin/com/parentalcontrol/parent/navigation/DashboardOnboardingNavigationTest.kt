@@ -200,18 +200,20 @@ class DashboardOnboardingNavigationTest {
     }
 
     @Test
-    fun scenario11_appRestart_restoresUnfinishedSetupOnNewAccount_withoutBypassingConsent() {
+    fun scenario11_appRestart_showsDashboardForExistingDevice_withoutBypassingConsent() {
         val unfinishedDevice = existingDevice.copy(setupStep = 2, nickname = null)
 
-        // New account with unfinished Step 2 resumes setup with real device ID
+        // An acknowledged device opens Dashboard even when profile setup is unfinished
         val setupDecision = resolveDashboardState(
             devices = listOf(unfinishedDevice),
             enrollment = OnboardingDto(true, null, null, null),
             selectedDeviceId = null,
             allowAutoResumeOnboarding = true
         )
-        assertTrue(setupDecision is DashboardRouteDecision.OpenDeviceSetup)
-        assertEquals(unfinishedDevice.id, (setupDecision as DashboardRouteDecision.OpenDeviceSetup).device.id)
+        assertTrue(setupDecision is DashboardRouteDecision.ShowDashboard)
+        val dashboard = setupDecision as DashboardRouteDecision.ShowDashboard
+        assertEquals(unfinishedDevice.id, dashboard.selectedDeviceId)
+        assertEquals(unfinishedDevice.id, dashboard.pendingSetupDevice?.id)
 
         // New account without consent goes to Device Type Selection, never bypassing consent
         val noConsentDecision = resolveDashboardState(

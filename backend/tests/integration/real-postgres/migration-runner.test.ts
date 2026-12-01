@@ -33,7 +33,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     return name;
   }
 
-  function runMigrationCli(databaseUrl: string, options: { encoding: BufferEncoding; stdio?: 'pipe' } = { encoding: 'utf8' }): string | Buffer {
+  function runMigrationCli(databaseUrl: string, options: { encoding: BufferEncoding; stdio?: 'pipe'; repairMissingQrClaimColumn?: boolean } = { encoding: 'utf8' }): string | Buffer {
     const target = new URL(databaseUrl);
     const targetDb = decodeURIComponent(target.pathname.slice(1));
     const targetRole = decodeURIComponent(target.username);
@@ -56,6 +56,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       '--import', 'tsx',
       '--import', './tests/integration/real-postgres/preflight-entry.mjs',
       './src/db/migrate.ts',
+      ...(options.repairMissingQrClaimColumn ? ['--repair-missing-qr-claim-column'] : []),
     ], { cwd: backendDir, env, encoding: options.encoding, stdio: options.stdio });
   }
 
@@ -809,4 +810,34 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       await dropDisposableDatabase(testDbName);
     }
   });
+  it('8. Explicit repair of the existing 0021 QR claim column preserves the migration record', async () => {
+    const testDbName = newTestDatabaseName('qr_repair');
+    const testDbUrl = await createDisposableDatabase(testDbName);
+    try {
+      runMigrationCli(testDbUrl);
+      const clientPool = createTestPool(testDbUrl);
+      try {
+        const client = await clientPool.connect();
+        try {
+          await client.query('SET ROLE parental_migrator');
+          await client.query('ALTER TABLE public.pairing_sessions DROP COLUMN qr_claim_hash');
+        } finally {
+          await client.query('RESET ROLE');
+          client.release();
+        }
+        assert.throws(() => runMigrationCli(testDbUrl, { encoding: 'utf8', stdio: 'pipe' }),
+          /Recorded migration schema drift/);
+        runMigrationCli(testDbUrl, { encoding: 'utf8', repairMissingQrClaimColumn: true });
+        const column = await clientPool.query("SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pairing_sessions' AND column_name = 'qr_claim_hash'");
+        assert.equal(column.rows[0]?.character_maximum_length, 64);
+        const record = await clientPool.query("SELECT name FROM public.schema_migrations WHERE name = '0021_pairing_session_qr_claim.sql'");
+        assert.equal(record.rows.length, 1);
+      } finally {
+        await clientPool.end();
+      }
+    } finally {
+      await dropDisposableDatabase(testDbName);
+    }
+  });
+
 });

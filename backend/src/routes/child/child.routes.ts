@@ -38,8 +38,20 @@ const childPairStatusRateLimiter = createParentRateLimiter({
 });
 
 export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
-  app.setErrorHandler((err: any, _request, reply) => {
+  app.setErrorHandler((err: any, request, reply) => {
     const statusCode = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+    if (statusCode >= 500) {
+      // Avoid exposing database internals while preserving existing HTTP failure semantics.
+      const dbCode = err.code ?? err.cause?.code;
+      request.log.error({ code: dbCode, route: request.routeOptions.url }, 'Enrollment request failed');
+      const unavailable = dbCode === '42703' || dbCode === '42P01';
+      return reply.status(unavailable ? 503 : statusCode).send({
+        statusCode: unavailable ? 503 : statusCode,
+        error: unavailable ? 'Service Unavailable' : 'Internal Server Error',
+        message: 'Pairing service temporarily unavailable. Please try again.',
+        ...(unavailable ? { code: 'PAIRING_SCHEMA_UNAVAILABLE' } : {}),
+      });
+    }
     return reply.status(statusCode).send({
       statusCode,
       error: statusCode === 404 ? 'Not Found' : statusCode === 409 ? 'Conflict' : statusCode === 410 ? 'Gone' : statusCode === 403 ? 'Forbidden' : statusCode === 400 ? 'Bad Request' : 'Error',
