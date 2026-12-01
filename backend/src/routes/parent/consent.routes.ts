@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { desc } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentConsents } from '../../db/schema/parental-control';
+import { consents } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 import { consentFor, consentType, policyVersion } from '../../services/enrollment.service';
@@ -31,8 +31,9 @@ export const parentConsentRoutes: FastifyPluginAsync = async (app: FastifyInstan
     const { consentType, policyVersion } = parsed.data;
 
     const [recorded] = await db
-      .insert(parentConsents)
+      .insert(consents)
       .values({
+        subjectType: 'parent',
         parentId: parent.id,
         consentType,
         policyVersion,
@@ -68,9 +69,9 @@ export const parentConsentRoutes: FastifyPluginAsync = async (app: FastifyInstan
 
     const [latestConsent] = await db
       .select()
-      .from(parentConsents)
+      .from(consents)
       .where(consentFor(parent.id))
-      .orderBy(desc(parentConsents.consentedAt))
+      .orderBy(desc(consents.consentedAt))
       .limit(1);
 
     return reply.status(200).send({

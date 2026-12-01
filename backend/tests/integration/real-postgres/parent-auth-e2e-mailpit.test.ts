@@ -137,8 +137,8 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     await app.close();
   });
 
-  beforeEach(() => {
-    resetParentRateLimitsForTest();
+  beforeEach(async () => {
+    await resetParentRateLimitsForTest();
   });
 
   it('1. Invalid Password Handling on Registration rejects non-compliant passwords', async () => {
@@ -313,9 +313,9 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.strictEqual(emailData.otp.length, 6);
   });
 
-  it('6. Brute force attempt limits on password reset (max 5 attempts -> HTTP 429)', async () => {
-    // 5 invalid attempts
-    for (let i = 0; i < 5; i++) {
+  it('6. Brute force attempt limits on password reset (max 3 attempts -> HTTP 429)', async () => {
+    // 3 invalid attempts
+    for (let i = 0; i < 3; i++) {
       const wrongOtpRes = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/reset-password',
@@ -325,10 +325,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
           newPassword: updatedPassword,
         },
       });
-      if (i < 4) {
+      if (i < 2) {
         assert.strictEqual(wrongOtpRes.statusCode, 401);
       } else {
-        // 5th attempt triggers rate limit lockout
+        // 3rd attempt triggers rate limit / token exhaustion lockout
         assert.strictEqual(wrongOtpRes.statusCode, 429);
         assert.match(wrongOtpRes.json().message, /Maximum verification attempts exceeded/);
       }
@@ -337,13 +337,19 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('7. Expired OTP rejection', async () => {
     await clearMailpitMessages().catch(() => {});
+    await resetParentRateLimitsForTest();
+    await db
+      .update(parentVerificationTokens)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(sql`LOWER(${parentVerificationTokens.email}) = ${testEmail.toLowerCase()}`);
 
     // Request fresh code
-    await app.inject({
+    const reqRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/forgot-password',
       payload: { email: testEmail },
     });
+    assert.strictEqual(reqRes.statusCode, 200);
     
     const emailData = await getEmailWithOtp(testEmail, ['password reset code', 'Reset Account Password']);
     assert.ok(emailData.otp);
@@ -369,13 +375,19 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('8. Password reset succeeds with valid OTP and rejects token reuse', async () => {
     await clearMailpitMessages().catch(() => {});
+    await resetParentRateLimitsForTest();
+    await db
+      .update(parentVerificationTokens)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(sql`LOWER(${parentVerificationTokens.email}) = ${testEmail.toLowerCase()}`);
 
     // Request fresh valid code
-    await app.inject({
+    const reqRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/forgot-password',
       payload: { email: testEmail },
     });
+    assert.strictEqual(reqRes.statusCode, 200);
 
     const emailData = await getEmailWithOtp(testEmail, ['password reset code', 'Reset Account Password']);
     assert.ok(emailData.otp);
@@ -454,7 +466,7 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.strictEqual(refreshRes.statusCode, 401);
   });
 
-  it('11. Email OTP brute-force protection (max 5 attempts -> HTTP 429 lockout)', async () => {
+  it('11. Email OTP brute-force protection (max 3 attempts -> HTTP 429 lockout)', async () => {
     const bruteEmail = `brute-otp-${Date.now()}@example.test`;
     const regRes = await app.inject({
       method: 'POST',
@@ -467,8 +479,8 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     });
     assert.strictEqual(regRes.statusCode, 201);
 
-    // Send 5 invalid OTP verification attempts
-    for (let i = 0; i < 5; i++) {
+    // Send 3 invalid OTP verification attempts
+    for (let i = 0; i < 3; i++) {
       const wrongOtpRes = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/verify-email',
@@ -478,10 +490,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
         },
       });
 
-      if (i < 4) {
+      if (i < 2) {
         assert.strictEqual(wrongOtpRes.statusCode, 400);
       } else {
-        // 5th attempt triggers lockout
+        // 3rd attempt triggers lockout
         assert.strictEqual(wrongOtpRes.statusCode, 429);
         assert.match(wrongOtpRes.json().message, /Maximum verification attempts exceeded/);
       }
@@ -516,9 +528,9 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     const status400s = responses.filter((r) => r.statusCode === 400);
     const status429s = responses.filter((r) => r.statusCode === 429);
 
-    // Maximum attempts is 5; exactly 4 or 5 attempts can be 400, all remaining MUST be 429
-    assert.ok(status400s.length <= 5, `Expected <= 5 status 400, got ${status400s.length}`);
-    assert.ok(status429s.length >= 5, `Expected >= 5 status 429 lockouts, got ${status429s.length}`);
+    // Maximum attempts is 3; at most 2 or 3 attempts can be 400, all remaining MUST be 429
+    assert.ok(status400s.length <= 3, `Expected <= 3 status 400, got ${status400s.length}`);
+    assert.ok(status429s.length >= 7, `Expected >= 7 status 429 lockouts, got ${status429s.length}`);
     assert.strictEqual(status400s.length + status429s.length, 10);
   });
 
@@ -539,6 +551,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.ok(firstOtp);
 
     await clearMailpitMessages().catch(() => {});
+    await db
+      .update(parentVerificationTokens)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(sql`LOWER(${parentVerificationTokens.email}) = ${resendEmail.toLowerCase()}`);
 
     // Request fresh verification code via resend-verification
     const resendRes = await app.inject({
@@ -613,6 +629,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
     // Recovery: call resend-verification to receive fresh unexpired OTP
     await clearMailpitMessages().catch(() => {});
+    await db
+      .update(parentVerificationTokens)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(sql`LOWER(${parentVerificationTokens.email}) = ${expiredEmail.toLowerCase()}`);
     const resendRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/resend-verification',

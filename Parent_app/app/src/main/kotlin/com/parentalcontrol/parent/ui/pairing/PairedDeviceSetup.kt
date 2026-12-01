@@ -1,6 +1,7 @@
 package com.parentalcontrol.parent.ui.pairing
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -56,11 +57,28 @@ private fun AgeDropdownField(selected: String?, onSelect: (String) -> Unit) {
                 Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = ParentTextMuted)
             }
         }
-        DropdownMenu(open, { open = false }) {
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            containerColor = ParentBg,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .widthIn(min = 180.dp)
+                .heightIn(max = 260.dp)
+        ) {
             options.forEach { value ->
+                val isSelected = selected == value
                 DropdownMenuItem(
-                    text = { Text(value) },
-                    onClick = { onSelect(value); open = false }
+                    text = {
+                        Text(
+                            text = value,
+                            color = if (isSelected) ParentPurple else ParentTextDark,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontSize = 14.sp
+                        )
+                    },
+                    onClick = { onSelect(value); open = false },
+                    modifier = if (isSelected) Modifier.background(ParentPurpleSoft) else Modifier
                 )
             }
         }

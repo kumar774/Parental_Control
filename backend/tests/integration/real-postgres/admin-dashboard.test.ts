@@ -1095,7 +1095,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     });
     assert.equal(regExceeded.statusCode, 429);
     assert.ok(regExceeded.headers['retry-after']);
-    assert.ok(regExceeded.json().message.includes('Rate limit exceeded'));
+    assert.ok(/too many requests|rate limit exceeded/i.test(regExceeded.json().message));
 
     await resetParentRateLimitsForTest();
 

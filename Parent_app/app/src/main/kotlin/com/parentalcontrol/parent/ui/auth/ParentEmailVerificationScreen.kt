@@ -474,6 +474,17 @@ fun ParentEmailVerificationScreen(
                 Spacer(modifier = Modifier.height(Space16))
 
                 // Resend OTP Section
+                val rlTotal = uiState.rateLimitTotal
+                val rlRemaining = uiState.rateLimitRemaining
+                if (rlTotal != null && rlRemaining != null && uiState.rateLimitCooldownSeconds == 0) {
+                    Text(
+                        text = "OTP attempts: ${rlTotal - rlRemaining}/$rlTotal used • $rlRemaining left",
+                        color = ParentTextMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(Space4))
+                }
+                val isRateLocked = uiState.rateLimitCooldownSeconds > 0
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
@@ -486,12 +497,12 @@ fun ParentEmailVerificationScreen(
                     )
                     TextButton(
                         onClick = {
-                            if (resendCooldown <= 0 && !uiState.isResendingOtp && !uiState.isLoading) {
+                            if (!isRateLocked && resendCooldown <= 0 && !uiState.isResendingOtp && !uiState.isLoading) {
                                 resendCooldown = 60
                                 viewModel.handleIntent(AuthUiIntent.ResendVerification(displayEmail))
                             }
                         },
-                        enabled = resendCooldown <= 0 && !uiState.isResendingOtp && !uiState.isLoading
+                        enabled = !isRateLocked && resendCooldown <= 0 && !uiState.isResendingOtp && !uiState.isLoading
                     ) {
                         if (uiState.isResendingOtp) {
                             CircularProgressIndicator(
@@ -500,9 +511,18 @@ fun ParentEmailVerificationScreen(
                                 strokeWidth = 2.dp
                             )
                         } else {
+                            val label = when {
+                                isRateLocked -> {
+                                    val mins = uiState.rateLimitCooldownSeconds / 60
+                                    val secs = uiState.rateLimitCooldownSeconds % 60
+                                    "Locked (%d:%02d)".format(mins, secs)
+                                }
+                                resendCooldown > 0 -> "Resend (${resendCooldown}s)"
+                                else -> "Resend Code"
+                            }
                             Text(
-                                text = if (resendCooldown > 0) "Resend (${resendCooldown}s)" else "Resend Code",
-                                color = if (resendCooldown <= 0) ParentPurpleDeep else ParentTextMuted,
+                                text = label,
+                                color = if (!isRateLocked && resendCooldown <= 0) ParentPurpleDeep else ParentTextMuted,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )

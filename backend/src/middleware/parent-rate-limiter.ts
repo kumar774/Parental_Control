@@ -60,6 +60,9 @@ interface RateRecord {
 }
 
 const memoryStore = new Map<string, RateRecord>();
+let lastDbPruneAt = 0;
+
+const memoryLockStore = new Map<string, number>();
 
 // Periodic cleanup every 60s
 const cleanupInterval = setInterval(() => {
@@ -68,6 +71,11 @@ const cleanupInterval = setInterval(() => {
     record.timestamps = record.timestamps.filter((t) => now - t < 900000);
     if (record.timestamps.length === 0) {
       memoryStore.delete(key);
+    }
+  }
+  for (const [key, lockedUntil] of memoryLockStore.entries()) {
+    if (lockedUntil <= now) {
+      memoryLockStore.delete(key);
     }
   }
 }, 60000);
@@ -97,9 +105,11 @@ export function isProductionRateLimiting(): boolean {
 export function createParentRateLimiter(options: {
   windowSeconds: number;
   maxRequests: number;
+  cooldownSeconds?: number;
   prefix?: string;
+  keyMode?: 'ip_and_acct' | 'acct_preferred';
 }) {
-  const { windowSeconds, maxRequests, prefix = 'rl:parent' } = options;
+  const { windowSeconds, maxRequests, cooldownSeconds = windowSeconds, prefix = 'rl:parent', keyMode = 'ip_and_acct' } = options;
 
   return async function parentRateLimitHook(request: FastifyRequest, reply: FastifyReply) {
     const ip = request.ip || '127.0.0.1';
@@ -108,19 +118,27 @@ export function createParentRateLimiter(options: {
 
     const now = Date.now();
     const expiresAt = now + windowSeconds * 1000;
+    const cooldownExpiresAt = now + cooldownSeconds * 1000;
     const windowStart = now - windowSeconds * 1000;
 
     const currentKey = getRateLimitHmacKey();
-    const rawKeys = [`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`];
-    if (email) {
-      rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`);
-    }
+    const useAcctOnly = keyMode === 'acct_preferred' && Boolean(email);
+    const rawKeys = useAcctOnly
+      ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`]
+      : [
+          `${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`,
+          ...(email ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`] : []),
+        ];
 
     const prevKey = getPreviousRateLimitHmacKey();
     if (prevKey && !prevKey.equals(currentKey)) {
-      rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
-      if (email) {
+      if (useAcctOnly) {
         rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, prevKey)}`);
+      } else {
+        rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
+        if (email) {
+          rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, prevKey)}`);
+        }
       }
     }
 
@@ -140,6 +158,7 @@ export function createParentRateLimiter(options: {
             SET 
               "count" = CASE 
                 WHEN parent_rate_limits.expires_at <= ${now} THEN 1 
+                WHEN parent_rate_limits.count >= ${maxRequests} THEN ${maxRequests + 1}
                 ELSE parent_rate_limits.count + 1 
               END,
               "window_started_at" = CASE 
@@ -148,6 +167,7 @@ export function createParentRateLimiter(options: {
               END,
               "expires_at" = CASE 
                 WHEN parent_rate_limits.expires_at <= ${now} THEN ${expiresAt} 
+                WHEN parent_rate_limits.count = ${maxRequests} THEN ${cooldownExpiresAt}
                 ELSE parent_rate_limits.expires_at 
               END
             RETURNING "count", "expires_at";
@@ -168,12 +188,20 @@ export function createParentRateLimiter(options: {
               return reply.status(429).send({
                 statusCode: 429,
                 error: 'Too Many Requests',
-                message: `Rate limit exceeded. Allowed: ${maxRequests} requests per ${windowSeconds}s.`,
+                limit: maxRequests,
+                used: maxRequests,
+                remaining: 0,
+                retryAfterSeconds: retryAfter,
+                message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
               });
             }
           }
         }
         handledByDb = true;
+        if (now - lastDbPruneAt > 300000) {
+          lastDbPruneAt = now;
+          db.execute(sql`DELETE FROM parent_rate_limits WHERE expires_at <= ${now}`).catch(() => {});
+        }
       } else {
         if (isProductionRateLimiting()) {
           request.log?.error?.('PostgreSQL database instance unavailable for production rate limiting');
@@ -202,6 +230,23 @@ export function createParentRateLimiter(options: {
     // 2. In-Memory Fallback (Local Test / Mock DB / Resilience)
     if (!handledByDb) {
       for (const key of keys) {
+        const existingLock = memoryLockStore.get(key) || 0;
+        if (existingLock > now) {
+          const retryAfter = Math.max(1, Math.ceil((existingLock - now) / 1000));
+          reply.header('Retry-After', String(retryAfter));
+          reply.header('X-RateLimit-Limit', String(maxRequests));
+          reply.header('X-RateLimit-Remaining', '0');
+          return reply.status(429).send({
+            statusCode: 429,
+            error: 'Too Many Requests',
+            limit: maxRequests,
+            used: maxRequests,
+            remaining: 0,
+            retryAfterSeconds: retryAfter,
+            message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
+          });
+        }
+
         let record = memoryStore.get(key);
         if (!record) {
           record = { timestamps: [] };
@@ -211,11 +256,19 @@ export function createParentRateLimiter(options: {
         record.timestamps = record.timestamps.filter((t) => t > windowStart);
 
         if (record.timestamps.length >= maxRequests) {
-          reply.header('Retry-After', String(windowSeconds));
+          memoryLockStore.set(key, cooldownExpiresAt);
+          const retryAfter = Math.max(1, cooldownSeconds);
+          reply.header('Retry-After', String(retryAfter));
+          reply.header('X-RateLimit-Limit', String(maxRequests));
+          reply.header('X-RateLimit-Remaining', '0');
           return reply.status(429).send({
             statusCode: 429,
             error: 'Too Many Requests',
-            message: `Rate limit exceeded. Allowed: ${maxRequests} requests per ${windowSeconds}s.`,
+            limit: maxRequests,
+            used: maxRequests,
+            remaining: 0,
+            retryAfterSeconds: retryAfter,
+            message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
           });
         }
       }
@@ -235,33 +288,49 @@ export function createParentRateLimiter(options: {
 }
 
 export const parentRegisterRateLimiter = createParentRateLimiter({
-  windowSeconds: 900, // 15 minutes
+  windowSeconds: 300, // 5 minutes
   maxRequests: 5,
+  cooldownSeconds: 900, // 15 minutes lockout
   prefix: 'rl:parent:register',
 });
 
 export const parentLoginRateLimiter = createParentRateLimiter({
-  windowSeconds: 900,
-  maxRequests: 20,
+  windowSeconds: 60, // 1 minute
+  maxRequests: 5,
+  cooldownSeconds: 600, // 10 minutes lockout
   prefix: 'rl:parent:login',
 });
 
 export const parentForgotRateLimiter = createParentRateLimiter({
-  windowSeconds: 900,
-  maxRequests: 5,
+  windowSeconds: 300, // 5 minutes
+  maxRequests: 3,
+  cooldownSeconds: 600, // 10 minutes lockout
   prefix: 'rl:parent:forgot',
+  keyMode: 'acct_preferred',
 });
 
 export const parentVerifyEmailRateLimiter = createParentRateLimiter({
-  windowSeconds: 900,
-  maxRequests: 15,
+  windowSeconds: 300, // 5 minutes
+  maxRequests: 3,
+  cooldownSeconds: 600, // 10 minutes lockout
   prefix: 'rl:parent:verify-email',
+  keyMode: 'acct_preferred',
 });
 
 export const parentResendVerificationRateLimiter = createParentRateLimiter({
-  windowSeconds: 900,
-  maxRequests: 5,
+  windowSeconds: 300, // 5 minutes
+  maxRequests: 3,
+  cooldownSeconds: 900, // 15 minutes lockout
   prefix: 'rl:parent:resend-verification',
+  keyMode: 'acct_preferred',
+});
+
+export const parentResetPasswordRateLimiter = createParentRateLimiter({
+  windowSeconds: 300, // 5 minutes
+  maxRequests: 3,
+  cooldownSeconds: 600, // 10 minutes lockout
+  prefix: 'rl:parent:reset-password',
+  keyMode: 'acct_preferred',
 });
 
 export const FORBIDDEN_TEST_DATABASES = new Set([

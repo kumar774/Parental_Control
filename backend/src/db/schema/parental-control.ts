@@ -63,6 +63,12 @@ export const childDevices = pgTable(
     installationId: uuid('installation_id'),
     pairedAt: timestamp('paired_at', { withTimezone: true }),
     deviceModel: varchar('device_model', { length: 255 }),
+    deviceBrand: varchar('device_brand', { length: 100 }),
+    manufacturer: varchar('manufacturer', { length: 100 }),
+    macAddress: varchar('mac_address', { length: 64 }),
+    mdmType: varchar('mdm_type', { length: 50 }),
+    channel: varchar('channel', { length: 50 }),
+    countryCode: varchar('country_code', { length: 16 }),
     osVersion: varchar('os_version', { length: 100 }),
     appVersion: varchar('app_version', { length: 100 }),
     androidDeviceId: varchar('android_device_id', { length: 128 }),
@@ -94,23 +100,38 @@ export const childDevices = pgTable(
 );
 
 /**
- * Child Device In-App Consent Records.
- * Stores the child's explicit in-app policy acceptance per enrolled device and policy version.
- * Distinct from parental supervision consent; required for COPPA/GDPR-K compliance audit trails.
+ * Unified Consent Records (Parent Supervision & Child Device Policy).
+ * Consolidates parent and child device consent audit trails into a single table
+ * with strict subject_type + foreign key cascade integrity.
  */
-export const childDeviceConsents = pgTable(
-  'child_device_consents',
+export const consents = pgTable(
+  'consents',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    childDeviceId: uuid('child_device_id').notNull().references(() => childDevices.id, { onDelete: 'cascade' }),
-    policyVersion: varchar('policy_version', { length: 32 }).notNull(),
+    subjectType: varchar('subject_type', { length: 24 }).notNull(),
+    parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
+    childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'cascade' }),
+    consentType: varchar('consent_type', { length: 64 }).notNull().default('parental_supervision'),
+    policyVersion: varchar('policy_version', { length: 32 }).notNull().default('v1.0'),
+    ipAddress: varchar('ip_address', { length: 45 }),
     consentedAt: timestamp('consented_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex('child_device_consents_device_policy_unique').on(table.childDeviceId, table.policyVersion),
-    index('idx_child_device_consents_device').on(table.childDeviceId),
+    index('idx_consents_parent').on(table.parentId).where(sql`${table.parentId} IS NOT NULL`),
+    index('idx_consents_child_device').on(table.childDeviceId).where(sql`${table.childDeviceId} IS NOT NULL`),
+    uniqueIndex('consents_child_device_policy_unique')
+      .on(table.childDeviceId, table.policyVersion)
+      .where(sql`${table.subjectType} = 'child_device'`),
+    check('consents_subject_type_check', sql`${table.subjectType} IN ('parent', 'child_device')`),
+    check(
+      'consents_subject_target_check',
+      sql`(${table.subjectType} = 'parent' AND ${table.parentId} IS NOT NULL AND ${table.childDeviceId} IS NULL) OR (${table.subjectType} = 'child_device' AND ${table.childDeviceId} IS NOT NULL AND ${table.parentId} IS NULL)`
+    ),
   ]
 );
+
+export type Consent = typeof consents.$inferSelect;
+export type NewConsent = typeof consents.$inferInsert;
 
 /**
  * Child Device Tokens.
@@ -135,7 +156,6 @@ export const childDeviceTokens = pgTable(
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revocationReason: varchar('revocation_reason', { length: 64 }),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -317,28 +337,4 @@ export const pairingSessions = pgTable(
 
 export type PairingSession = typeof pairingSessions.$inferSelect;
 export type NewPairingSession = typeof pairingSessions.$inferInsert;
-
-/**
- * Parental Consent Records.
- * Tracks explicit parental consent acceptance with timestamp, policy version, and IP.
- */
-export const parentConsents = pgTable(
-  'parent_consents',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    parentId: uuid('parent_id')
-      .notNull()
-      .references(() => parentUsers.id, { onDelete: 'cascade' }),
-    consentType: varchar('consent_type', { length: 64 }).notNull().default('parental_supervision'),
-    policyVersion: varchar('policy_version', { length: 32 }).notNull().default('v1.0'),
-    ipAddress: varchar('ip_address', { length: 45 }),
-    consentedAt: timestamp('consented_at', { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index('idx_parent_consents_parent').on(table.parentId),
-  ]
-);
-
-export type ParentConsent = typeof parentConsents.$inferSelect;
-export type NewParentConsent = typeof parentConsents.$inferInsert;
 

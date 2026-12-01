@@ -70,6 +70,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
@@ -117,13 +118,13 @@ fun ForgotPasswordScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
 
-    var email by remember { mutableStateOf("") }
+    val hasActiveSession = remember { ForgotPasswordSession.isActive() }
+    var email by remember { mutableStateOf(if (hasActiveSession) ForgotPasswordSession.activeEmail.orEmpty() else "") }
     var otpCode by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var confirmNewPassword by remember { mutableStateOf("") }
     var isNewPasswordVisible by remember { mutableStateOf(false) }
     var isConfirmNewPasswordVisible by remember { mutableStateOf(false) }
-    var cooldownSeconds by remember { mutableIntStateOf(60) }
 
     var localErrorMessage by remember { mutableStateOf<String?>(null) }
     var showSupportDialog by remember { mutableStateOf(false) }
@@ -140,17 +141,6 @@ fun ForgotPasswordScreen(
                     showSuccessDialog = true
                 }
                 else -> {}
-            }
-        }
-    }
-
-    // Auto-decrement cooldown timer once code is sent
-    LaunchedEffect(isStepTwo) {
-        if (isStepTwo) {
-            cooldownSeconds = 60
-            while (cooldownSeconds > 0) {
-                delay(1000L)
-                cooldownSeconds--
             }
         }
     }
@@ -174,11 +164,12 @@ fun ForgotPasswordScreen(
                     IconButton(
                         onClick = {
                             if (isStepTwo) {
-                                stepTwoOverride = false
+                                stepTwoOverride = null
                                 otpCode = ""
                                 newPassword = ""
                                 confirmNewPassword = ""
                                 localErrorMessage = null
+                                viewModel.handleIntent(AuthUiIntent.BackToEmailStep)
                             } else {
                                 onNavigateBack()
                             }
@@ -442,10 +433,10 @@ fun ForgotPasswordScreen(
                                 }
 
                                 localErrorMessage = null
+                                stepTwoOverride = null
                                 viewModel.handleIntent(AuthUiIntent.RequestPasswordReset(trimmedEmail))
-                                stepTwoOverride = true
                             },
-                            enabled = email.isNotBlank() && !uiState.isLoading,
+                            enabled = email.isNotBlank() && !uiState.isLoading && uiState.rateLimitCooldownSeconds <= 0,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = BrandPrimary,
@@ -463,6 +454,14 @@ fun ForgotPasswordScreen(
                                     modifier = Modifier.size(22.dp),
                                     strokeWidth = 2.dp
                                 )
+                            } else if (uiState.rateLimitCooldownSeconds > 0) {
+                                val mins = uiState.rateLimitCooldownSeconds / 60
+                                val secs = uiState.rateLimitCooldownSeconds % 60
+                                Text(
+                                    text = "Try again in %d:%02d".format(mins, secs),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             } else {
                                 Text(
                                     text = "Send Verification Code",
@@ -473,7 +472,29 @@ fun ForgotPasswordScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(32.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    TextButton(
+                        onClick = {
+                            val trimmedEmail = email.trim()
+                            if (!EMAIL_PATTERN.matches(trimmedEmail)) {
+                                localErrorMessage = "Enter your email address above first"
+                            } else {
+                                localErrorMessage = null
+                                stepTwoOverride = true
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = "I already have a verification code",
+                            color = BrandPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textDecoration = TextDecoration.Underline
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
 
                     // Bottom Link back to sign in
                     Row(
@@ -539,81 +560,172 @@ fun ForgotPasswordScreen(
                                 fontWeight = FontWeight.Bold,
                                 textDecoration = TextDecoration.Underline,
                                 modifier = Modifier.clickable {
-                                    stepTwoOverride = false
+                                    stepTwoOverride = null
+                                    otpCode = ""
                                     localErrorMessage = null
+                                    viewModel.handleIntent(AuthUiIntent.BackToEmailStep)
                                 }
                             )
                         }
 
                         Spacer(modifier = Modifier.height(20.dp))
 
-                        // OTP Description
-                        Text(
-                            text = "6-Digit Verification Code",
-                            color = BrandTextDark,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        if (!uiState.isResetOtpVerified) {
+                            // OTP Description
+                            Text(
+                                text = "6-Digit Verification Code",
+                                color = BrandTextDark,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
 
-                        // Clean 6-Box OTP Input Grid
-                        OtpInputField(
-                            code = otpCode,
-                            onCodeChange = {
-                                if (it.length <= 6) {
-                                    otpCode = it
-                                    if (localErrorMessage != null) localErrorMessage = null
-                                    if (uiState.errorMessage != null) viewModel.handleIntent(AuthUiIntent.ClearError)
+                            // Clean 6-Box OTP Input Grid
+                            OtpInputField(
+                                code = otpCode,
+                                onCodeChange = {
+                                    if (it.length <= 6) {
+                                        otpCode = it
+                                        if (localErrorMessage != null) localErrorMessage = null
+                                        if (uiState.errorMessage != null) viewModel.handleIntent(AuthUiIntent.ClearError)
+                                    }
+                                }
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            // Resend Countdown & Rate Limit Row
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                val rlTotal = uiState.rateLimitTotal
+                                val rlRemaining = uiState.rateLimitRemaining
+                                if (rlTotal != null && rlRemaining != null && uiState.rateLimitCooldownSeconds == 0) {
+                                    Text(
+                                        text = "OTP attempts: ${rlTotal - rlRemaining}/$rlTotal used • $rlRemaining left",
+                                        color = BrandTextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                if (uiState.rateLimitCooldownSeconds > 0) {
+                                    val mins = uiState.rateLimitCooldownSeconds / 60
+                                    val secs = uiState.rateLimitCooldownSeconds % 60
+                                    Text(
+                                        text = "Rate limit reached • Try again in %d:%02d".format(mins, secs),
+                                        color = Color(0xFFDC2626),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                } else if (uiState.resendCooldownSeconds > 0) {
+                                    Text(
+                                        text = "Resend code in ${uiState.resendCooldownSeconds}s",
+                                        color = BrandTextMuted,
+                                        fontSize = 12.sp
+                                    )
+                                } else {
+                                    TextButton(
+                                        onClick = {
+                                            localErrorMessage = null
+                                            viewModel.handleIntent(AuthUiIntent.RequestPasswordReset(email.trim()))
+                                        },
+                                        enabled = !uiState.isLoading && uiState.rateLimitCooldownSeconds <= 0
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = null,
+                                            tint = BrandPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Resend Code",
+                                            color = BrandPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
-                        )
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(20.dp))
 
-                        // Resend Countdown Row
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (cooldownSeconds > 0) {
-                                Text(
-                                    text = "Resend code in ${cooldownSeconds}s",
-                                    color = BrandTextMuted,
-                                    fontSize = 12.sp
-                                )
-                            } else {
-                                TextButton(
-                                    onClick = {
-                                        localErrorMessage = null
-                                        viewModel.handleIntent(AuthUiIntent.RequestPasswordReset(email.trim()))
-                                        cooldownSeconds = 60
-                                    },
-                                    enabled = !uiState.isLoading
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = null,
-                                        tint = BrandPrimary,
-                                        modifier = Modifier.size(16.dp)
+                            Button(
+                                onClick = {
+                                    val trimmedCode = otpCode.trim()
+                                    if (trimmedCode.length != 6) {
+                                        localErrorMessage = "Please enter the 6-digit verification code"
+                                        return@Button
+                                    }
+                                    localErrorMessage = null
+                                    viewModel.handleIntent(
+                                        AuthUiIntent.VerifyResetOtp(
+                                            email = email.trim(),
+                                            otpCode = trimmedCode
+                                        )
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                },
+                                enabled = otpCode.length == 6 && !uiState.isLoading && uiState.verifyOtpCooldownSeconds <= 0,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = BrandPrimary,
+                                    contentColor = Color.White,
+                                    disabledContainerColor = BrandPrimary.copy(alpha = 0.45f),
+                                    disabledContentColor = Color.White.copy(alpha = 0.7f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                            ) {
+                                if (uiState.isLoading) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else if (uiState.verifyOtpCooldownSeconds > 0) {
+                                    val mins = uiState.verifyOtpCooldownSeconds / 60
+                                    val secs = uiState.verifyOtpCooldownSeconds % 60
                                     Text(
-                                        text = "Resend Code",
-                                        color = BrandPrimary,
-                                        fontSize = 12.sp,
+                                        text = "Try again in %d:%02d".format(mins, secs),
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Verify Code",
+                                        fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
                             }
-                        }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFFECFDF5), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = Color(0xFF10B981),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Verification code confirmed. Set your new password below.",
+                                    color = Color(0xFF065F46),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
 
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(BrandDivider))
-                        Spacer(modifier = Modifier.height(16.dp))
+                            Spacer(modifier = Modifier.height(16.dp))
 
-                        // New Password Field
+                            // New Password Field
                         Text(
                             text = "New Password",
                             color = BrandTextDark,
@@ -796,6 +908,7 @@ fun ForgotPasswordScreen(
                                 )
                             }
                         }
+                        }
                     }
                 }
 
@@ -894,12 +1007,14 @@ private fun OtpInputField(
     modifier: Modifier = Modifier
 ) {
     val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
     var fieldFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         delay(200L)
         try {
             focusRequester.requestFocus()
+            keyboardController?.show()
         } catch (_: Exception) {}
     }
 
@@ -916,12 +1031,21 @@ private fun OtpInputField(
         modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester)
-            .onFocusChanged { fieldFocused = it.isFocused },
+            .onFocusChanged {
+                fieldFocused = it.isFocused
+                if (it.isFocused) keyboardController?.show()
+            },
         decorationBox = { editor ->
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { focusRequester.requestFocus() },
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        focusRequester.requestFocus()
+                        keyboardController?.show()
+                    },
                 contentAlignment = Alignment.CenterStart
             ) {
                 Row(

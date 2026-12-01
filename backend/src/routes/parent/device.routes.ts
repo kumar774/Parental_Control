@@ -13,7 +13,7 @@ import {
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, parentConsents, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, pairingSessions, consents, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 const deviceQuerySchema = z.object({
@@ -33,8 +33,7 @@ const deviceQuerySchema = z.object({
   }, z.number().int().min(1).max(50).default(20)),
 });
 
-const approvalLimiter = createParentRateLimiter({windowSeconds:900,maxRequests:30,prefix:'rl:parent_enrollment'});
-const parentPairStatusRateLimiter = createParentRateLimiter({windowSeconds:60,maxRequests:60,prefix:'rl:parent_pair_status'});
+const approvalLimiter = createParentRateLimiter({windowSeconds:60,maxRequests:5,cooldownSeconds:120,prefix:'rl:parent_enrollment'});
 const setupInput = z.object({
   setupStep: z.union([z.literal(3),z.literal(4)]),
   nickname: z.string().trim().min(1).max(100).nullable().optional(),
@@ -255,7 +254,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
   app.post('/guards/active', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
   app.post('/bind-hardware', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
 
-  app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth,parentPairStatusRateLimiter]},async (request,reply) => {
+  app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth]},async (request,reply) => {
     if (!z.string().uuid().safeParse(request.params.sessionId).success) return reply.code(400).send({message:'Invalid session'});
     return db.transaction(async tx => {
       const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
@@ -280,7 +279,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
 
   app.get('/onboarding',{preHandler:[requireParentAuth]},async request => {
     const parentId = request.parentUser!.id;
-    const [consent] = await db.select({id:parentConsents.id}).from(parentConsents).where(consentFor(parentId)).limit(1);
+    const [consent] = await db.select({id:consents.id}).from(consents).where(consentFor(parentId)).limit(1);
     const [parent] = await db.select({bindingCode:parentUsers.bindingCode}).from(parentUsers).where(eq(parentUsers.id,parentId)).limit(1);
     const [s] = await db.select().from(pairingSessions).where(and(eq(pairingSessions.parentId,parentId),
       inArray(pairingSessions.status, ['pending', 'connecting'])))

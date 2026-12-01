@@ -339,6 +339,7 @@ fun DevicePairingScreen(
     var status by remember { mutableStateOf("") }
     var reportedDeviceModel by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    var showNoDeviceDialog by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var denied by remember { mutableStateOf(false) }
@@ -386,7 +387,7 @@ fun DevicePairingScreen(
                     }
                 }
                 if (status != "paired" && !pairingConsumed) {
-                    message = "Device not connected yet. Enter the code in Child App."
+                    showNoDeviceDialog = true
                 }
             } catch (e: Exception) {
                 message = e.message
@@ -613,6 +614,39 @@ fun DevicePairingScreen(
             Text(it, color = ParentTextDark, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+    }
+
+    if (showNoDeviceDialog) {
+        AlertDialog(
+            onDismissRequest = { showNoDeviceDialog = false },
+            containerColor = ParentBg,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = "No Device Detected",
+                    color = ParentTextDark,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "We couldn't find a newly bound device yet. Please open the Child App on your child's phone and confirm that the 9-digit binding code was entered correctly.",
+                    color = ParentTextMuted,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showNoDeviceDialog = false },
+                    shape = RoundedCornerShape(24.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ParentPurple)
+                ) {
+                    Text("Got it", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 }
 

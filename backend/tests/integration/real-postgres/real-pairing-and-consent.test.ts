@@ -12,11 +12,10 @@ import { pool } from '../../../src/db/index';
 import {
   parentUsers,
   pairingSessions,
-  parentConsents,
+  consents,
   systemAppSettings,
   childDevices,
   childDeviceTokens,
-  childDeviceConsents,
   parentRateLimits,
 } from '../../../src/db/schema/parental-control';
 import { eq, and, sql, inArray } from 'drizzle-orm';
@@ -67,7 +66,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       await conn.db.delete(childDeviceTokens).where(eq(childDeviceTokens.parentId, testParentId)).catch(() => {});
       await conn.db.delete(childDevices).where(eq(childDevices.parentId, testParentId)).catch(() => {});
       await conn.db.delete(pairingSessions).where(eq(pairingSessions.parentId, testParentId)).catch(() => {});
-      await conn.db.delete(parentConsents).where(eq(parentConsents.parentId, testParentId)).catch(() => {});
+      await conn.db.delete(consents).where(eq(consents.parentId, testParentId)).catch(() => {});
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, testParentId)).catch(() => {});
       await conn.pool.end().catch(() => {});
     }
@@ -172,8 +171,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     // Verify row exists in real database
     const [row] = await conn.db
       .select()
-      .from(parentConsents)
-      .where(and(eq(parentConsents.parentId, testParentId), eq(parentConsents.policyVersion, 'v1.0')))
+      .from(consents)
+      .where(and(eq(consents.subjectType, 'parent'), eq(consents.parentId, testParentId), eq(consents.policyVersion, 'v1.0')))
       .limit(1);
 
     assert.ok(row);
@@ -181,7 +180,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
   });
 
   it('1a. Child policy acceptance is separate, authenticated, and keeps the original server timestamp', async () => {
-    await conn.db.insert(parentConsents).values({ parentId: testParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' })
+    await conn.db.insert(consents).values({ subjectType: 'parent', parentId: testParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' })
       .onConflictDoNothing();
     const pair = await pairChildWithGuard(parentBindingCode, `SN-CHILD-CONSENT-${Date.now()}`, 'Consent Phone');
     const headers = { authorization: `Bearer ${pair.deviceToken}` };
@@ -189,7 +188,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(first.statusCode, 200, first.body);
     const firstJson = JSON.parse(first.body);
     assert.equal(firstJson.consentVerified, true);
-    const [stored] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pair.deviceId));
+    const [stored] = await conn.db.select().from(consents).where(and(eq(consents.subjectType, 'child_device'), eq(consents.childDeviceId, pair.deviceId)));
     assert.ok(stored);
     assert.equal(firstJson.consentedAt, stored.consentedAt.toISOString());
 
@@ -536,7 +535,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       { expiresIn: '1h' },
     );
     await conn.db.insert(parentUsers).values({ id: otherParentId, email: otherEmail, bindingCode: otherCode, status: 'active', emailVerified: true });
-    await conn.db.insert(parentConsents).values({ parentId: otherParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' });
+    await conn.db.insert(consents).values({ subjectType: 'parent', parentId: otherParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' });
     try {
       const first = await pairChildWithGuard(parentBindingCode, snFirst, 'Family A Phone');
       const second = await pairChildWithGuard(parentBindingCode, snSecond, 'Family B Phone');
@@ -595,7 +594,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       status: 'active',
       emailVerified: true,
     });
-    await conn.db.insert(parentConsents).values({
+    await conn.db.insert(consents).values({
+      subjectType: 'parent',
       parentId: foreignParentId,
       consentType: 'parental_supervision',
       policyVersion: 'v1.0',
@@ -700,7 +700,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     }
   });
 
-  it('11. Recognized bound device without trusted credentials returns connected without issuing credentials or creating rows', async () => {
+  it('11. Recognized bound device without local credentials re-issues credentials for the same deviceId without creating rows', async () => {
     const sn = `SN-RESTORE-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Restore Phone');
 
@@ -712,40 +712,31 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const restoreRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device/restore-binding',
-      payload: { hardwareId: sn, deviceModel: 'Restore Phone' },
+      payload: { hardwareId: sn, deviceBrand: 'Vivo', deviceModel: 'Restore Phone', OS: 'Android 14', APP: '1.0.0-PROD' },
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
-    // Hardware identifiers recognize the association but do not authorize credential recovery.
-    assert.equal(restoreJson.restored, false);
+    assert.equal(restoreJson.restored, true);
     assert.equal(restoreJson.state, 'connected');
-    assert.equal(restoreJson.recoveryRequired, undefined);
-    assert.equal(restoreJson.deviceId, undefined, 'Unauthenticated recognition must not expose internal device IDs');
-    assert.equal(restoreJson.parentId, undefined);
-    assert.equal(restoreJson.parentEmail, undefined);
-    assert.equal(restoreJson.childName, undefined);
-    assert.equal(restoreJson.deviceToken, undefined);
-    assert.equal(restoreJson.refreshToken, undefined);
+    assert.equal(restoreJson.IsGuardBind, true);
+    assert.equal(restoreJson.deviceId, pair.deviceId);
+    assert.equal(restoreJson.parentId, testParentId);
+    assert.ok(restoreJson.deviceToken);
+    assert.ok(restoreJson.refreshToken);
 
     const signinRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
-      payload: { sn },
+      payload: { sn, Brand: 'Vivo', Model: 'Restore Phone' },
     });
     assert.equal(signinRes.statusCode, 200);
     const signinJson = JSON.parse(signinRes.body);
     assert.equal(signinJson.data.IsGuardBind, true);
     assert.equal(signinJson.data.state, 'connected');
-    assert.equal(signinJson.data.recoveryRequired, undefined);
-    assert.equal(signinJson.data.UserToken, null);
-    assert.equal(signinJson.data.RefreshToken, null);
-    assert.equal(signinJson.data.UserId, undefined);
-    assert.equal(signinJson.data.GuardUserId, undefined);
-    assert.equal(signinJson.data.GuardUserName, undefined);
-
-    const repeatedSignin = await app.inject({ method: 'POST', url: '/api/v1/child/device-users/signin', payload: { sn } });
-    assert.equal(JSON.parse(repeatedSignin.body).data.state, 'connected');
-    assert.equal(JSON.parse(repeatedSignin.body).data.UserToken, null);
+    assert.equal(signinJson.data.deviceId, pair.deviceId);
+    assert.equal(signinJson.data.parentId, testParentId);
+    assert.ok(signinJson.data.UserToken);
+    assert.ok(signinJson.data.RefreshToken);
 
     const bindingCodeReuse = await app.inject({
       method: 'POST', url: '/api/v1/child/systems/active',
@@ -758,19 +749,19 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       .select({ count: sql<number>`count(*)::int` })
       .from(childDeviceTokens)
       .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
-    assert.equal(activeTokens?.count, 1, 'Repeated recognition must not rotate or revoke the current credential');
+    assert.equal(activeTokens?.count, 1, 'Reconnect must keep exactly 1 active credential by rotating previous token');
 
     const [sameDeviceCount] = await conn.db
       .select({ count: sql<number>`count(*)::int` })
       .from(childDevices)
       .where(eq(childDevices.androidDeviceId, sn));
-    assert.equal(sameDeviceCount?.count, 1, 'Recognition must not create a duplicate child device');
+    assert.equal(sameDeviceCount?.count, 1, 'Reconnect must not create a duplicate child device');
 
     const [sessionsAfter] = await conn.db
       .select({ count: sql<number>`count(*)::int` })
       .from(pairingSessions)
       .where(eq(pairingSessions.childDeviceId, pair.deviceId));
-    assert.equal(sessionsAfter?.count, sessionsBefore?.count, 'Recognition must not create additional pairing sessions');
+    assert.equal(sessionsAfter?.count, sessionsBefore?.count, 'Reconnect must not create additional pairing sessions');
   });
 
   it('11a. Parent-unbound device transitions to unbound state', async () => {
@@ -796,15 +787,16 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(restoreJson.refreshToken, undefined);
   });
 
-  it('11b. Unauthenticated pairing-code probe returns no family information', async () => {
+  it('11b. Unauthenticated pairing-code probe returns only masked parentEmail without exposing full PII', async () => {
     const probe = await app.inject({
       method: 'POST', url: '/api/v1/child/systems/probe', payload: { Cdkey: parentBindingCode },
     });
     assert.equal(probe.statusCode, 200);
     const response = JSON.parse(probe.body);
-    assert.deepEqual(Object.keys(response.data).sort(), ['valid']);
+    assert.deepEqual(Object.keys(response.data).sort(), ['parentEmail', 'valid']);
     assert.equal(response.data.valid, true);
-    assert.equal(response.data.parentEmail, undefined);
+    assert.ok(typeof response.data.parentEmail === 'string' && response.data.parentEmail.includes('***@'));
+    assert.notEqual(response.data.parentEmail, testParentEmail);
     assert.equal(response.data.parentName, undefined);
   });
 
@@ -1034,7 +1026,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       { expiresIn: '1h' }
     );
     // Record parent supervision consent for Parent B
-    await conn.db.insert(parentConsents).values({
+    await conn.db.insert(consents).values({
+      subjectType: 'parent',
       parentId: parentBId,
       consentType: 'parental_supervision',
       policyVersion: 'v1.0',
@@ -1054,7 +1047,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
         payload: { policyVersion: 'v1.0' },
       });
       assert.equal(consentResA.statusCode, 200, consentResA.body);
-      const [consentA] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      const [consentA] = await conn.db.select().from(consents).where(and(eq(consents.subjectType, 'child_device'), eq(consents.childDeviceId, pairA.deviceId)));
       assert.ok(consentA, 'Parent A consent must be recorded');
       const consentATimestamp = consentA.consentedAt.getTime();
 
@@ -1101,7 +1094,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       assert.equal(ackResB.statusCode, 200, ackResB.body);
 
       // 5. Verify family isolation: Parent A consent deleted, private profile reset, isLocked cleared
-      const [consentAfterReassign] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      const [consentAfterReassign] = await conn.db.select().from(consents).where(and(eq(consents.subjectType, 'child_device'), eq(consents.childDeviceId, pairA.deviceId)));
       assert.equal(consentAfterReassign, undefined, 'Previous family consent must not be silently inherited by Parent B');
       const [deviceB] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pairA.deviceId));
       assert.equal(deviceB.isLocked, false, 'isLocked must be reset to false for new family');
@@ -1116,7 +1109,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
         payload: { policyVersion: 'v1.0' },
       });
       assert.equal(consentResB.statusCode, 200, consentResB.body);
-      const [consentB] = await conn.db.select().from(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, pairA.deviceId));
+      const [consentB] = await conn.db.select().from(consents).where(and(eq(consents.subjectType, 'child_device'), eq(consents.childDeviceId, pairA.deviceId)));
       assert.ok(consentB, 'Fresh consent must be recorded for Parent B');
 
       // 7. Verify legacy provisional credentials with NULL pairingSessionId are revoked on retirement
@@ -1158,11 +1151,11 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       const refreshJson = JSON.parse(refreshAttempt.body);
       assert.equal(refreshJson.code, 'PARENT_INACTIVE');
     } finally {
-      await conn.db.delete(childDeviceConsents).where(eq(childDeviceConsents.childDeviceId, testParentId)).catch(() => {});
+      await conn.db.delete(consents).where(eq(consents.childDeviceId, testParentId)).catch(() => {});
       await conn.db.delete(childDeviceTokens).where(eq(childDeviceTokens.parentId, parentBId)).catch(() => {});
       await conn.db.delete(childDevices).where(eq(childDevices.parentId, parentBId)).catch(() => {});
       await conn.db.delete(pairingSessions).where(eq(pairingSessions.parentId, parentBId)).catch(() => {});
-      await conn.db.delete(parentConsents).where(eq(parentConsents.parentId, parentBId)).catch(() => {});
+      await conn.db.delete(consents).where(eq(consents.parentId, parentBId)).catch(() => {});
       await conn.db.delete(parentUsers).where(eq(parentUsers.id, parentBId)).catch(() => {});
     }
   });
@@ -1276,7 +1269,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
     assert.equal(replayClaim.statusCode, 404);
 
-    // 7. Connected device recognition returns state: 'connected' without leaking tokens
+    // 7. Connected device recognition returns state: 'connected' with re-issued tokens
     const connectedCheck = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
@@ -1285,8 +1278,8 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(connectedCheck.statusCode, 200);
     const connectedData = JSON.parse(connectedCheck.body).data;
     assert.equal(connectedData.state, 'connected');
-    assert.equal(connectedData.UserToken, null);
-    assert.equal(connectedData.RefreshToken, null);
+    assert.ok(connectedData.UserToken);
+    assert.ok(connectedData.RefreshToken);
 
     // 8. Explicit unpair transitions restoreBinding state to 'unbound'
     const unpairRes = await app.inject({

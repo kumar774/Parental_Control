@@ -126,7 +126,12 @@ fun ConnectToParentScreen(
                     code = currentCode, confirmed = true
                 ).also { storage.saveEnrollment(it) }
                 attempt = operation
-                val result = client.activateHardwareCode(currentCode, hid, operationToken = operation.requestId)
+                val result = client.activateHardwareCode(
+                currentCode,
+                hid,
+                operationToken = operation.requestId,
+                countryCode = ChildRestClient.resolveCountryCode(context)
+            )
                 val isValidNewEnrollment = result.success &&
                     !result.deviceId.isNullOrBlank() &&
                     !result.parentId.isNullOrBlank() &&
@@ -154,6 +159,9 @@ fun ConnectToParentScreen(
                         is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
                             if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
                                 storage.setupStage = SetupStage.STARTED
+                                if (storage.hasConsent) {
+                                    runCatching { client.recordChildConsent(storage) }
+                                }
                                 onCredentialsStored()
                             }
                         }
@@ -277,6 +285,9 @@ fun ConnectToParentScreen(
                                 is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
                                     if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
                                         storage.setupStage = SetupStage.STARTED
+                                        if (storage.hasConsent) {
+                                            runCatching { client.recordChildConsent(storage) }
+                                        }
                                         onCredentialsStored()
                                         return@LaunchedEffect
                                     }

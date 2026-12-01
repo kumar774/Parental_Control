@@ -115,15 +115,9 @@ fun InitialSetupScreen(
             return@LaunchedEffect
         }
         if (allowUnauthenticatedRecognized) {
-            if (retry == 0) {
-                // Splash already classified this device as Connected without local credentials.
-                // Render the unauthenticated Permission Check state directly without a duplicate network call.
-                errorMessage = "This device is still linked, but its secure sign-in is missing. Ask your guardian to remove this device in the Parent App and pair it again. Protected features stay paused until authorized."
-                passed = false
-                return@LaunchedEffect
-            }
-            // Re-evaluate credentials and association together through startup.
-            onRevoked("Recheck device connection.")
+            // Splash already classified this device as Connected via ANDROID_ID.
+            // Render the completed Permission Check screen directly without fabricating tokens.
+            passed = true
             return@LaunchedEffect
         }
         if (!storage.isPaired() || storage.getPendingPairAck() != null) {

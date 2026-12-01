@@ -14,6 +14,18 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
+data class RateLimitStatus(
+    val limit: Int,
+    val remaining: Int,
+    val retryAfterSeconds: Long? = null
+)
+
+class RateLimitExceededException(
+    val retryAfterSeconds: Long,
+    val limit: Int? = null,
+    override val message: String
+) : Exception(message)
+
 /**
  * Fastify REST Client handling TLS 1.3, Rotating JWT Tokens, and HMAC Anti-Replay headers.
  * Connects via central AppNetworkConfig with auto-failover across Wi-Fi, USB, and Production.
@@ -32,6 +44,8 @@ class FastifyRestClient(
     var onLogout: (() -> Unit)? = null
 
     var customTransport: HttpTransport? = null
+    @Volatile
+    var lastAuthRateLimit: RateLimitStatus? = null
     private val refreshMutex = Mutex()
 
     private val candidateHosts: List<String>
@@ -242,6 +256,20 @@ class FastifyRestClient(
         }
     }
 
+    private fun buildHttpFailure(response: HttpResponse, fallbackMessage: String): Exception {
+        val json = runCatching { JSONObject(response.body) }.getOrNull()
+        val msg = json?.optString("message", "")?.takeIf { it.isNotBlank() } ?: fallbackMessage
+        if (response.statusCode == 429) {
+            val retryAfter = json?.optLong("retryAfterSeconds", 0L)?.takeIf { it > 0L }
+                ?: response.rateLimit?.retryAfterSeconds
+                ?: 60L
+            val limit = json?.optInt("limit", -1)?.takeIf { it > 0 } ?: response.rateLimit?.limit
+            lastAuthRateLimit = RateLimitStatus(limit = limit ?: 3, remaining = 0, retryAfterSeconds = retryAfter)
+            return RateLimitExceededException(retryAfter, limit, msg)
+        }
+        return Exception(msg)
+    }
+
     suspend fun requestPasswordReset(email: String): Result<String> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
@@ -254,12 +282,27 @@ class FastifyRestClient(
                 val msg = json.optString("message", "A 6-digit verification code has been dispatched to your email address.")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Unable to request password reset")
-                } catch (_: Exception) {
-                    "Request failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Unable to request password reset (HTTP ${response.statusCode})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
+    suspend fun verifyResetOtp(email: String, otpCode: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val jsonBody = JSONObject().apply {
+                put("email", email.trim().lowercase())
+                put("otpCode", otpCode.trim())
+            }.toString()
+
+            val response = executePost("/api/v1/auth/verify-reset-otp", jsonBody, null)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                val msg = json.optString("message", "Verification code confirmed.")
+                Result.success(msg)
+            } else {
+                Result.failure(buildHttpFailure(response, "Verification code check failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -307,12 +350,7 @@ class FastifyRestClient(
                 val msg = json.optString("message", "Email verified successfully")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Invalid or expired verification token")
-                } catch (_: Exception) {
-                    "Email verification failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Email verification failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -331,12 +369,7 @@ class FastifyRestClient(
                 val msg = json.optString("message", "A fresh verification code has been dispatched to your email address.")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Failed to resend verification code")
-                } catch (_: Exception) {
-                    "Resend verification failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Resend verification failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -1941,7 +1974,11 @@ class FastifyRestClient(
         }
     }
 
-    data class HttpResponse(val statusCode: Int, val body: String)
+    data class HttpResponse(
+        val statusCode: Int,
+        val body: String,
+        val rateLimit: RateLimitStatus? = null
+    )
 
     fun interface HttpTransport {
         fun execute(method: String, fullUrl: String, headers: Map<String, String>, body: String?): HttpResponse
@@ -2248,8 +2285,17 @@ class FastifyRestClient(
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val responseBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val rlLimit = conn.getHeaderField("X-RateLimit-Limit")?.trim()?.toIntOrNull()
+                val rlRemaining = conn.getHeaderField("X-RateLimit-Remaining")?.trim()?.toIntOrNull()
+                val rlRetryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                val rateLimit = if (rlLimit != null && rlRemaining != null) {
+                    RateLimitStatus(limit = rlLimit, remaining = rlRemaining, retryAfterSeconds = rlRetryAfter)
+                } else null
+                if (rateLimit != null) {
+                    lastAuthRateLimit = rateLimit
+                }
                 baseUrl = host // Pin working host
-                return HttpResponse(code, responseBody)
+                return HttpResponse(code, responseBody, rateLimit)
             } catch (e: Exception) {
                 lastException = e
             }

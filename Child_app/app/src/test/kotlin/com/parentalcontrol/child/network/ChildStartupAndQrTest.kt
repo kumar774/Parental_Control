@@ -46,8 +46,12 @@ class ChildStartupAndQrTest {
         nextBody = """{"data":{"IsGuardBind":false,"state":"pairing_incomplete"}}"""
         assertEquals(ChildStartupClassification.IncompleteEnrollment, client.classifyStartupDevice("sn-1"))
 
-        nextBody = """{"data":{"IsGuardBind":true,"state":"connected"}}"""
-        assertEquals(ChildStartupClassification.Connected, client.classifyStartupDevice("sn-1"))
+        nextBody = """{"data":{"IsGuardBind":true,"state":"connected","deviceId":"11111111-1111-4111-8111-111111111111","parentId":"22222222-2222-4222-8222-222222222222","childName":"Kid","UserToken":"jwt-reconnect-token","RefreshToken":"refresh-reconnect-token"}}"""
+        val connected = client.classifyStartupDevice("sn-1")
+        assertTrue(connected is ChildStartupClassification.Connected)
+        assertEquals(true, (connected as ChildStartupClassification.Connected).restored?.restored)
+        assertEquals("jwt-reconnect-token", connected.restored?.deviceToken)
+        assertEquals("refresh-reconnect-token", connected.restored?.refreshToken)
 
         nextBody = """{"data":{"IsGuardBind":false,"state":"parent_inactive"}}"""
         assertEquals(ChildStartupClassification.ParentInactive, client.classifyStartupDevice("sn-1"))

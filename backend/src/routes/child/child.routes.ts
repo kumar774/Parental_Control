@@ -4,7 +4,7 @@ import { z } from 'zod';
 import jwt from 'jsonwebtoken';
 import { eq, and, inArray, sql, desc } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { childDevices, childDeviceConsents, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
+import { childDevices, consents, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
@@ -19,22 +19,11 @@ import {
 } from '../../services/enrollment.service';
 import { sha256 } from '../../utils/crypto-vault';
 
-const childPairSessionRateLimiter = createParentRateLimiter({
-  windowSeconds: 3600,
-  maxRequests: 30,
-  prefix: 'rl:child_pair_session',
-});
-
 const childPairAttemptRateLimiter = createParentRateLimiter({
-  windowSeconds: 900,
-  maxRequests: 10,
-  prefix: 'rl:child_pair_attempt',
-});
-
-const childPairStatusRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 60,
-  prefix: 'rl:child_pair_status',
+  maxRequests: 5,
+  cooldownSeconds: 300,
+  prefix: 'rl:child_pair_attempt',
 });
 
 export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -60,21 +49,66 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
   });
 
-  app.post('/device/restore-binding', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
-    const schema = z.object({
-      hardwareId: z.string().min(4).max(64),
-      installationId: z.string().uuid().optional(),
-      deviceBrand: z.string().max(64).optional(),
-      deviceModel: z.string().max(64).optional(),
-    });
-    const parsed = schema.safeParse(request.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ message: 'Valid hardwareId required' });
-    }
-    return restoreBinding(parsed.data.hardwareId, parsed.data.deviceBrand, parsed.data.deviceModel, parsed.data.installationId);
+  const devicePayloadSchema = z.object({
+    sn: z.string().min(4).max(64).optional(),
+    installationId: z.string().uuid().optional(),
+    brand: z.string().max(100).optional(),
+    model: z.string().max(255).optional(),
+    manufacturer: z.string().max(100).optional(),
+    mac: z.string().max(64).optional(),
+    osVersion: z.string().max(100).optional(),
+    appVersion: z.string().max(100).optional(),
+    mdmType: z.string().max(50).optional(),
+    channel: z.string().max(50).optional(),
+    countryCode: z.string().max(16).optional(),
+    cdkey: z.string().optional(),
+    isGuardUserActive: z.boolean().optional(),
+    operationToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    timestamp: z.union([z.number(), z.string()]).optional(),
   });
 
-  app.post('/qr-claim/wait', { preHandler: [childPairStatusRateLimiter] }, async (request, reply) => {
+  function normalizeDeviceBody(raw: unknown) {
+    const b = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+    return {
+      sn: b.sn ?? b.SN ?? b.hardwareId,
+      installationId: b.installationId ?? b.installation_id,
+      brand: b.brand ?? b.Brand ?? b.deviceBrand,
+      model: b.model ?? b.Model ?? b.deviceModel,
+      manufacturer: b.manufacturer ?? b.Manufacturer,
+      mac: b.mac ?? b.MAC,
+      osVersion: b.osVersion ?? b.OS,
+      appVersion: b.appVersion ?? b.APP,
+      mdmType: b.mdmType ?? b.MdmType,
+      channel: b.channel ?? b.Channel,
+      countryCode: b.countryCode ?? b.CN,
+      cdkey: b.cdkey ?? b.Cdkey,
+      isGuardUserActive: b.isGuardUserActive ?? b.IsGuardUserActive,
+      operationToken: b.operationToken,
+      timestamp: b.timestamp ?? b.Timestamp,
+    };
+  }
+
+  const handleRestoreOrCheckCreate = async (request: any, reply: any) => {
+    const parsed = devicePayloadSchema.safeParse(normalizeDeviceBody(request.body));
+    if (!parsed.success || !parsed.data.sn) {
+      return reply.code(400).send({ message: 'Valid hardwareId or SN required' });
+    }
+    const d = parsed.data;
+    return restoreBinding(d.sn!, d.brand, d.model, d.installationId, {
+      manufacturer: d.manufacturer,
+      mac: d.mac,
+      osVersion: d.osVersion,
+      appVersion: d.appVersion,
+      mdmType: d.mdmType,
+      channel: d.channel,
+      countryCode: d.countryCode,
+    });
+  };
+
+  app.post('/device/restore-binding', handleRestoreOrCheckCreate);
+  app.post('/device/check-create', handleRestoreOrCheckCreate);
+
+  app.post('/qr-claim/wait', async (request, reply) => {
     const schema = z.object({
       sn: z.string().min(4).max(64),
       claimToken: z.string().min(16).max(256),
@@ -134,40 +168,28 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return claimQrEnrollment(parsed.data);
   });
 
-  const childActiveSchema = z.object({
-    SN: z.string().optional(),
-    sn: z.string().optional(),
-    Model: z.string().optional(),
-    model: z.string().optional(),
-    Brand: z.string().optional(),
-    brand: z.string().optional(),
-    MAC: z.string().optional(),
-    mac: z.string().optional(),
-    Cdkey: z.string().optional(),
-    cdkey: z.string().optional(),
-    IsGuardUserActive: z.boolean().optional(),
-    isGuardUserActive: z.boolean().optional(),
-    operationToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  });
-
   const handleChildActive = async (request: any, reply: any) => {
-    const parsed = childActiveSchema.safeParse(request.body || {});
+    const parsed = devicePayloadSchema.safeParse(normalizeDeviceBody(request.body));
     if (!parsed.success) {
       return reply.code(400).send({ statusCode: 400, message: 'Invalid payload' });
     }
     const b = parsed.data;
-    const sn = b.SN || b.sn;
-    const cdkey = b.Cdkey || b.cdkey;
-    if (!sn || !cdkey) {
+    if (!b.sn || !b.cdkey) {
       return reply.code(400).send({ statusCode: 400, message: 'SN and Cdkey are required' });
     }
     return activateByChildCdkey({
-      sn,
-      cdkey,
-      brand: b.Brand || b.brand,
-      model: b.Model || b.model,
-      mac: b.MAC || b.mac,
-      isGuardUserActive: b.IsGuardUserActive ?? b.isGuardUserActive ?? true,
+      sn: b.sn,
+      cdkey: b.cdkey,
+      brand: b.brand,
+      model: b.model,
+      manufacturer: b.manufacturer,
+      mac: b.mac,
+      osVersion: b.osVersion,
+      appVersion: b.appVersion,
+      mdmType: b.mdmType,
+      channel: b.channel,
+      countryCode: b.countryCode,
+      isGuardUserActive: b.isGuardUserActive ?? true,
       operationToken: b.operationToken,
     });
   };
@@ -188,47 +210,36 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return probeChildCdkey({ cdkey });
   });
 
-  const childSigninSchema = z.object({
-    SN: z.string().optional(),
-    sn: z.string().optional(),
-    hardwareId: z.string().optional(),
-    installationId: z.string().uuid().optional(),
-    installation_id: z.string().uuid().optional(),
-    Model: z.string().optional(),
-    model: z.string().optional(),
-    Brand: z.string().optional(),
-    brand: z.string().optional(),
-    MAC: z.string().optional(),
-    mac: z.string().optional(),
-    Timestamp: z.union([z.number(), z.string()]).optional(),
-    timestamp: z.union([z.number(), z.string()]).optional(),
-  });
-
   const handleChildSignin = async (request: any, reply: any) => {
-    const parsed = childSigninSchema.safeParse(request.body || {});
+    const parsed = devicePayloadSchema.safeParse(normalizeDeviceBody(request.body));
     if (!parsed.success) {
       return reply.code(400).send({ statusCode: 400, message: 'Invalid payload' });
     }
     const b = parsed.data;
-    const sn = b.SN || b.sn || b.hardwareId;
-    if (!sn) {
+    if (!b.sn) {
       return reply.code(400).send({ statusCode: 400, message: 'SN is required' });
     }
     return deviceUsersSignin({
-      sn,
-      brand: b.Brand || b.brand,
-      model: b.Model || b.model,
-      mac: b.MAC || b.mac,
-      installationId: b.installationId || b.installation_id,
+      sn: b.sn,
+      brand: b.brand,
+      model: b.model,
+      manufacturer: b.manufacturer,
+      mac: b.mac,
+      osVersion: b.osVersion,
+      appVersion: b.appVersion,
+      mdmType: b.mdmType,
+      channel: b.channel,
+      countryCode: b.countryCode,
+      installationId: b.installationId,
     });
   };
 
-  app.post('/device-users/signin', { preHandler: [childPairStatusRateLimiter] }, handleChildSignin);
-  app.post('/device/probe-hardware', { preHandler: [childPairStatusRateLimiter] }, handleChildSignin);
+  app.post('/device-users/signin', handleChildSignin);
+  app.post('/device/probe-hardware', handleChildSignin);
 
   // Durable child credentials can prove receipt even if the short-lived
   // polling capability expired or was retired by an upgrade.
-  app.post('/setup/ack', {preHandler:[requireChildDeviceAuth,childPairSessionRateLimiter]}, async (request,reply) => {
+  app.post('/setup/ack', {preHandler:[requireChildDeviceAuth]}, async (request,reply) => {
     const body = z.object({sessionId:z.string().uuid()}).safeParse(request.body);
     if (!body.success) return reply.code(400).send({message:'Invalid session'});
     const device = request.childDevice!;
@@ -254,10 +265,17 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         .from(childDevices).where(and(eq(childDevices.id, device.id), eq(childDevices.parentId, device.parentId), eq(childDevices.isUnpaired, false)))
         .for('update').limit(1);
       if (!activeDevice) return reply.code(403).send({ message: 'Device association is no longer active' });
-      await tx.insert(childDeviceConsents).values({ childDeviceId: device.id, policyVersion: parsed.data.policyVersion })
-        .onConflictDoNothing({ target: [childDeviceConsents.childDeviceId, childDeviceConsents.policyVersion] });
-      const [consent] = await tx.select({ policyVersion: childDeviceConsents.policyVersion, consentedAt: childDeviceConsents.consentedAt })
-        .from(childDeviceConsents).where(and(eq(childDeviceConsents.childDeviceId, device.id), eq(childDeviceConsents.policyVersion, parsed.data.policyVersion))).limit(1);
+      await tx.insert(consents).values({
+        subjectType: 'child_device',
+        childDeviceId: device.id,
+        consentType: 'child_device_policy',
+        policyVersion: parsed.data.policyVersion,
+      }).onConflictDoNothing({
+        target: [consents.childDeviceId, consents.policyVersion],
+        where: sql`${consents.subjectType} = 'child_device'`,
+      });
+      const [consent] = await tx.select({ policyVersion: consents.policyVersion, consentedAt: consents.consentedAt })
+        .from(consents).where(and(eq(consents.subjectType, 'child_device'), eq(consents.childDeviceId, device.id), eq(consents.policyVersion, parsed.data.policyVersion))).limit(1);
       if (!consent) throw new Error('Child consent receipt could not be stored');
       return { consentVerified: true, policyVersion: consent.policyVersion, consentedAt: consent.consentedAt.toISOString() };
     });
@@ -365,7 +383,6 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
             isRevoked: true,
             revokedAt: new Date(),
             revocationReason: 'rotated',
-            lastUsedAt: new Date(),
             updatedAt: new Date(),
           })
           .where(

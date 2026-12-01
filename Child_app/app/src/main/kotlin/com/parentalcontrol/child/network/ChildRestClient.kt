@@ -98,7 +98,7 @@ sealed class QrWaitOutcome {
 }
 
 sealed class ChildStartupClassification {
-    data object Connected : ChildStartupClassification()
+    data class Connected(val restored: ChildRestClient.RestoredBindingResult? = null) : ChildStartupClassification()
     data object NewDevice : ChildStartupClassification()
     data object UnboundDevice : ChildStartupClassification()
     data object IncompleteEnrollment : ChildStartupClassification()
@@ -124,6 +124,17 @@ class ChildRestClient(
             if (!debug || url.protocol != "http") return false
             val host = url.host
             return host in DEBUG_ALLOWED_HOSTS || host.startsWith("100.")
+        }
+
+        fun resolveCountryCode(context: android.content.Context? = null): String {
+            if (context != null) {
+                val tm = context.getSystemService(android.content.Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+                val networkIso = tm?.networkCountryIso?.trim()?.uppercase()
+                if (!networkIso.isNullOrBlank() && networkIso.length == 2) return networkIso
+                val simIso = tm?.simCountryIso?.trim()?.uppercase()
+                if (!simIso.isNullOrBlank() && simIso.length == 2) return simIso
+            }
+            return java.util.Locale.getDefault().country.trim().uppercase()
         }
 
         val instance: ChildRestClient by lazy { ChildRestClient() }
@@ -233,14 +244,21 @@ class ChildRestClient(
         sn: String,
         brand: String = Build.BRAND,
         model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-        operationToken: String? = null
+        operationToken: String? = null,
+        countryCode: String = resolveCountryCode()
     ): PairResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("SN", sn)
             put("Cdkey", cdkey)
             put("Brand", brand)
             put("Model", model)
+            put("Manufacturer", Build.MANUFACTURER)
             put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
             put("IsGuardUserActive", true)
             if (!operationToken.isNullOrBlank()) put("operationToken", operationToken)
         }
@@ -268,12 +286,21 @@ class ChildRestClient(
         }
     }
 
-    suspend fun restoreBinding(hardwareId: String): RestoredBindingResult = withContext(Dispatchers.IO) {
+    suspend fun restoreBinding(
+        hardwareId: String,
+        countryCode: String = resolveCountryCode()
+    ): RestoredBindingResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("SN", hardwareId)
             put("Brand", Build.BRAND)
             put("Model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("Manufacturer", Build.MANUFACTURER)
             put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
             put("Timestamp", System.currentTimeMillis())
             put("hardwareId", hardwareId)
             put("installationId", java.util.UUID.nameUUIDFromBytes(hardwareId.toByteArray(Charsets.UTF_8)).toString())
@@ -286,15 +313,15 @@ class ChildRestClient(
             val data = json.optJSONObject("data") ?: json
             val state = data.optionalText("state")
             val isBound = data.optBoolean("IsGuardBind", data.optBoolean("restored", false))
-            if (isBound && !data.optionalText("UserToken").isNullOrBlank() && !data.optionalText("RefreshToken").isNullOrBlank()) {
-                val deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken")
-                val refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken")
+            val deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken")
+            val refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken")
+            if (isBound && !deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank()) {
                 return@withContext RestoredBindingResult(
                     restored = true,
                     state = state ?: "connected",
-                    deviceId = data.optionalText("UserId") ?: data.optionalText("deviceId"),
-                    parentId = data.optionalText("GuardUserId") ?: data.optionalText("parentId"),
-                    childName = data.optionalText("GuardUserName") ?: data.optionalText("childName"),
+                    deviceId = data.optionalText("deviceId") ?: data.optionalText("DeviceId") ?: data.optionalText("UserId"),
+                    parentId = data.optionalText("parentId") ?: data.optionalText("GuardUserId"),
+                    childName = data.optionalText("childName") ?: data.optionalText("Name") ?: data.optionalText("GuardUserName"),
                     setupStep = 4,
                     parentEmail = data.optionalText("GuardUserName") ?: data.optionalText("parentEmail"),
                     deviceToken = deviceToken,
@@ -375,11 +402,14 @@ class ChildRestClient(
         }
     }
 
-    suspend fun classifyStartupDevice(hardwareId: String): ChildStartupClassification {
+    suspend fun classifyStartupDevice(
+        hardwareId: String,
+        countryCode: String = resolveCountryCode()
+    ): ChildStartupClassification {
         return try {
-            val res = restoreBinding(hardwareId)
+            val res = restoreBinding(hardwareId, countryCode = countryCode)
             when (res.state) {
-                "connected" -> ChildStartupClassification.Connected
+                "connected" -> ChildStartupClassification.Connected(res)
                 "new_device" -> ChildStartupClassification.NewDevice
                 "unbound" -> ChildStartupClassification.UnboundDevice
                 "pairing_incomplete" -> ChildStartupClassification.IncompleteEnrollment

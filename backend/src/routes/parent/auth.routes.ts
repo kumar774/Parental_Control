@@ -19,6 +19,7 @@ import {
   parentForgotRateLimiter,
   parentVerifyEmailRateLimiter,
   parentResendVerificationRateLimiter,
+  parentResetPasswordRateLimiter,
 } from '../../middleware/parent-rate-limiter';
 import { emailService } from '../../services/email/index';
 import { getAppSettingsStrict, validGoogleClientId } from '../../services/app-settings.service';
@@ -158,7 +159,7 @@ async function replacePendingOtp(args: { parentId: string; email: string; purpos
       type: args.purpose,
       status: 'pending',
       attempts: 0,
-      maxAttempts: 5,
+      maxAttempts: 3,
       isUsed: false,
       expiresAt: args.expiresAt,
     });
@@ -209,6 +210,62 @@ async function verifyAndConsumeOtp(
     await afterConsume(tx, token);
     return 'consumed';
   });
+}
+
+async function checkOtpWithoutConsuming(
+  email: string,
+  purpose: OtpPurpose,
+  code: string,
+): Promise<'valid' | 'invalid' | 'expired' | 'exhausted'> {
+  return db.transaction(async (tx) => {
+    const [token] = await tx.select().from(parentVerificationTokens)
+      .where(and(sql`LOWER(${parentVerificationTokens.email}) = ${email}`, eq(parentVerificationTokens.type, purpose)))
+      .orderBy(desc(parentVerificationTokens.createdAt)).for('update').limit(1);
+    if (!token) return 'invalid';
+    if (token.attempts >= token.maxAttempts) return 'exhausted';
+    if (token.status !== 'pending' || token.isUsed) return 'invalid';
+    const now = new Date();
+    if (token.expiresAt.getTime() <= now.getTime()) return 'expired';
+
+    if (!isVerificationOtpMatch(code, purpose, email, token.tokenHash, token.createdAt)) {
+      const nextAttempts = token.attempts + 1;
+      await tx.update(parentVerificationTokens).set({
+        attempts: nextAttempts,
+        ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
+      }).where(and(
+        eq(parentVerificationTokens.id, token.id),
+        eq(parentVerificationTokens.status, 'pending'),
+        eq(parentVerificationTokens.isUsed, false),
+        gt(parentVerificationTokens.expiresAt, now),
+        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
+      ));
+      return nextAttempts >= token.maxAttempts ? 'exhausted' : 'invalid';
+    }
+    return 'valid';
+  });
+}
+
+async function getPendingOtpCooldownSeconds(
+  email: string,
+  purpose: OtpPurpose,
+  minIntervalSeconds = 60,
+): Promise<number> {
+  const [latest] = await db
+    .select({ createdAt: parentVerificationTokens.createdAt })
+    .from(parentVerificationTokens)
+    .where(and(
+      sql`LOWER(${parentVerificationTokens.email}) = ${email}`,
+      eq(parentVerificationTokens.type, purpose),
+      eq(parentVerificationTokens.status, 'pending'),
+      eq(parentVerificationTokens.isUsed, false),
+    ))
+    .orderBy(desc(parentVerificationTokens.createdAt))
+    .limit(1);
+  if (!latest) return 0;
+  const elapsedMs = Date.now() - latest.createdAt.getTime();
+  const minMs = minIntervalSeconds * 1000;
+  if (elapsedMs >= minMs) return 0;
+  return Math.max(1, Math.ceil((minMs - elapsedMs) / 1000));
 }
 
 /**
@@ -416,9 +473,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             type: 'email_verification',
             status: 'pending',
             attempts: 0,
-            maxAttempts: 5,
+            maxAttempts: 3,
             isUsed: false,
-            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
+            expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
           });
 
           return {
@@ -451,7 +508,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             tokenHash,
             deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
             ipAddress: request.ip,
-            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+            expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
           });
 
           return {
@@ -604,7 +661,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       tokenHash,
       deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
       ipAddress: request.ip,
-      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
     });
 
     return reply.send({
@@ -849,7 +906,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       tokenHash,
       deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App (Google Auth)',
       ipAddress: request.ip,
-      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
     });
 
     return reply.send({
@@ -1010,7 +1067,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         tokenHash,
         deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App (Google Complete Profile)',
         ipAddress: request.ip,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
       });
 
       return {
@@ -1200,7 +1257,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         tokenHash: newTokenHash,
         deviceInfo: (request.headers['user-agent'] as string) || record.deviceInfo,
         ipAddress: request.ip,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
       });
 
       return {
@@ -1295,9 +1352,10 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
     if (!user) {
       await verifyDummyPassword(normalizedEmail);
-      return reply.send({
-        statusCode: 200,
-        message: 'If the email exists, a verification code has been dispatched.',
+      return reply.status(404).send({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'No account found with this email address.',
       });
     }
 
@@ -1309,13 +1367,25 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
+    const resendCooldown = await getPendingOtpCooldownSeconds(normalizedEmail, 'password_reset', 60);
+    if (resendCooldown > 0) {
+      reply.header('Retry-After', String(resendCooldown));
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        cooldownType: 'resend',
+        retryAfterSeconds: resendCooldown,
+        message: `Please wait ${resendCooldown}s before requesting another verification code.`,
+      });
+    }
+
     // Cryptographically secure 6-digit verification code with server-secret HMAC
     const rawCode = crypto.randomInt(100000, 1000000).toString();
     const tokenHash = hashVerificationOtp(rawCode, 'password_reset', normalizedEmail);
 
     await replacePendingOtp({
       parentId: user.id, email: normalizedEmail, purpose: 'password_reset', tokenHash,
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     });
 
     // Actually dispatch email via operational transport or emailService. Do not claim success unless delivered.
@@ -1325,7 +1395,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         ? await transport.sendVerificationEmail(
             normalizedEmail,
             'Your Guardian Account Password Reset Code',
-            `Your 6-digit verification code is: ${rawCode}. This code expires in 15 minutes.`,
+            `Your 6-digit verification code is: ${rawCode}. This code expires in 10 minutes.`,
             rawCode
           )
         : await emailService.sendPasswordResetEmail(normalizedEmail, rawCode);
@@ -1349,7 +1419,54 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
     return reply.send({
       statusCode: 200,
+      resendCooldownSeconds: 60,
       message: 'A 6-digit verification code has been dispatched to your email address.',
+    });
+  });
+
+  /**
+   * POST /verify-reset-otp
+   * Validates the 6-digit password reset OTP before the user sets a new password.
+   * Rate-limited (3 attempts / 5 min -> 10 min lockout) and enforces 3-attempt token exhaustion.
+   */
+  app.post('/verify-reset-otp', { preHandler: [parentResetPasswordRateLimiter] }, async (request, reply) => {
+    const schema = z.object({
+      email: z.string().email(),
+      otpCode: z.string().regex(/^[0-9]{6}$/, 'Please enter a valid 6-digit verification code'),
+    });
+    const parsed = schema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: parsed.error.errors[0]?.message || 'Valid email and 6-digit code are required',
+      });
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const result = await checkOtpWithoutConsuming(normalizedEmail, 'password_reset', parsed.data.otpCode.trim());
+    if (result === 'valid') {
+      return reply.send({ statusCode: 200, verified: true, message: 'Verification code confirmed.' });
+    }
+    if (result === 'expired') {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Verification code has expired (10-minute limit). Please request a new code.',
+      });
+    }
+    if (result === 'exhausted') {
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        retryAfterSeconds: 600,
+        message: 'Too many incorrect code attempts. Please request a new verification code.',
+      });
+    }
+    return reply.status(400).send({
+      statusCode: 400,
+      error: 'Bad Request',
+      message: 'Invalid verification code. Please check your email and try again.',
     });
   });
 
@@ -1357,10 +1474,10 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
    * POST /reset-password
    * Resets account password using verified token/otpCode.
    * Does not require active SMTP transport — valid unexpired single-use OTP is sufficient.
-   * Enforces brute-force protection (max 5 attempts), token expiration, single-use invalidation,
+   * Enforces brute-force protection (max 3 attempts), token expiration, single-use invalidation,
    * updates password hash, and atomically revokes all active refresh sessions.
    */
-  app.post('/reset-password', async (request, reply) => {
+  app.post('/reset-password', { preHandler: [parentResetPasswordRateLimiter] }, async (request, reply) => {
     const parsed = resetPasswordSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -1488,13 +1605,25 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
+    const resendCooldown = await getPendingOtpCooldownSeconds(normalizedEmail, 'email_verification', 60);
+    if (resendCooldown > 0) {
+      reply.header('Retry-After', String(resendCooldown));
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        cooldownType: 'resend',
+        retryAfterSeconds: resendCooldown,
+        message: `Please wait ${resendCooldown}s before requesting another verification code.`,
+      });
+    }
+
     // Cryptographically secure fresh 6-digit verification code with server-secret HMAC
     const rawCode = crypto.randomInt(100000, 1000000).toString();
     const tokenHash = hashVerificationOtp(rawCode, 'email_verification', normalizedEmail);
 
     await replacePendingOtp({
       parentId: user.id, email: normalizedEmail, purpose: 'email_verification', tokenHash,
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     });
 
     try {

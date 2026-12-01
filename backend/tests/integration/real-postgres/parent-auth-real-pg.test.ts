@@ -565,7 +565,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(reuseResetRes.statusCode, 401, 'Reusing a consumed reset OTP must be rejected');
   });
 
-  it('10. Brute-force protection: locks password reset OTP after 5 failed attempts in PostgreSQL', async () => {
+  it('10. Brute-force protection: locks password reset OTP after 3 failed attempts in PostgreSQL', async () => {
     setEmailConfiguredOverrideForTest(true);
     const testEmail = `parent-bruteforce-${Date.now()}@example.test`;
 
@@ -588,8 +588,8 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     const realOtp = lastDispatchedOtpForTest!;
     assert.ok(realOtp);
 
-    // Submit invalid OTP 4 times -> 401
-    for (let i = 1; i <= 4; i++) {
+    // Submit invalid OTP 2 times -> 401
+    for (let i = 1; i <= 2; i++) {
       const failRes = await readyApp!.inject({
         method: 'POST',
         url: '/api/v1/auth/reset-password',
@@ -602,8 +602,8 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       assert.equal(failRes.statusCode, 401);
     }
 
-    // 5th failed attempt -> 429 Too Many Requests
-    const fifthRes = await readyApp!.inject({
+    // 3rd failed attempt -> 429 Too Many Requests
+    const thirdRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
@@ -612,9 +612,9 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         newPassword: updatedPassword,
       },
     });
-    assert.equal(fifthRes.statusCode, 429, '5th failed attempt must trigger 429');
+    assert.equal(thirdRes.statusCode, 429, '3rd failed attempt must trigger 429');
 
-    // Now even if the attacker guesses the real OTP on the 6th attempt, it is locked
+    // Now even if the attacker guesses the real OTP on the 4th attempt, it is locked
     const lockedRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
@@ -1203,21 +1203,19 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.ok(tokenAfter1);
     assert.strictEqual(tokenAfter1.attempts, 1, 'Database attempt counter must be atomically incremented to 1');
 
-    // 4. Exhaust remaining attempts (attempts 2, 3, 4, 5)
-    for (let i = 2; i <= 4; i++) {
-      const wrongRes = await readyApp!.inject({
-        method: 'POST',
-        url: '/api/v1/auth/verify-email',
-        payload: { email: testEmail, otpCode: `00000${i}` },
-      });
-      assert.equal(wrongRes.statusCode, 400);
-    }
+    // 4. Exhaust remaining attempts (attempt 2 -> 400, attempt 3 -> 429)
+    const wrongRes2 = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/verify-email',
+      payload: { email: testEmail, otpCode: '000002' },
+    });
+    assert.equal(wrongRes2.statusCode, 400);
 
-    // 5th attempt exhausts maxAttempts (5) -> HTTP 429
+    // 3rd attempt exhausts maxAttempts (3) -> HTTP 429
     const lockoutRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/verify-email',
-      payload: { email: testEmail, otpCode: '000005' },
+      payload: { email: testEmail, otpCode: '000003' },
     });
     assert.equal(lockoutRes.statusCode, 429);
     assert.match(lockoutRes.json().message, /Maximum verification attempts exceeded/i);
@@ -1272,7 +1270,11 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(initialToken.status, 'pending');
     assert.equal(initialToken.isUsed, false);
 
-    // 2. Resend verification OTP (generates new OTP and invalidates previous token)
+    // 2. Advance past the 60s server-side resend cooldown, then resend verification OTP
+    await db
+      .update(parentVerificationTokens)
+      .set({ createdAt: new Date(Date.now() - 65_000) })
+      .where(eq(parentVerificationTokens.id, initialToken.id));
     capturedOtp = null;
     const resendRes = await readyApp!.inject({
       method: 'POST',

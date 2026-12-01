@@ -50,7 +50,7 @@ async function ensurePairingMigrationsInTest(): Promise<void> {
         SELECT count(*)::int AS count 
         FROM information_schema.tables 
         WHERE table_schema = 'public' 
-          AND table_name = 'parent_consents'
+          AND table_name IN ('consents', 'parent_consents')
       `);
       if (Number(consentCheck.rows[0]?.count) < 1) {
         const fs = await import('fs');

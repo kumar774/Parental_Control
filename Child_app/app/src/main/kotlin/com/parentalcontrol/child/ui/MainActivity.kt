@@ -131,11 +131,32 @@ class MainActivity : ComponentActivity() {
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.CredentialsInvalid -> {
                                         val hid = storage.getHardwareId()
-                                        when (client.classifyStartupDevice(hid)) {
+                                        val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
+                                        when (val c = client.classifyStartupDevice(hid, countryCode = cn)) {
                                             is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
-                                                recognizedWithoutCredentials = true
-                                                setupStage = SetupStage.STARTED
-                                                paired = false
+                                                val restored = c.restored
+                                                if (restored != null && restored.restored &&
+                                                    !restored.deviceId.isNullOrBlank() &&
+                                                    !restored.parentId.isNullOrBlank() &&
+                                                    !restored.deviceToken.isNullOrBlank() &&
+                                                    !restored.refreshToken.isNullOrBlank()
+                                                ) {
+                                                    storage.savePairingSession(
+                                                        deviceId = restored.deviceId,
+                                                        deviceToken = restored.deviceToken,
+                                                        parentId = restored.parentId,
+                                                        childName = restored.childName ?: "Child",
+                                                        refreshToken = restored.refreshToken
+                                                    )
+                                                    storage.setupStage = SetupStage.STARTED
+                                                    setupStage = SetupStage.STARTED
+                                                    paired = true
+                                                    recognizedWithoutCredentials = false
+                                                } else {
+                                                    recognizedWithoutCredentials = true
+                                                    setupStage = SetupStage.STARTED
+                                                    paired = false
+                                                }
                                             }
                                             is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
                                                 parentInactive = true
@@ -167,13 +188,32 @@ class MainActivity : ComponentActivity() {
                         } else {
                             // Centralized startup association classification
                             val hid = storage.getHardwareId()
-                            when (client.classifyStartupDevice(hid)) {
+                            val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
+                            when (val c = client.classifyStartupDevice(hid, countryCode = cn)) {
                                 is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
-                                    // Existing completed association: navigate directly to Permission Check Page
-                                    // without entering ordinary pairing or fabricating authentication.
-                                    recognizedWithoutCredentials = true
-                                    setupStage = SetupStage.STARTED
-                                    paired = false
+                                    val restored = c.restored
+                                    if (restored != null && restored.restored &&
+                                        !restored.deviceId.isNullOrBlank() &&
+                                        !restored.parentId.isNullOrBlank() &&
+                                        !restored.deviceToken.isNullOrBlank() &&
+                                        !restored.refreshToken.isNullOrBlank()
+                                    ) {
+                                        storage.savePairingSession(
+                                            deviceId = restored.deviceId,
+                                            deviceToken = restored.deviceToken,
+                                            parentId = restored.parentId,
+                                            childName = restored.childName ?: "Child",
+                                            refreshToken = restored.refreshToken
+                                        )
+                                        storage.setupStage = SetupStage.STARTED
+                                        setupStage = SetupStage.STARTED
+                                        paired = true
+                                        recognizedWithoutCredentials = false
+                                    } else {
+                                        recognizedWithoutCredentials = true
+                                        setupStage = SetupStage.STARTED
+                                        paired = false
+                                    }
                                 }
                                 is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
                                 is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice -> {
