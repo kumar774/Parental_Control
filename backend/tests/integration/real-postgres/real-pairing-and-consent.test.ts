@@ -91,6 +91,15 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     }
   });
 
+  function signChild(sn: string, widevineId = '') {
+    const Timestamp = Date.now();
+    const Sign = crypto
+      .createHmac('sha256', env.CHILD_REQUEST_SIGNING_SECRET)
+      .update(`${sn.trim()}|${widevineId.trim()}|${Timestamp}`)
+      .digest('hex');
+    return { Timestamp, Sign };
+  }
+
   async function pairChildWithGuard(code: string, sn: string, deviceName = 'Test Child Phone') {
     // 1. Parent authenticates and obtains the active enrollment session and permanent code.
     const bindCodeRes = await app.inject({
@@ -116,7 +125,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const signinRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
-      payload: { sn, model: deviceName },
+      payload: { sn, model: deviceName, ...signChild(sn) },
     });
     assert.equal(signinRes.statusCode, 200, signinRes.body);
     const signinJson = JSON.parse(signinRes.body);
@@ -454,7 +463,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(activeTokens.length, 1, 'Must have exactly one active token');
   });
 
-  it('8. Device unpair succeeds with Bearer token and revokes credentials', async () => {
+  it('8. Child self-unpair with Bearer token returns 404 (endpoint removed) and preserves pairing', async () => {
     const sn = `SN-UNPAIR-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Unpair Phone');
 
@@ -463,25 +472,23 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       url: '/api/v1/child/unpair',
       headers: { authorization: `Bearer ${pair.deviceToken}` },
     });
-    assert.equal(unpairRes.statusCode, 200);
-    const unpairJson = JSON.parse(unpairRes.body);
-    assert.equal(unpairJson.status, 'unpaired');
+    assert.equal(unpairRes.statusCode, 404);
 
-    // Verify in real database
+    // Verify in real database that device remains paired and token remains active
     const [device] = await conn.db
       .select()
       .from(childDevices)
       .where(eq(childDevices.id, pair.deviceId));
-    assert.equal(device.isUnpaired, true);
+    assert.equal(device.isUnpaired, false);
 
     const activeTokens = await conn.db
       .select()
       .from(childDeviceTokens)
       .where(and(eq(childDeviceTokens.deviceId, pair.deviceId), eq(childDeviceTokens.isRevoked, false)));
-    assert.equal(activeTokens.length, 0, 'All tokens must be revoked after unpair');
+    assert.equal(activeTokens.length, 1, 'Tokens must remain active when child attempts self-unpair');
   });
 
-  it('9. Device unpair succeeds with expired access token when valid refresh token is provided', async () => {
+  it('9. Child self-unpair with refresh token also returns 404', async () => {
     const sn = `SN-UNPAIR-EXPIRED-${Date.now()}`;
     const pair = await pairChildWithGuard(parentBindingCode, sn, 'Unpair Expired Phone');
 
@@ -498,13 +505,13 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       headers: { authorization: `Bearer ${expiredToken}` },
       payload: { refreshToken: pair.refreshToken },
     });
-    assert.equal(unpairRes.statusCode, 200);
+    assert.equal(unpairRes.statusCode, 404);
 
     const [device] = await conn.db
       .select()
       .from(childDevices)
       .where(eq(childDevices.id, pair.deviceId));
-    assert.equal(device.isUnpaired, true);
+    assert.equal(device.isUnpaired, false);
   });
 
   it('10. Multi-Device Binding under Same Parent Account', async () => {
@@ -712,7 +719,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const restoreRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device/restore-binding',
-      payload: { hardwareId: sn, deviceBrand: 'Vivo', deviceModel: 'Restore Phone', OS: 'Android 14', APP: '1.0.0-PROD' },
+      payload: { hardwareId: sn, deviceBrand: 'Vivo', deviceModel: 'Restore Phone', OS: 'Android 14', APP: '1.0.0-PROD', ...signChild(sn) },
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
@@ -727,7 +734,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const signinRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
-      payload: { sn, Brand: 'Vivo', Model: 'Restore Phone' },
+      payload: { sn, Brand: 'Vivo', Model: 'Restore Phone', ...signChild(sn) },
     });
     assert.equal(signinRes.statusCode, 200);
     const signinJson = JSON.parse(signinRes.body);
@@ -777,7 +784,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const restoreRes = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device/restore-binding',
-      payload: { hardwareId: sn },
+      payload: { hardwareId: sn, ...signChild(sn) },
     });
     assert.equal(restoreRes.statusCode, 200);
     const restoreJson = JSON.parse(restoreRes.body);
@@ -989,14 +996,14 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.ok(deviceAfter.bindingCompletedAt);
   });
 
-  it('17. Parent removal and child unpair serialize without leaving active session or tokens', async () => {
+  it('17. Parent removal unpairs device cleanly while child self-unpair returns 404', async () => {
     const pair = await pairChildWithGuard(parentBindingCode, `SN-UNPAIR-RACE-${Date.now()}`, 'Unpair Race Phone');
 
     const [parentRemoval, childUnpair] = await Promise.all([
       app.inject({ method: 'DELETE', url: `/api/v1/devices/${pair.deviceId}`, headers: { authorization: `Bearer ${testParentAccessToken}` } }),
       app.inject({ method: 'POST', url: '/api/v1/child/unpair', headers: { authorization: `Bearer ${pair.deviceToken}` }, payload: {} }),
     ]);
-    assert.ok([200, 401].includes(childUnpair.statusCode), childUnpair.body);
+    assert.equal(childUnpair.statusCode, 404, childUnpair.body);
     assert.equal(parentRemoval.statusCode, 200, parentRemoval.body);
     const [device] = await conn.db.select().from(childDevices).where(eq(childDevices.id, pair.deviceId));
     const [activeTokens] = await conn.db.select({ count: sql<number>`count(*)::int` }).from(childDeviceTokens)
@@ -1273,7 +1280,7 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const connectedCheck = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device-users/signin',
-      payload: { SN: sn },
+      payload: { SN: sn, ...signChild(sn) },
     });
     assert.equal(connectedCheck.statusCode, 200);
     const connectedData = JSON.parse(connectedCheck.body).data;
@@ -1292,9 +1299,51 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const restoreAfterUnpair = await app.inject({
       method: 'POST',
       url: '/api/v1/child/device/restore-binding',
-      payload: { hardwareId: sn },
+      payload: { hardwareId: sn, ...signChild(sn) },
     });
     assert.equal(restoreAfterUnpair.statusCode, 200);
     assert.equal(JSON.parse(restoreAfterUnpair.body).state, 'unbound');
+  });
+
+  it('20. Widevine MediaDrm ID persists on enrollment and restores device even if SN changes', async () => {
+    const sn = `SN-WV-ORIG-${Date.now()}`;
+    const widevineId = crypto.createHash('sha256').update(`wv-${Date.now()}`).digest('hex');
+
+    const bindCodeRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/devices/guards/bind-code',
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(bindCodeRes.statusCode, 200, bindCodeRes.body);
+
+    const activeRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/systems/active',
+      payload: { cdkey: parentBindingCode, sn, model: 'Widevine Phone', widevineId },
+    });
+    assert.equal(activeRes.statusCode, 200, activeRes.body);
+    const activeJson = JSON.parse(activeRes.body);
+    const deviceId = activeJson.data.childDeviceId;
+    const sessionId = activeJson.data.sessionId;
+    const deviceToken = activeJson.data.token;
+
+    const ackRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/ack',
+      headers: { authorization: `Bearer ${deviceToken}` },
+      payload: { sessionId },
+    });
+    assert.equal(ackRes.statusCode, 200, ackRes.body);
+
+    const newSn = `SN-WV-NEW-${Date.now()}`;
+    const restoreRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/device/restore-binding',
+      payload: { hardwareId: newSn, widevineId, ...signChild(newSn, widevineId) },
+    });
+    assert.equal(restoreRes.statusCode, 200, restoreRes.body);
+    const restoreJson = JSON.parse(restoreRes.body);
+    assert.equal(restoreJson.restored, true);
+    assert.equal(restoreJson.deviceId, deviceId);
   });
 });

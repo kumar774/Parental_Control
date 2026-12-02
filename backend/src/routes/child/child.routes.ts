@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
-import { eq, and, inArray, sql, desc } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
 import { childDevices, consents, pairingSessions, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { env } from '../../config/env';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
-import { requireChildDeviceAuth, ChildDeviceJwtPayload } from '../../middleware/child-auth.guard';
+import { requireChildDeviceAuth } from '../../middleware/child-auth.guard';
 import {
   ackChildWithDeviceAuth,
   restoreBinding,
@@ -61,10 +61,12 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     mdmType: z.string().max(50).optional(),
     channel: z.string().max(50).optional(),
     countryCode: z.string().max(16).optional(),
+    widevineId: z.string().max(128).optional(),
     cdkey: z.string().optional(),
     isGuardUserActive: z.boolean().optional(),
     operationToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     timestamp: z.union([z.number(), z.string()]).optional(),
+    sign: z.string().max(128).optional(),
   });
 
   function normalizeDeviceBody(raw: unknown) {
@@ -81,11 +83,48 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       mdmType: b.mdmType ?? b.MdmType,
       channel: b.channel ?? b.Channel,
       countryCode: b.countryCode ?? b.CN,
+      widevineId: b.widevineId ?? b.widevine_id ?? b.WidevineId,
       cdkey: b.cdkey ?? b.Cdkey,
       isGuardUserActive: b.isGuardUserActive ?? b.IsGuardUserActive,
       operationToken: b.operationToken,
       timestamp: b.timestamp ?? b.Timestamp,
+      sign: b.sign ?? b.Sign,
     };
+  }
+
+  function verifyChildSignedRequest(params: {
+    sn: string;
+    widevineId?: string;
+    timestamp?: number | string;
+    sign?: string;
+  }): { ok: true } | { ok: false; status: number; code: string; message: string } {
+    if (params.timestamp === undefined || params.timestamp === null || String(params.timestamp).trim() === '') {
+      return { ok: false, status: 401, code: 'REQUEST_TIMESTAMP_EXPIRED', message: 'Valid request timestamp is required' };
+    }
+    const rawTsStr = String(params.timestamp).trim();
+    const numericTs = Number(rawTsStr);
+    if (!Number.isFinite(numericTs) || numericTs <= 0) {
+      return { ok: false, status: 401, code: 'REQUEST_TIMESTAMP_EXPIRED', message: 'Malformed request timestamp' };
+    }
+    const tsMs = numericTs < 1_000_000_000_000 ? numericTs * 1000 : numericTs;
+    if (Math.abs(Date.now() - tsMs) > 5 * 60 * 1000) {
+      return { ok: false, status: 401, code: 'REQUEST_TIMESTAMP_EXPIRED', message: 'Request timestamp outside 5-minute window' };
+    }
+    const providedSign = (params.sign || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(providedSign)) {
+      return { ok: false, status: 401, code: 'INVALID_REQUEST_SIGNATURE', message: 'Valid HMAC request signature is required' };
+    }
+    const canonical = `${params.sn.trim()}|${(params.widevineId || '').trim()}|${rawTsStr}`;
+    const expectedSign = crypto
+      .createHmac('sha256', env.CHILD_REQUEST_SIGNING_SECRET)
+      .update(canonical)
+      .digest('hex');
+    const providedBuf = Buffer.from(providedSign, 'hex');
+    const expectedBuf = Buffer.from(expectedSign, 'hex');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      return { ok: false, status: 401, code: 'INVALID_REQUEST_SIGNATURE', message: 'Invalid request signature' };
+    }
+    return { ok: true };
   }
 
   const handleRestoreOrCheckCreate = async (request: any, reply: any) => {
@@ -94,6 +133,15 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       return reply.code(400).send({ message: 'Valid hardwareId or SN required' });
     }
     const d = parsed.data;
+    const sigCheck = verifyChildSignedRequest({
+      sn: d.sn!,
+      widevineId: d.widevineId,
+      timestamp: d.timestamp,
+      sign: d.sign,
+    });
+    if (!sigCheck.ok) {
+      return reply.code(sigCheck.status).send({ statusCode: sigCheck.status, code: sigCheck.code, message: sigCheck.message });
+    }
     return restoreBinding(d.sn!, d.brand, d.model, d.installationId, {
       manufacturer: d.manufacturer,
       mac: d.mac,
@@ -102,6 +150,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       mdmType: d.mdmType,
       channel: d.channel,
       countryCode: d.countryCode,
+      widevineId: d.widevineId,
     });
   };
 
@@ -156,16 +205,32 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   });
 
   app.post('/qr-claim', { preHandler: [childPairAttemptRateLimiter] }, async (request, reply) => {
-    const schema = z.object({
+    const raw = (request.body && typeof request.body === 'object' ? request.body : {}) as Record<string, any>;
+    const normalized = normalizeDeviceBody(raw);
+    const schema = devicePayloadSchema.extend({
       sn: z.string().min(4).max(64),
       claimToken: z.string().min(16).max(256),
-      installationId: z.string().uuid().optional(),
     });
-    const parsed = schema.safeParse(request.body || {});
+    const parsed = schema.safeParse({ ...normalized, claimToken: raw.claimToken });
     if (!parsed.success) {
       return reply.code(400).send({ statusCode: 400, message: 'Valid sn and claimToken required' });
     }
-    return claimQrEnrollment(parsed.data);
+    const d = parsed.data;
+    return claimQrEnrollment({
+      sn: d.sn,
+      claimToken: d.claimToken,
+      installationId: d.installationId,
+      widevineId: d.widevineId,
+      brand: d.brand,
+      model: d.model,
+      manufacturer: d.manufacturer,
+      mac: d.mac,
+      osVersion: d.osVersion,
+      appVersion: d.appVersion,
+      mdmType: d.mdmType,
+      channel: d.channel,
+      countryCode: d.countryCode,
+    });
   });
 
   const handleChildActive = async (request: any, reply: any) => {
@@ -189,6 +254,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       mdmType: b.mdmType,
       channel: b.channel,
       countryCode: b.countryCode,
+      widevineId: b.widevineId,
       isGuardUserActive: b.isGuardUserActive ?? true,
       operationToken: b.operationToken,
     });
@@ -219,6 +285,15 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     if (!b.sn) {
       return reply.code(400).send({ statusCode: 400, message: 'SN is required' });
     }
+    const sigCheck = verifyChildSignedRequest({
+      sn: b.sn,
+      widevineId: b.widevineId,
+      timestamp: b.timestamp,
+      sign: b.sign,
+    });
+    if (!sigCheck.ok) {
+      return reply.code(sigCheck.status).send({ statusCode: sigCheck.status, code: sigCheck.code, message: sigCheck.message });
+    }
     return deviceUsersSignin({
       sn: b.sn,
       brand: b.brand,
@@ -230,6 +305,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       mdmType: b.mdmType,
       channel: b.channel,
       countryCode: b.countryCode,
+      widevineId: b.widevineId,
       installationId: b.installationId,
     });
   };
@@ -503,177 +579,5 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       deviceId: device.id,
       serverTime: new Date().toISOString(),
     });
-  });
-
-  /**
-   * POST /api/v1/child/unpair
-   * Authenticated device-side unpair and credential revocation.
-   * Supports:
-   * 1. Standard Authorization: Bearer <access_token>
-   * 2. If access token is expired or omitted, authenticates via valid unrevoked refreshToken payload in body.
-   * Transactionally revokes all active device credentials and marks device unpaired.
-   * Returns explicit unpair status semantics ({ statusCode: 200, status: 'unpaired', message: '...', deviceId }).
-   */
-  app.post('/unpair', async (request, reply) => {
-    const childUnpairSchema = z.object({
-      refreshToken: z.string().min(16).optional(),
-      reason: z.string().max(255).optional(),
-    });
-
-    const parsed = childUnpairSchema.safeParse(request.body || {});
-    if (!parsed.success) return reply.status(400).send({ statusCode: 400, message: 'Invalid unpair payload' });
-    const bodyRefreshToken = parsed.data.refreshToken;
-    const authHeader = request.headers.authorization;
-
-    const result = await db.transaction(async (tx) => {
-      const respond = <T>(statusCode: number, body: T) => ({ statusCode, body });
-      let targetDeviceId: string | null = null;
-      let candidateTokenId: string | null = null;
-      let candidateParentId: string | null = null;
-      let candidateWasRefresh = false;
-
-      // Read a candidate first; lock session -> device -> token below, matching removal/ACK order.
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.substring(7);
-        try {
-          const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ChildDeviceJwtPayload;
-          if (decoded?.deviceId && decoded?.role === 'child' && decoded?.jti) {
-            const [candidate] = await tx
-              .select({ id: childDeviceTokens.id, deviceId: childDeviceTokens.deviceId, parentId: childDeviceTokens.parentId, isRevoked: childDeviceTokens.isRevoked })
-              .from(childDeviceTokens)
-              .where(
-                and(
-                  eq(childDeviceTokens.deviceId, decoded.deviceId),
-                  eq(childDeviceTokens.currentJti, decoded.jti),
-                  eq(childDeviceTokens.isRevoked, false)
-                )
-              )
-              .limit(1);
-
-            if (candidate) {
-              targetDeviceId = candidate.deviceId;
-              candidateTokenId = candidate.id;
-              candidateParentId = candidate.parentId;
-            }
-          }
-        } catch (_e) {
-          // Access token expired or invalid; fallback to refresh token if provided
-        }
-      }
-
-      // Refresh-token lookup also stays read-only until the session/device rows are locked.
-      if (!targetDeviceId && bodyRefreshToken) {
-        const tokenHash = crypto.createHash('sha256').update(bodyRefreshToken).digest('hex');
-        const [candidate] = await tx
-          .select({ id: childDeviceTokens.id, deviceId: childDeviceTokens.deviceId, parentId: childDeviceTokens.parentId, isRevoked: childDeviceTokens.isRevoked, revocationReason: childDeviceTokens.revocationReason })
-          .from(childDeviceTokens)
-          .where(
-            and(
-              eq(childDeviceTokens.refreshTokenHash, tokenHash),
-              sql`${childDeviceTokens.expiresAt} > NOW()`
-            )
-          )
-          .limit(1);
-
-        if (candidate && (!candidate.isRevoked || candidate.revocationReason === 'child_unpair')) {
-          targetDeviceId = candidate.deviceId;
-          candidateTokenId = candidate.id;
-          candidateParentId = candidate.parentId;
-          candidateWasRefresh = true;
-        }
-      }
-
-      if (!targetDeviceId) {
-        return respond(401, {
-          statusCode: 401,
-          error: 'Unauthorized',
-          message: 'Authentication required to unpair device (valid access token or refresh token required)',
-        });
-      }
-
-      // Use the same parent -> session -> device -> credential lock order as enrollment.
-      await tx.select({ id: parentUsers.id }).from(parentUsers)
-        .where(eq(parentUsers.id, candidateParentId!)).for('update').limit(1);
-
-      // Pairing ACK and retirement lock session rows before the device row.
-      await tx.select({ id: pairingSessions.id }).from(pairingSessions)
-        .where(and(eq(pairingSessions.childDeviceId, targetDeviceId), inArray(pairingSessions.status, ['pending', 'connecting'])))
-        .orderBy(desc(pairingSessions.createdAt)).for('update');
-
-      const [device] = await tx
-        .select()
-        .from(childDevices)
-        .where(eq(childDevices.id, targetDeviceId))
-        .for('update')
-        .limit(1);
-
-      if (!device) {
-        return respond(404, {
-          statusCode: 404,
-          error: 'Not Found',
-          message: 'Child device not found',
-        });
-      }
-
-      const [tokenRecord] = await tx.select().from(childDeviceTokens)
-        .where(and(eq(childDeviceTokens.id, candidateTokenId!), eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.parentId, candidateParentId!)))
-        .for('update').limit(1);
-      if (!tokenRecord || device.parentId !== candidateParentId || (candidateWasRefresh && tokenRecord.expiresAt.getTime() <= Date.now())) {
-        return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Authentication required to unpair device' });
-      }
-
-      // Idempotent: if device already unpaired, return explicit unpair status
-      if (device.isUnpaired) {
-        if (!candidateWasRefresh || !tokenRecord.isRevoked || tokenRecord.revocationReason !== 'child_unpair') {
-          return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Device association was removed by its parent' });
-        }
-        return respond(200, {
-          statusCode: 200,
-          status: 'unpaired',
-          message: 'Device already unpaired',
-          deviceId: device.id,
-        });
-      }
-      if (tokenRecord.isRevoked) {
-        return respond(401, { statusCode: 401, error: 'Unauthorized', message: 'Device credentials have been revoked' });
-      }
-
-      // 1. Revoke all active credentials for device (preserving historical revocation reasons)
-      await tx
-        .update(childDeviceTokens)
-        .set({
-          isRevoked: true,
-          revokedAt: new Date(),
-          revocationReason: 'child_unpair',
-        })
-        .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
-      // 2. Mark device record as unpaired
-      await tx
-        .update(childDevices)
-        .set({
-          isUnpaired: true,
-          unpairedAt: new Date(),
-        })
-        .where(eq(childDevices.id, device.id));
-
-      // 3. Clear any active unfinished pairing sessions (preserve historical paired sessions)
-      await tx
-        .update(pairingSessions)
-        .set({ status: 'canceled', qrClaimHash: null })
-        .where(
-          and(
-            eq(pairingSessions.childDeviceId, device.id),
-            inArray(pairingSessions.status, ['pending', 'connecting'])
-          )
-        );
-
-      return respond(200, {
-        statusCode: 200,
-        status: 'unpaired',
-        message: 'Device unpaired and credentials revoked successfully',
-        deviceId: device.id,
-      });
-    });
-    return reply.status(result.statusCode).send(result.body);
   });
 };

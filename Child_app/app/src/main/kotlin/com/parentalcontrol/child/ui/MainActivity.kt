@@ -1,5 +1,6 @@
 package com.parentalcontrol.child.ui
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -13,16 +14,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.parentalcontrol.child.BuildConfig
 import com.parentalcontrol.child.network.AckOutcome
 import com.parentalcontrol.child.network.AckRetryResult
+import com.parentalcontrol.child.network.AssociationCheckOutcome
 import com.parentalcontrol.child.network.PairAckRetryManager
+import com.parentalcontrol.child.service.ChildMonitoringService
+import com.parentalcontrol.child.service.MonitoringState
+import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.PairingStatus
 import com.parentalcontrol.child.storage.SetupStage
 import com.parentalcontrol.child.ui.pairing.*
+import com.parentalcontrol.child.worker.HeartbeatWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,6 +67,39 @@ class MainActivity : ComponentActivity() {
                     parentInactive = false
                     startupAttempt++
                     splash = true
+                }
+
+                LaunchedEffect(Unit) {
+                    MonitoringStateManager.currentState.collect { state ->
+                        if (state is MonitoringState.CredentialsRevoked && paired && !splash) {
+                            recheckAssociation()
+                        }
+                    }
+                }
+
+                val lifecycleOwner = LocalLifecycleOwner.current
+                val coroutineScope = rememberCoroutineScope()
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME && !splash && storage.isPairingFinalized()) {
+                            coroutineScope.launch {
+                                val outcome = withContext(Dispatchers.IO) {
+                                    runCatching { client.verifyAssociation(storage) }.getOrNull()
+                                }
+                                if (outcome is AssociationCheckOutcome.AssociationUnbound) {
+                                    try {
+                                        stopService(Intent(this@MainActivity, ChildMonitoringService::class.java))
+                                        HeartbeatWorker.cancelPeriodic(this@MainActivity)
+                                    } catch (_: Exception) {}
+                                    storage.clearPairingSession()
+                                    storage.setupStage = SetupStage.NOT_STARTED
+                                    recheckAssociation()
+                                }
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
                 LaunchedEffect(Unit) {
@@ -131,8 +175,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                     is com.parentalcontrol.child.network.AssociationCheckOutcome.CredentialsInvalid -> {
                                         val hid = storage.getHardwareId()
+                                        val wid = storage.getWidevineDeviceId()
                                         val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
-                                        when (val c = client.classifyStartupDevice(hid, countryCode = cn)) {
+                                        when (val c = client.classifyStartupDevice(hid, countryCode = cn, widevineId = wid)) {
                                             is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
                                                 val restored = c.restored
                                                 if (restored != null && restored.restored &&
@@ -188,8 +233,9 @@ class MainActivity : ComponentActivity() {
                         } else {
                             // Centralized startup association classification
                             val hid = storage.getHardwareId()
+                            val wid = storage.getWidevineDeviceId()
                             val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
-                            when (val c = client.classifyStartupDevice(hid, countryCode = cn)) {
+                            when (val c = client.classifyStartupDevice(hid, countryCode = cn, widevineId = wid)) {
                                 is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
                                     val restored = c.restored
                                     if (restored != null && restored.restored &&

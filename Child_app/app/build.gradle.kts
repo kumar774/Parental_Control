@@ -16,6 +16,8 @@ if (guardianApiOrigin.isNotEmpty()) {
     "GUARDIAN_API_BASE_URL must be an HTTPS origin."
   }
 }
+val childRequestSigningSecret = providers.gradleProperty("CHILD_REQUEST_SIGNING_SECRET")
+    .orElse(providers.environmentVariable("CHILD_REQUEST_SIGNING_SECRET")).orNull?.trim().orEmpty()
 
 android {
   namespace = "com.parentalcontrol.child"
@@ -34,11 +36,17 @@ android {
   buildTypes {
     release {
       buildConfigField("String", "API_ORIGIN", "\"$guardianApiOrigin\"")
+      buildConfigField("String", "CHILD_REQUEST_SIGNING_SECRET", "\"$childRequestSigningSecret\"")
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
     debug {
       buildConfigField("String", "API_ORIGIN", "\"${guardianApiOrigin.ifEmpty { "http://100.86.72.5:3000" }}\"")
+      buildConfigField(
+        "String",
+        "CHILD_REQUEST_SIGNING_SECRET",
+        "\"${childRequestSigningSecret.ifEmpty { "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff" }}\""
+      )
       applicationIdSuffix = ".debug"
       isDebuggable = true
     }

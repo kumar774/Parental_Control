@@ -206,29 +206,6 @@ class DeviceStorageTest {
     }
 
     @Test
-    fun testClearPairingSessionRetainsPendingUnpairUntilConfirmed() {
-        deviceStorage.savePairingSession(
-            deviceId = validDeviceId,
-            deviceToken = "token_abc",
-            parentId = validParentId,
-            childName = "Kid",
-            refreshToken = "refresh_token_123"
-        )
-        deviceStorage.markPendingUnpair(validDeviceId, "token_abc", "refresh_token_123")
-
-        deviceStorage.clearPairingSession()
-        assertFalse(deviceStorage.isPaired())
-        val pending = deviceStorage.getPendingUnpair()
-        assertNotNull(pending)
-        assertEquals(validDeviceId, pending?.deviceId)
-        assertEquals("token_abc", pending?.deviceToken)
-        assertEquals("refresh_token_123", pending?.refreshToken)
-
-        deviceStorage.clearPendingUnpair()
-        assertNull(deviceStorage.getPendingUnpair())
-    }
-
-    @Test
     fun testUpdateTokensPersistsNewTokens() {
         deviceStorage.savePairingSession(
             deviceId = validDeviceId,
@@ -311,21 +288,6 @@ class DeviceStorageTest {
         restarted.clearPendingPairAck()
         assertTrue(restarted.isPaired())
         assertNull(restarted.getPendingPairAck())
-    }
-
-    @Test
-    fun testPendingUnpairPersistenceAndClear() {
-        assertNull(deviceStorage.getPendingUnpair())
-
-        deviceStorage.markPendingUnpair(validDeviceId, "pending-token-123", "pending-refresh-456")
-        val pending = deviceStorage.getPendingUnpair()
-        assertNotNull(pending)
-        assertEquals(validDeviceId, pending?.deviceId)
-        assertEquals("pending-token-123", pending?.deviceToken)
-        assertEquals("pending-refresh-456", pending?.refreshToken)
-
-        deviceStorage.clearPendingUnpair()
-        assertNull(deviceStorage.getPendingUnpair())
     }
 
     @Test

@@ -130,7 +130,8 @@ fun ConnectToParentScreen(
                 currentCode,
                 hid,
                 operationToken = operation.requestId,
-                countryCode = ChildRestClient.resolveCountryCode(context)
+                countryCode = ChildRestClient.resolveCountryCode(context),
+                widevineId = storage.getWidevineDeviceId()
             )
                 val isValidNewEnrollment = result.success &&
                     !result.deviceId.isNullOrBlank() &&
@@ -264,7 +265,12 @@ fun ConnectToParentScreen(
                     busy = true
                     error = ""
                     try {
-                        val claimResult = client.claimQrEnrollment(hid, qrClaimToken, storage.installationId)
+                        val claimResult = client.claimQrEnrollment(
+                            hid,
+                            qrClaimToken,
+                            storage.installationId,
+                            storage.getWidevineDeviceId()
+                        )
                         val validClaim = claimResult.success &&
                             !claimResult.deviceId.isNullOrBlank() &&
                             !claimResult.parentId.isNullOrBlank() &&

@@ -12,6 +12,7 @@ describe('Superadmin Security Hardening & Config Validation Unit Tests', () => {
     IDENTIFIER_RATE_LIMIT_KEY: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678e',
     JWT_ACCESS_SECRET: 'super_secret_production_jwt_signing_key_with_at_least_32_characters_length!',
     VERIFICATION_OTP_HMAC_KEY: '1111111111111111222222222222222233333333333333334444444444444444',
+    CHILD_REQUEST_SIGNING_SECRET: '99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa',
     CORS_ORIGIN: 'https://admin.enterprise.parentalcontrol.com',
   };
 

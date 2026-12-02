@@ -72,6 +72,7 @@ export const childDevices = pgTable(
     osVersion: varchar('os_version', { length: 100 }),
     appVersion: varchar('app_version', { length: 100 }),
     androidDeviceId: varchar('android_device_id', { length: 128 }),
+    widevineId: varchar('widevine_id', { length: 128 }),
     isLocked: boolean('is_locked').notNull().default(false),
     batteryPct: integer('battery_pct'),
     isCharging: boolean('is_charging').notNull().default(false),

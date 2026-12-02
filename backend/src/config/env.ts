@@ -29,6 +29,7 @@ export const KNOWN_DEV_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456
 export const KNOWN_DEV_RATE_LIMIT_KEY = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
 export const KNOWN_DEV_JWT_SECRET = 'access_secret_super_secure_random_key_min_64_characters_for_parental_control_2026';
 export const KNOWN_DEV_OTP_HMAC_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+export const KNOWN_DEV_CHILD_SIGNING_SECRET = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
 
 export const envSchema = z
   .object({
@@ -76,6 +77,11 @@ export const envSchema = z
       .string()
       .length(64, 'VERIFICATION_OTP_PREVIOUS_KEY must be exactly 64 hex characters (32 bytes)')
       .regex(/^[0-9a-fA-F]{64}$/, 'VERIFICATION_OTP_PREVIOUS_KEY must be a valid hex string')
+      .optional(),
+    CHILD_REQUEST_SIGNING_SECRET: z
+      .string()
+      .length(64, 'CHILD_REQUEST_SIGNING_SECRET must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]{64}$/, 'CHILD_REQUEST_SIGNING_SECRET must be a valid hex string')
       .optional(),
   })
   .superRefine((data, ctx) => {
@@ -160,6 +166,11 @@ export const envSchema = z
         .some((key) => key && key.toLowerCase() === data.VERIFICATION_OTP_HMAC_KEY!.toLowerCase())) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'VERIFICATION_OTP_HMAC_KEY must be distinct from other application secrets.', path: ['VERIFICATION_OTP_HMAC_KEY'] });
       }
+      if (!data.CHILD_REQUEST_SIGNING_SECRET) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_REQUEST_SIGNING_SECRET is mandatory.', path: ['CHILD_REQUEST_SIGNING_SECRET'] });
+      } else if (data.CHILD_REQUEST_SIGNING_SECRET.toLowerCase() === KNOWN_DEV_CHILD_SIGNING_SECRET) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_REQUEST_SIGNING_SECRET cannot use the known development key.', path: ['CHILD_REQUEST_SIGNING_SECRET'] });
+      }
     }
   })
   .transform((data) => {
@@ -175,6 +186,8 @@ export const envSchema = z
         data.JWT_ACCESS_SECRET || (isProd ? '' : KNOWN_DEV_JWT_SECRET),
       VERIFICATION_OTP_HMAC_KEY:
         data.VERIFICATION_OTP_HMAC_KEY || (isProd ? '' : KNOWN_DEV_OTP_HMAC_KEY),
+      CHILD_REQUEST_SIGNING_SECRET:
+        data.CHILD_REQUEST_SIGNING_SECRET || (isProd ? '' : KNOWN_DEV_CHILD_SIGNING_SECRET),
     };
   });
 

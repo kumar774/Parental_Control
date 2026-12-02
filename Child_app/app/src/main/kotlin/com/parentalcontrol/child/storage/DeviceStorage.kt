@@ -30,12 +30,6 @@ enum class SetupStage {
     TEMPORARY_FAILURE
 }
 
-data class PendingUnpair(
-    val deviceId: String,
-    val deviceToken: String,
-    val refreshToken: String? = null
-)
-
 data class DeviceSession(
     val deviceId: String?,
     val deviceToken: String?,
@@ -73,6 +67,34 @@ class DeviceStorage internal constructor(
 
     fun getHardwareUuid(): String {
         return java.util.UUID.nameUUIDFromBytes(getHardwareId().toByteArray(Charsets.UTF_8)).toString()
+    }
+
+    /**
+     * Hardware-backed Widevine MediaDrm unique device identifier (SHA-256 hex).
+     * Persists across app uninstall/reinstall and requires no runtime permissions.
+     * Safely returns null if Widevine DRM is unavailable or in unit test environments.
+     */
+    fun getWidevineDeviceId(): String? {
+        val wid = java.util.UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
+        var mediaDrm: android.media.MediaDrm? = null
+        return try {
+            mediaDrm = android.media.MediaDrm(wid)
+            val bytes = mediaDrm.getPropertyByteArray(android.media.MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
+            if (bytes.isEmpty()) return null
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            digest.joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    mediaDrm?.close()
+                } else {
+                    @Suppress("DEPRECATION")
+                    mediaDrm?.release()
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     fun acceptPolicy() {
@@ -375,35 +397,6 @@ class DeviceStorage internal constructor(
         return true
     }
 
-    fun markPendingUnpair(deviceId: String, deviceToken: String, refreshToken: String? = null) {
-        val editor = prefs.edit()
-            .putString(KEY_PENDING_UNPAIR_DEVICE_ID, deviceId)
-            .putString(KEY_PENDING_UNPAIR_DEVICE_TOKEN, deviceToken)
-        if (!refreshToken.isNullOrBlank()) {
-            editor.putString(KEY_PENDING_UNPAIR_REFRESH_TOKEN, refreshToken)
-        } else {
-            editor.remove(KEY_PENDING_UNPAIR_REFRESH_TOKEN)
-        }
-        check(editor.commit())
-    }
-
-    fun getPendingUnpair(): PendingUnpair? {
-        val id = prefs.getString(KEY_PENDING_UNPAIR_DEVICE_ID, null)
-        val token = prefs.getString(KEY_PENDING_UNPAIR_DEVICE_TOKEN, null)
-        val refreshToken = prefs.getString(KEY_PENDING_UNPAIR_REFRESH_TOKEN, null)
-        return if (!id.isNullOrBlank() && !token.isNullOrBlank()) {
-            PendingUnpair(id, token, refreshToken)
-        } else null
-    }
-
-    fun clearPendingUnpair() {
-        prefs.edit()
-            .remove(KEY_PENDING_UNPAIR_DEVICE_ID)
-            .remove(KEY_PENDING_UNPAIR_DEVICE_TOKEN)
-            .remove(KEY_PENDING_UNPAIR_REFRESH_TOKEN)
-            .apply()
-    }
-
     fun saveLastSeen(epochMs: Long) {
         prefs.edit().putLong(KEY_LAST_SEEN_AT, epochMs).apply()
     }
@@ -428,9 +421,6 @@ class DeviceStorage internal constructor(
         const val KEY_PENDING_ACK_SESSION_ID = "pending_ack_session_id"
         const val KEY_PENDING_ACK_POLLING_TOKEN = "pending_ack_polling_token"
         const val KEY_ACTIVE_SESSION_ID = "active_pairing_session_id"
-        const val KEY_PENDING_UNPAIR_DEVICE_ID = "pending_unpair_device_id"
-        const val KEY_PENDING_UNPAIR_DEVICE_TOKEN = "pending_unpair_device_token"
-        const val KEY_PENDING_UNPAIR_REFRESH_TOKEN = "pending_unpair_refresh_token"
         const val KEY_LAST_SEEN_AT = "last_seen_at_epoch_ms"
 
         @Volatile

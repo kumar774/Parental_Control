@@ -106,21 +106,6 @@ class ChildRestClientTest {
     }
 
     @Test
-    fun testUnpairOutcomeVariants() {
-        val success = UnpairOutcome.Success
-        assertTrue(success is UnpairOutcome.Success)
-
-        val alreadyUnpaired = UnpairOutcome.AlreadyUnpairedOrRejected(404, "Device not found")
-        assertEquals(404, alreadyUnpaired.statusCode)
-
-        val transient = UnpairOutcome.TransientError(null, "Network down")
-        assertNull(transient.statusCode)
-
-        val transientAuth = UnpairOutcome.TransientError(401, "Unauthorized")
-        assertEquals(401, transientAuth.statusCode)
-    }
-
-    @Test
     fun testAckOutcomeTypedVariants() {
         val success: AckOutcome = AckOutcome.Success
         assertTrue(success is AckOutcome.Success)
@@ -357,30 +342,6 @@ class ChildRestClientTest {
             ChildRestClient.HttpResponse(403, """{"code":"PARENT_INACTIVE"}""")
         }
         assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.ParentInactive)
-    }
-
-    @Test
-    fun unpairFromServer_handlesStatusCodesCorrectly() = runBlocking {
-        val client = ChildRestClient("https://test.invalid")
-
-        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(200, """{"status":"unpaired"}""") }
-        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.Success)
-
-        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(404, """{"error":"not_found"}""") }
-        val r404 = client.unpairFromServer("token", "refresh")
-        assertTrue(r404 is UnpairOutcome.AlreadyUnpairedOrRejected)
-        assertEquals(404, (r404 as UnpairOutcome.AlreadyUnpairedOrRejected).statusCode)
-
-        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(410, """{"error":"gone"}""") }
-        val r410 = client.unpairFromServer("token", "refresh")
-        assertTrue(r410 is UnpairOutcome.AlreadyUnpairedOrRejected)
-        assertEquals(410, (r410 as UnpairOutcome.AlreadyUnpairedOrRejected).statusCode)
-
-        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(401, """{"error":"unauthorized"}""") }
-        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.TransientError)
-
-        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(500, """{"error":"internal"}""") }
-        assertTrue(client.unpairFromServer("token", "refresh") is UnpairOutcome.TransientError)
     }
 
     @Test

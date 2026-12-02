@@ -54,6 +54,7 @@ export interface DeviceDetailsInput {
   mdmType?: string;
   channel?: string;
   countryCode?: string;
+  widevineId?: string;
 }
 
 function cleanOpt(val?: string | null): string | undefined {
@@ -71,6 +72,7 @@ function deviceDetailsPatch(details?: DeviceDetailsInput) {
   const mdmType = cleanOpt(details.mdmType);
   const channel = cleanOpt(details.channel);
   const countryCode = cleanOpt(details.countryCode);
+  const widevineId = cleanOpt(details.widevineId);
   return {
     ...(deviceBrand !== undefined ? { deviceBrand } : {}),
     ...(manufacturer !== undefined ? { manufacturer } : {}),
@@ -80,6 +82,7 @@ function deviceDetailsPatch(details?: DeviceDetailsInput) {
     ...(mdmType !== undefined ? { mdmType } : {}),
     ...(channel !== undefined ? { channel } : {}),
     ...(countryCode !== undefined ? { countryCode } : {}),
+    ...(widevineId !== undefined ? { widevineId } : {}),
   };
 }
 
@@ -280,7 +283,7 @@ async function reconnectBoundChildDevice(params: {
         bindingCompletedAt: childDevices.bindingCompletedAt,
       })
       .from(childDevices)
-      .where(matchDeviceIdentifierCondition(cleanSn, params.installationId))
+      .where(matchDeviceIdentifierCondition(cleanSn, params.installationId, params.widevineId))
       .orderBy(desc(childDevices.pairedAt), desc(childDevices.lastSeenAt))
       .limit(1);
 
@@ -499,12 +502,13 @@ export function getDeterministicInstallationId(sn: string): string {
   return javaNameUUIDFromBytes(input);
 }
 
-export function matchDeviceIdentifierCondition(cleanSn: string, installationId?: string) {
+export function matchDeviceIdentifierCondition(cleanSn: string, installationId?: string, widevineId?: string) {
   const deterministicId = getDeterministicInstallationId(cleanSn);
   const targetId = installationId || (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanSn) ? cleanSn : deterministicId);
   const legacyRawMd5 = crypto.createHash('md5').update(cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
   const rawAndroidId = cleanSn.startsWith('AnID') ? cleanSn.replace(/^AnID/, '') : cleanSn;
   const prefixedAndroidId = cleanSn.startsWith('AnID') ? cleanSn : `AnID${cleanSn}`;
+  const cleanWidevine = cleanOpt(widevineId);
 
   return or(
     eq(childDevices.installationId, targetId),
@@ -512,7 +516,8 @@ export function matchDeviceIdentifierCondition(cleanSn: string, installationId?:
     eq(childDevices.installationId, legacyRawMd5),
     eq(childDevices.androidDeviceId, cleanSn),
     eq(childDevices.androidDeviceId, rawAndroidId),
-    eq(childDevices.androidDeviceId, prefixedAndroidId)
+    eq(childDevices.androidDeviceId, prefixedAndroidId),
+    ...(cleanWidevine ? [eq(childDevices.widevineId, cleanWidevine)] : [])
   );
 }
 
@@ -787,7 +792,7 @@ export async function claimQrEnrollment(params: {
   sn: string;
   installationId?: string;
   claimToken: string;
-}) {
+} & DeviceDetailsInput) {
   const cleanSn = params.sn?.trim();
   const cleanClaim = params.claimToken?.trim();
   if (!cleanSn) rejectEnrollment(400, 'Valid SN is required', 'INVALID_SN');
@@ -872,6 +877,14 @@ export async function claimQrEnrollment(params: {
     }
     if (device.bindingCompletedAt !== null) {
       rejectEnrollment(409, 'This device already has an active association with this guardian.', 'DEVICE_ALREADY_ENROLLED');
+    }
+
+    const detailsPatch = {
+      ...(cleanOpt(params.model) ? { deviceModel: cleanOpt(params.model)! } : {}),
+      ...deviceDetailsPatch(params),
+    };
+    if (Object.keys(detailsPatch).length > 0) {
+      await tx.update(childDevices).set(detailsPatch).where(eq(childDevices.id, device.id));
     }
 
     const { token: deviceToken, refreshToken } = await deliverEnrollmentCredentials(tx, 'qr', cleanClaim, session.id, device.id, parent.id);

@@ -81,14 +81,8 @@ sealed class AssociationCheckOutcome {
 
 sealed class HeartbeatOutcome {
     data object Success : HeartbeatOutcome()
-    data class TokenExpiredOrRevoked(val statusCode: Int, val message: String) : HeartbeatOutcome()
+    data class TokenExpiredOrRevoked(val statusCode: Int, val message: String, val errorCode: String? = null) : HeartbeatOutcome()
     data class TransientError(val statusCode: Int?, val message: String) : HeartbeatOutcome()
-}
-
-sealed class UnpairOutcome {
-    data object Success : UnpairOutcome()
-    data class AlreadyUnpairedOrRejected(val statusCode: Int, val message: String) : UnpairOutcome()
-    data class TransientError(val statusCode: Int?, val message: String) : UnpairOutcome()
 }
 
 sealed class QrWaitOutcome {
@@ -245,7 +239,8 @@ class ChildRestClient(
         brand: String = Build.BRAND,
         model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
         operationToken: String? = null,
-        countryCode: String = resolveCountryCode()
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
     ): PairResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("SN", sn)
@@ -260,6 +255,7 @@ class ChildRestClient(
             put("Channel", "DIRECT")
             put("CN", countryCode)
             put("IsGuardUserActive", true)
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
             if (!operationToken.isNullOrBlank()) put("operationToken", operationToken)
         }
         val res = executeRequest("/api/v1/child/systems/active", "POST", body.toString())
@@ -286,10 +282,20 @@ class ChildRestClient(
         }
     }
 
+    internal fun signChildRequest(sn: String, widevineId: String?, timestamp: Long): String {
+        val secret = com.parentalcontrol.child.BuildConfig.CHILD_REQUEST_SIGNING_SECRET
+        val canonical = "${sn.trim()}|${(widevineId ?: "").trim()}|$timestamp"
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(canonical.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
     suspend fun restoreBinding(
         hardwareId: String,
-        countryCode: String = resolveCountryCode()
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
     ): RestoredBindingResult = withContext(Dispatchers.IO) {
+        val ts = System.currentTimeMillis()
         val body = JSONObject().apply {
             put("SN", hardwareId)
             put("Brand", Build.BRAND)
@@ -301,9 +307,11 @@ class ChildRestClient(
             put("MdmType", "GENERAL")
             put("Channel", "DIRECT")
             put("CN", countryCode)
-            put("Timestamp", System.currentTimeMillis())
+            put("Timestamp", ts)
+            put("Sign", signChildRequest(hardwareId, widevineId, ts))
             put("hardwareId", hardwareId)
             put("installationId", java.util.UUID.nameUUIDFromBytes(hardwareId.toByteArray(Charsets.UTF_8)).toString())
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
             put("deviceBrand", Build.BRAND)
             put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
         }
@@ -369,12 +377,24 @@ class ChildRestClient(
     suspend fun claimQrEnrollment(
         sn: String,
         claimToken: String,
-        installationId: String? = null
+        installationId: String? = null,
+        widevineId: String? = null,
+        countryCode: String = resolveCountryCode()
     ): PairResult = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("sn", sn.trim())
             put("claimToken", claimToken.trim())
+            put("Brand", Build.BRAND)
+            put("Model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("Manufacturer", Build.MANUFACTURER)
+            put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
             if (!installationId.isNullOrBlank()) put("installationId", installationId)
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
         }
         val res = executeRequest("/api/v1/child/qr-claim", "POST", body.toString())
         if (res.code in 200..299) {
@@ -404,10 +424,11 @@ class ChildRestClient(
 
     suspend fun classifyStartupDevice(
         hardwareId: String,
-        countryCode: String = resolveCountryCode()
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
     ): ChildStartupClassification {
         return try {
-            val res = restoreBinding(hardwareId, countryCode = countryCode)
+            val res = restoreBinding(hardwareId, countryCode = countryCode, widevineId = widevineId)
             when (res.state) {
                 "connected" -> ChildStartupClassification.Connected(res)
                 "new_device" -> ChildStartupClassification.NewDevice
@@ -673,7 +694,8 @@ class ChildRestClient(
                 in 200..299 -> HeartbeatOutcome.Success
                 401, 403 -> HeartbeatOutcome.TokenExpiredOrRevoked(
                     response.code,
-                    "Device token rejected or expired (HTTP ${response.code})"
+                    "Device token rejected or expired (HTTP ${response.code})",
+                    response.backendCode()
                 )
                 else -> HeartbeatOutcome.TransientError(
                     response.code,
@@ -736,53 +758,6 @@ class ChildRestClient(
                 statusCode = 0,
                 message = e.localizedMessage ?: "Network error during token refresh"
             )
-        }
-    }
-
-    /**
-     * Server-side unpair and credential revocation.
-     * Calls POST /api/v1/child/unpair with optional Bearer access JWT and body { refreshToken, reason }.
-     * Does NOT treat generic HTTP 401/403 as success/already-unpaired.
-     * Only explicit 2xx or 404/410 confirms server-side revocation.
-     */
-    suspend fun unpairFromServer(
-        deviceToken: String?,
-        refreshToken: String? = null,
-        reason: String = "child_user_unpair"
-    ): UnpairOutcome = withContext(Dispatchers.IO) {
-        val path = "/api/v1/child/unpair"
-        try {
-            val jsonBody = JSONObject().apply {
-                put("reason", reason)
-                if (!refreshToken.isNullOrBlank()) {
-                    put("refreshToken", refreshToken)
-                }
-            }.toString()
-
-            val response = executeRequest(
-                path,
-                "POST",
-                jsonBody,
-                bearerToken = deviceToken?.takeIf { it.isNotBlank() }
-            )
-            when (response.code) {
-                200 -> if (JSONObject(response.body).optString("status") == "unpaired") UnpairOutcome.Success
-                    else UnpairOutcome.TransientError(response.code, "Could not verify device removal")
-                404, 410 -> UnpairOutcome.AlreadyUnpairedOrRejected(
-                    response.code,
-                    "Device already removed or not found on server (HTTP ${response.code})"
-                )
-                401, 403 -> UnpairOutcome.TransientError(
-                    response.code,
-                    "Server unpair rejected with HTTP ${response.code} (unauthorized/forbidden)"
-                )
-                else -> UnpairOutcome.TransientError(
-                    response.code,
-                    "Transient server error during unpair (HTTP ${response.code})"
-                )
-            }
-        } catch (e: Exception) {
-            UnpairOutcome.TransientError(null, e.localizedMessage ?: "Network transport error during unpair")
         }
     }
 

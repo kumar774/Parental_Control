@@ -264,6 +264,10 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table_privilege', table: 'consents', role: 'parental_admin', privilege: 'INSERT' },
     { type: 'table_privilege', table: 'consents', role: 'parental_admin', privilege: 'DELETE' },
   ],
+  '0024_child_widevine_id.sql': [
+    { type: 'column', table: 'child_devices', name: 'widevine_id', isNullable: 'YES' },
+    { type: 'index', table: 'child_devices', name: 'idx_child_devices_widevine_id' },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {
