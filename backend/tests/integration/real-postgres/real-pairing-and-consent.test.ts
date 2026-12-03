@@ -53,9 +53,9 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     });
 
     testParentAccessToken = jwt.sign(
-      { userId: testParentId, email: testParentEmail, role: 'parent', emailVerified: true },
+      { userId: testParentId, email: testParentEmail, role: 'parent', emailVerified: true, typ: 'parent_access' },
       env.JWT_ACCESS_SECRET,
-      { expiresIn: '1h' }
+      { algorithm: 'HS256', issuer: 'parental-control-api', audience: 'parental-control-parent', expiresIn: '1h' }
     );
   });
 
@@ -537,9 +537,9 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const snFirst = `SN-FAMILY-A-${Date.now()}`;
     const snSecond = `SN-FAMILY-B-${Date.now()}`;
     const otherParentToken = jwt.sign(
-      { userId: otherParentId, email: otherEmail, role: 'parent', emailVerified: true },
+      { userId: otherParentId, email: otherEmail, role: 'parent', emailVerified: true, typ: 'parent_access' },
       env.JWT_ACCESS_SECRET,
-      { expiresIn: '1h' },
+      { algorithm: 'HS256', issuer: 'parental-control-api', audience: 'parental-control-parent', expiresIn: '1h' },
     );
     await conn.db.insert(parentUsers).values({ id: otherParentId, email: otherEmail, bindingCode: otherCode, status: 'active', emailVerified: true });
     await conn.db.insert(consents).values({ subjectType: 'parent', parentId: otherParentId, consentType: 'parental_supervision', policyVersion: 'v1.0' });
@@ -587,9 +587,9 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     const foreignEmail = `foreign-parent-${Date.now()}@example.com`;
     const foreignCode = crypto.randomInt(100000000, 1000000000).toString();
     const foreignParentToken = jwt.sign(
-      { userId: foreignParentId, email: foreignEmail, role: 'parent', emailVerified: true },
+      { userId: foreignParentId, email: foreignEmail, role: 'parent', emailVerified: true, typ: 'parent_access' },
       env.JWT_ACCESS_SECRET,
-      { expiresIn: '1h' },
+      { algorithm: 'HS256', issuer: 'parental-control-api', audience: 'parental-control-parent', expiresIn: '1h' },
     );
     const sn = `SN-REASSIGN-${Date.now()}`;
 
@@ -1028,9 +1028,9 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
       bindingCode: parentBBindingCode,
     });
     const parentBAccessToken = jwt.sign(
-      { userId: parentBId, email: parentBEmail, role: 'parent', emailVerified: true },
+      { userId: parentBId, email: parentBEmail, role: 'parent', emailVerified: true, typ: 'parent_access' },
       env.JWT_ACCESS_SECRET,
-      { expiresIn: '1h' }
+      { algorithm: 'HS256', issuer: 'parental-control-api', audience: 'parental-control-parent', expiresIn: '1h' }
     );
     // Record parent supervision consent for Parent B
     await conn.db.insert(consents).values({
