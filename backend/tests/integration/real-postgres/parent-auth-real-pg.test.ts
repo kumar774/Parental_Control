@@ -1742,6 +1742,9 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     const { user } = regRes.json();
     await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, user.id));
 
+    const { setLoginSecurityClockForTest, PROGRESSIVE_COOLDOWN_SECONDS } = await import(
+      '../../../src/services/login-security.service'
+    );
     let fakeNowMs = Date.now();
     setLoginSecurityClockForTest(() => fakeNowMs);
     try {
