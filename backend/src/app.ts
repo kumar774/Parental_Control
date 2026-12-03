@@ -69,11 +69,17 @@ async function ensurePairingMigrationsInTest(): Promise<void> {
 
 export async function buildApp() {
   await ensurePairingMigrationsInTest();
-  const app = Fastify({
-    // Trust proxy only from localhost / ingress private network hops (prevents arbitrary client IP spoofing)
-    trustProxy: env.NODE_ENV === 'production'
+  const trustedProxyCidrs = process.env.TRUSTED_PROXY_CIDRS
+    ? process.env.TRUSTED_PROXY_CIDRS.split(',').map((s) => s.trim()).filter(Boolean)
+    : env.NODE_ENV === 'production'
       ? ['127.0.0.1', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']
-      : ['127.0.0.1', '::1'],
+      : ['127.0.0.1', '::1'];
+
+  const app = Fastify({
+    // Trust proxy only from explicitly configured ingress CIDRs / localhost (prevents IP spoofing)
+    trustProxy: trustedProxyCidrs,
+    bodyLimit: 256 * 1024,
+    requestTimeout: 30_000,
     logger: {
       level: env.LOG_LEVEL,
       transport: env.NODE_ENV === 'development' ? {

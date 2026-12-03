@@ -7,6 +7,8 @@ import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
 import { sha256, constantTimeCompare } from '../../utils/crypto-vault';
+import { clearTerminalPasswordLock } from '../../services/login-security.service';
+import { emailService } from '../../services/email/index';
 
 // Custom Error for Audit Persistence Failures
 export class AuditPersistenceError extends Error {
@@ -636,6 +638,133 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         status: targetStatus,
       },
       message: `Parent account successfully ${targetStatus === 'suspended' ? 'suspended' : 'reactivated'}`,
+    });
+  });
+
+  const unlockPasswordLoginSchema = z.object({
+    reason: z.string().trim().min(10, 'Unlock reason must be at least 10 characters').max(500),
+  });
+
+  /**
+   * POST /parents/:id/unlock-password-login
+   * Clears a terminal password-login lock after support verification.
+   * Requires Super Admin role, CSRF token, and a documented 10-500 char reason.
+   */
+  app.post('/parents/:id/unlock-password-login', async (request, reply) => {
+    if (request.adminUser?.role !== 'super_admin') {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'Only Super Administrators can unlock parent password-based login',
+      });
+    }
+
+    const csrfHeader = request.headers['x-csrf-token'];
+    if (
+      !csrfHeader ||
+      typeof csrfHeader !== 'string' ||
+      !request.adminSession ||
+      !constantTimeCompare(sha256(csrfHeader), request.adminSession.csrfTokenHash)
+    ) {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'CSRF token missing or invalid',
+      });
+    }
+
+    const paramParsed = idParamSchema.safeParse(request.params);
+    if (!paramParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid parent ID format (must be UUID)',
+      });
+    }
+
+    const bodyParsed = unlockPasswordLoginSchema.safeParse(request.body);
+    if (!bodyParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: bodyParsed.error.issues[0]?.message || 'Valid unlock reason is required',
+      });
+    }
+
+    const parentId = paramParsed.data.id;
+    const { reason } = bodyParsed.data;
+
+    const [parent] = await db
+      .select({
+        id: parentUsers.id,
+        email: parentUsers.email,
+        status: parentUsers.status,
+      })
+      .from(parentUsers)
+      .where(eq(parentUsers.id, parentId))
+      .limit(1);
+
+    if (!parent) {
+      return reply.status(404).send({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Parent account not found',
+      });
+    }
+
+    try {
+      await db.transaction(async (tx) => {
+        await tx.insert(adminControlAuditLogs).values({
+          adminId: request.adminUser?.id || null,
+          action: 'parent_password_login_unlocked',
+          targetType: 'parent',
+          targetId: parent.id,
+          severity: 'warning',
+          ipAddress: request.ip ? request.ip.slice(0, 45) : null,
+          userAgent: request.headers['user-agent'] || null,
+          metadata: {
+            reason,
+            unlockedBy: request.adminUser?.id || null,
+            unlockedAt: new Date().toISOString(),
+          },
+        });
+      });
+    } catch (err: any) {
+      app.log.error({ err: err?.message, parentId }, 'Failed to persist support unlock audit log');
+      return reply.status(500).send({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Failed to record mandatory audit log',
+      });
+    }
+
+    await clearTerminalPasswordLock({
+      normalizedEmail: parent.email.toLowerCase().trim(),
+      actor: 'admin_support',
+      adminId: request.adminUser.id,
+      reason,
+    });
+
+    // Best-effort security notification to account owner
+    try {
+      if (typeof (emailService as any)?.sendMail === 'function') {
+        await (emailService as any).sendMail({
+          to: parent.email,
+          subject: 'Security Notice: Password Sign-In Unlocked',
+          text: 'Your Parental Control account password sign-in lock was cleared following support verification. If you did not request this, reset your password immediately.',
+        });
+      }
+    } catch {
+      // Non-fatal notification failure
+    }
+
+    return reply.send({
+      success: true,
+      parent: {
+        id: parent.id,
+        email: parent.email,
+      },
+      message: 'Parent password-based login lock cleared.',
     });
   });
 

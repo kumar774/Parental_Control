@@ -356,12 +356,40 @@ fun LoginScreen(
                             text = displayErrorMessage,
                             color = Color(0xFFDC2626),
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
                         )
+                        if (uiState.terminalLock) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Reset",
+                                color = ParentPurple,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable {
+                                    showEmailSheet = false
+                                    onForgotPasswordClick()
+                                }
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
+
+                val isCooldownActive = uiState.rateLimitCooldownSeconds > 0
+                val isSignInEnabled = !uiState.isLoading && !isCooldownActive && !uiState.terminalLock
+                val cooldownLabel = if (isCooldownActive) {
+                    val mins = uiState.rateLimitCooldownSeconds / 60
+                    val secs = uiState.rateLimitCooldownSeconds % 60
+                    "Try again in %02d:%02d".format(mins, secs)
+                } else if (uiState.terminalLock) {
+                    "Sign-in Locked"
+                } else if (uiState.isLoading) {
+                    "Signing in..."
+                } else {
+                    "Sign in"
+                }
 
                 // Single full-width primary capsule button "Sign in"
                 Button(
@@ -384,7 +412,7 @@ fun LoginScreen(
                         keyboard?.hide()
                         viewModel.handleIntent(AuthUiIntent.Login(trimmedEmail, password))
                     },
-                    enabled = !uiState.isLoading,
+                    enabled = isSignInEnabled,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp),
@@ -405,8 +433,8 @@ fun LoginScreen(
                         Spacer(Modifier.width(10.dp))
                     }
                     Text(
-                        text = if (uiState.isLoading) "Signing in..." else "Sign in",
-                        color = if (uiState.isLoading) ParentTextDark else Color.White,
+                        text = cooldownLabel,
+                        color = if (!isSignInEnabled) ParentTextDark else Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )

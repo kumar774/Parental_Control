@@ -10,17 +10,37 @@ import {
   parentVerificationTokens,
   parentRateLimits,
 } from '../../db/schema/parental-control';
-import { hashPassword, verifyPassword, verifyDummyPassword } from '../../utils/crypto-vault';
+import {
+  hashPassword,
+  verifyDummyPassword,
+  verifyPasswordBounded,
+  verifyDummyPasswordBounded,
+  PasswordVerificationOverloadError,
+} from '../../utils/crypto-vault';
 import { env, KNOWN_DEV_OTP_HMAC_KEY } from '../../config/env';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 import {
   parentRegisterRateLimiter,
-  parentLoginRateLimiter,
+  parentGoogleAuthRateLimiter,
+  parentGoogleCompleteRateLimiter,
+  parentRefreshRateLimiter,
+  parentChallengeRateLimiter,
   parentForgotRateLimiter,
   parentVerifyEmailRateLimiter,
   parentResendVerificationRateLimiter,
   parentResetPasswordRateLimiter,
+  hashRateLimitIdentifier,
 } from '../../middleware/parent-rate-limiter';
+import {
+  admitLoginAttempt,
+  recordFailedLoginOutcome,
+  resetLoginFailureCounter,
+  clearTerminalPasswordLock,
+  issueInstallationChallenge,
+  verifyInstallationEcdsaProof,
+  logAuthSecurityEvent,
+  normalizeIpForRateLimit,
+} from '../../services/login-security.service';
 import { emailService } from '../../services/email/index';
 import { getAppSettingsStrict, validGoogleClientId } from '../../services/app-settings.service';
 import {
@@ -43,6 +63,25 @@ export function resetPendingResetStoreForTest(): void {
  */
 export function hashRefreshToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function signParentAccessToken(user: { id: string; email: string }, emailVerified = true): string {
+  return jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      role: 'parent',
+      emailVerified,
+      typ: 'parent_access',
+    },
+    env.JWT_ACCESS_SECRET,
+    {
+      algorithm: 'HS256',
+      issuer: 'parental-control-api',
+      audience: 'parental-control-parent',
+      expiresIn: '15m',
+    },
+  );
 }
 
 const LEGACY_OTP_SHA256_CUTOFF = Date.parse('2026-12-31T23:59:59.999Z');
@@ -315,8 +354,18 @@ const registerSchema = z.object({
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(256),
+  installationId: z.string().min(8).max(128).optional(),
+  installationPublicKeyPem: z.string().min(32).max(2048).optional(),
+  challenge: z.string().min(16).max(1024).optional(),
+  challengeSignature: z.string().min(16).max(1024).optional(),
+});
+
+const challengeSchema = z.object({
+  installationId: z.string().min(8).max(128),
+  publicKeyPem: z.string().min(32).max(2048),
+  operation: z.enum(['login', 'recovery']).default('login'),
 });
 
 import {
@@ -495,11 +544,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         } else {
           // Email delivery not configured (dev / local test compatibility):
           // Issue access token and persist refresh token for immediate compatible session.
-          const token = jwt.sign(
-            { userId: newUser.id, email: newUser.email, role: 'parent', emailVerified: true },
-            env.JWT_ACCESS_SECRET,
-            { expiresIn: '15m' }
-          );
+          const token = signParentAccessToken(newUser, true);
           const rawRefreshToken = crypto.randomBytes(32).toString('hex');
           const tokenHash = hashRefreshToken(rawRefreshToken);
 
@@ -589,7 +634,20 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
    * Authenticates a parent account matching Parent_app (FastifyRestClient).
    * Strictly enforces account suspension: returns HTTP 403 if status is 'suspended'.
    */
-  app.post('/login', { preHandler: [parentLoginRateLimiter] }, async (request, reply) => {
+  app.post('/challenge', { preHandler: [parentChallengeRateLimiter] }, async (request, reply) => {
+    const parsed = challengeSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid challenge request',
+      });
+    }
+    const issued = await issueInstallationChallenge(parsed.data);
+    return reply.send(issued);
+  });
+
+  app.post('/login', async (request, reply) => {
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -600,6 +658,63 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     }
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const {
+      password,
+      installationId,
+      installationPublicKeyPem,
+      challenge,
+      challengeSignature,
+    } = parsed.data;
+
+    const admission = await admitLoginAttempt({
+      normalizedEmail,
+      rawIp: request.ip,
+      installationId,
+    });
+
+    if (!admission.allowed) {
+      if (admission.retryAfterSeconds && admission.retryAfterSeconds > 0) {
+        reply.header('Retry-After', String(admission.retryAfterSeconds));
+      }
+      return reply.status(admission.statusCode ?? 429).send({
+        statusCode: admission.statusCode ?? 429,
+        code: admission.code,
+        error: admission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
+        message: admission.message,
+        retryAfterSeconds: admission.retryAfterSeconds,
+        retryAt: admission.retryAt,
+        serverTime: admission.serverTime,
+        cooldownCategory: admission.cooldownCategory,
+        terminalLock: Boolean(admission.terminalLock),
+        remainingAttempts: admission.remainingBeforeNextCooldown ?? 0,
+      });
+    }
+
+    // Verify Keystore ECDSA proof when challenge proof is supplied or required
+    if (challenge || challengeSignature || (admission.requiresChallenge && installationId)) {
+      const proofValid =
+        Boolean(installationId && installationPublicKeyPem && challenge && challengeSignature) &&
+        (await verifyInstallationEcdsaProof({
+          challenge: challenge!,
+          signatureBase64: challengeSignature!,
+          publicKeyPem: installationPublicKeyPem!,
+          installationId: installationId!,
+          operation: 'login',
+        }));
+
+      if (!proofValid) {
+        return reply.status(429).send({
+          statusCode: 429,
+          code: 'CHALLENGE_REQUIRED',
+          error: 'Too Many Requests',
+          message: 'Additional security verification is required before signing in.',
+          requiresChallenge: true,
+          serverTime: new Date().toISOString(),
+          cooldownCategory: 'installation',
+          terminalLock: false,
+        });
+      }
+    }
 
     const [user] = await db
       .select()
@@ -607,16 +722,88 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
       .limit(1);
 
-    if (!user) {
-      await verifyDummyPassword(parsed.data.password);
+    const handleFailedPassword = async () => {
+      const outcome = await recordFailedLoginOutcome({
+        normalizedEmail,
+        reservedAttemptCount: admission.reservedAttemptCount ?? 1,
+        rawIp: request.ip,
+        installationId,
+      });
+      if (outcome.terminalLock) {
+        return reply.status(429).send({
+          statusCode: 429,
+          code: 'PASSWORD_LOGIN_LOCKED',
+          error: 'Too Many Requests',
+          message:
+            'Password sign-in is locked after too many incorrect attempts. Reset your password or contact support to unlock.',
+          serverTime: new Date().toISOString(),
+          cooldownCategory: 'account',
+          terminalLock: true,
+          remainingAttempts: 0,
+        });
+      }
+      if (outcome.cooldownSeconds > 0) {
+        reply.header('Retry-After', String(outcome.cooldownSeconds));
+        return reply.status(429).send({
+          statusCode: 429,
+          code: 'LOGIN_COOLDOWN_ACTIVE',
+          error: 'Too Many Requests',
+          message: `Too many incorrect attempts. Please try again in ${outcome.cooldownSeconds} seconds.`,
+          retryAfterSeconds: outcome.cooldownSeconds,
+          retryAt: outcome.retryAt,
+          serverTime: new Date().toISOString(),
+          cooldownCategory: 'account',
+          terminalLock: false,
+          remainingAttempts: 0,
+        });
+      }
       return reply.status(401).send({
         statusCode: 401,
         error: 'Unauthorized',
-        message: 'Invalid email or password',
+        message: 'Incorrect email or password.',
+        remainingAttempts: outcome.remainingBeforeNextCooldown,
       });
+    };
+
+    if (!user || !user.passwordHash) {
+      try {
+        await verifyDummyPasswordBounded(password);
+      } catch (err) {
+        if (err instanceof PasswordVerificationOverloadError) {
+          reply.header('Retry-After', '5');
+          return reply.status(503).send({
+            statusCode: 503,
+            code: 'AUTH_SERVICE_BUSY',
+            error: 'Service Unavailable',
+            message: 'Authentication service is temporarily busy. Please try again shortly.',
+          });
+        }
+        throw err;
+      }
+      return handleFailedPassword();
     }
 
-    // Zero-trust account suspension enforcement
+    let valid = false;
+    try {
+      valid = await verifyPasswordBounded(user.passwordHash, password);
+    } catch (err) {
+      if (err instanceof PasswordVerificationOverloadError) {
+        reply.header('Retry-After', '5');
+        return reply.status(503).send({
+          statusCode: 503,
+          code: 'AUTH_SERVICE_BUSY',
+          error: 'Service Unavailable',
+          message: 'Authentication service is temporarily busy. Please try again shortly.',
+        });
+      }
+      throw err;
+    }
+
+    if (!valid) {
+      return handleFailedPassword();
+    }
+
+    // Zero-trust account suspension enforcement (checked after password verification to avoid enumeration)
     if (user.status === 'suspended') {
       return reply.status(403).send({
         statusCode: 403,
@@ -626,30 +813,16 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    if (!user.passwordHash) {
-      await verifyDummyPassword(parsed.data.password);
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Account was registered via Google Sign-In. Please sign in with Google.',
-      });
-    }
-
-    const valid = await verifyPassword(user.passwordHash, parsed.data.password);
-    if (!valid) {
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Invalid email or password',
-      });
-    }
+    await resetLoginFailureCounter(normalizedEmail, request.ip);
+    logAuthSecurityEvent({
+      event: 'login_success',
+      emailHash: hashRateLimitIdentifier('acct', normalizedEmail).slice(0, 12),
+      ipHash: hashRateLimitIdentifier('ip', normalizeIpForRateLimit(request.ip)).slice(0, 12),
+      installationId,
+    });
 
     const isVerified = await isParentEmailVerified(user.id);
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: 'parent', emailVerified: isVerified },
-      env.JWT_ACCESS_SECRET,
-      { expiresIn: '15m' }
-    );
+    const token = signParentAccessToken(user, isVerified);
     const rawRefreshToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashRefreshToken(rawRefreshToken);
 
@@ -686,7 +859,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
    * Strictly enforces administrative feature flag: rejected with HTTP 403 if googleAuthEnabled is false.
    * Automatically sets emailVerified: true and links googleId.
    */
-  app.post('/google', { preHandler: [parentLoginRateLimiter] }, async (request, reply) => {
+  app.post('/google', { preHandler: [parentGoogleAuthRateLimiter] }, async (request, reply) => {
     const appSettings = await getAppSettingsStrict();
     if (!appSettings.googleAuthEnabled || !validGoogleClientId(appSettings.googleClientId)) {
       return reply.status(403).send({
@@ -891,11 +1064,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: 'parent', emailVerified: true },
-      env.JWT_ACCESS_SECRET,
-      { expiresIn: '15m' }
-    );
+    const token = signParentAccessToken(user, true);
     const rawRefreshToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashRefreshToken(rawRefreshToken);
 
@@ -929,7 +1098,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
    * Completes registration or profile setup for a Google-authenticated user.
    * Requires a valid completionToken signed by the backend and a compliant password.
    */
-  app.post('/google/complete-profile', { preHandler: [parentLoginRateLimiter] }, async (request, reply) => {
+  app.post('/google/complete-profile', { preHandler: [parentGoogleCompleteRateLimiter] }, async (request, reply) => {
     const parsed = googleCompleteProfileSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -1053,11 +1222,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         throw new Error('Failed to complete user profile in transaction');
       }
 
-      const token = jwt.sign(
-        { userId: user.id, email: user.email, role: 'parent', emailVerified: true },
-        env.JWT_ACCESS_SECRET,
-        { expiresIn: '15m' }
-      );
+      const token = signParentAccessToken(user, true);
       const rawRefreshToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashRefreshToken(rawRefreshToken);
       const resolvedFullName = user.fullName || user.email.split('@')[0] || 'Parent';
@@ -1128,7 +1293,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
    * - Validates parent account status: rejects suspended accounts with HTTP 403.
    * - Rotates token: revokes old token and generates new token pair.
    */
-  app.post('/refresh', async (request, reply) => {
+  app.post('/refresh', { preHandler: [parentRefreshRateLimiter] }, async (request, reply) => {
     const parsed = refreshSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({
@@ -1244,11 +1409,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       }
 
       // 6. Generate new token pair and persist new token within transaction
-      const newAccessToken = jwt.sign(
-        { userId: user.id, email: user.email, role: 'parent', emailVerified: true },
-        env.JWT_ACCESS_SECRET,
-        { expiresIn: '15m' }
-      );
+      const newAccessToken = signParentAccessToken(user, true);
       const newRawRefreshToken = crypto.randomBytes(32).toString('hex');
       const newTokenHash = hashRefreshToken(newRawRefreshToken);
 
@@ -1528,6 +1689,11 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       throw error;
     }
     if (verification === 'consumed') {
+      await clearTerminalPasswordLock({
+        normalizedEmail,
+        actor: 'verified_recovery',
+        reason: 'Verified OTP password reset',
+      });
       return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
     }
     if (verification === 'exhausted') {

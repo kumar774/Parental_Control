@@ -35,6 +35,10 @@ data class AuthUiState(
     val rateLimitRemaining: Int? = null,
     val rateLimitTotal: Int? = null,
     val rateLimitCooldownSeconds: Int = 0,
+    val cooldownCategory: String? = null,
+    val terminalLock: Boolean = false,
+    val retryAtEpochMs: Long = 0L,
+    val serverOffsetMs: Long = 0L,
     val resendCooldownSeconds: Int = 0,
     val verifyOtpCooldownSeconds: Int = 0
 )
@@ -121,22 +125,44 @@ class AuthViewModel(
     private var verifyOtpTimerJob: Job? = null
     private var lastOtpEmail: String? = null
 
-    private fun startRateLimitCooldown(seconds: Int, limit: Int? = null) {
-        if (seconds <= 0) return
+    private fun startRateLimitCooldown(
+        seconds: Int,
+        limit: Int? = null,
+        retryAtEpochMs: Long = 0L,
+        serverOffsetMs: Long = 0L,
+        cooldownCategory: String? = null
+    ) {
+        if (seconds <= 0 && retryAtEpochMs <= 0L) return
         rateLimitTimerJob?.cancel()
+        val resolvedRetryAt = if (retryAtEpochMs > 0L) {
+            retryAtEpochMs
+        } else {
+            System.currentTimeMillis() + serverOffsetMs + seconds * 1000L
+        }
+        val initialRemaining = kotlin.math.max(
+            0,
+            ((resolvedRetryAt - (System.currentTimeMillis() + serverOffsetMs) + 999L) / 1000L).toInt()
+        )
         updateState {
             copy(
-                rateLimitCooldownSeconds = seconds,
+                rateLimitCooldownSeconds = initialRemaining,
                 rateLimitRemaining = 0,
-                rateLimitTotal = limit ?: rateLimitTotal
+                rateLimitTotal = limit ?: rateLimitTotal,
+                retryAtEpochMs = resolvedRetryAt,
+                serverOffsetMs = serverOffsetMs,
+                cooldownCategory = cooldownCategory,
+                terminalLock = false
             )
         }
         rateLimitTimerJob = viewModelScope.launch {
-            var remaining = seconds
-            while (remaining > 0) {
+            while (true) {
+                val rem = kotlin.math.max(
+                    0,
+                    ((resolvedRetryAt - (System.currentTimeMillis() + serverOffsetMs) + 999L) / 1000L).toInt()
+                )
+                updateState { copy(rateLimitCooldownSeconds = rem) }
+                if (rem <= 0) break
                 delay(1000L)
-                remaining--
-                updateState { copy(rateLimitCooldownSeconds = remaining) }
             }
         }
     }
@@ -221,18 +247,63 @@ class AuthViewModel(
         viewModelScope.launch {
             val result = authenticateParentUseCase.login(normalizedEmail, password)
             result.onSuccess { account ->
+                rateLimitTimerJob?.cancel()
                 if (account.requiresEmailVerification) {
                     emailContinuation.start(normalizedEmail, password)
-                    updateState { copy(isLoading = false, currentAccount = account) }
+                    updateState {
+                        copy(
+                            isLoading = false,
+                            currentAccount = account,
+                            terminalLock = false,
+                            cooldownCategory = null,
+                            rateLimitCooldownSeconds = 0,
+                            retryAtEpochMs = 0L
+                        )
+                    }
                     sendEffect(AuthUiEffect.NavigateToEmailVerification)
                 } else {
-                    updateState { copy(isLoading = false, currentAccount = account) }
+                    updateState {
+                        copy(
+                            isLoading = false,
+                            currentAccount = account,
+                            terminalLock = false,
+                            cooldownCategory = null,
+                            rateLimitCooldownSeconds = 0,
+                            retryAtEpochMs = 0L
+                        )
+                    }
                     sendEffect(AuthUiEffect.ShowToast("Welcome back, ${account.fullName}!"))
                     sendEffect(AuthUiEffect.NavigateToDashboard)
                 }
             }.onFailure { err ->
                 val errorMsg = err.message ?: "Authentication failed. Please check credentials."
-                if (err is UnverifiedEmailException || errorMsg.contains("EMAIL_NOT_VERIFIED")) {
+                if (err is RateLimitExceededException) {
+                    if (err.terminalLock) {
+                        rateLimitTimerJob?.cancel()
+                        updateState {
+                            copy(
+                                isLoading = false,
+                                terminalLock = true,
+                                cooldownCategory = err.cooldownCategory,
+                                rateLimitCooldownSeconds = 0,
+                                retryAtEpochMs = 0L,
+                                errorMessage = errorMsg
+                            )
+                        }
+                    } else {
+                        val offsetMs = err.serverTimeEpochMs?.let { it - System.currentTimeMillis() } ?: 0L
+                        val retryAtMs = err.retryAtEpochMs ?: (System.currentTimeMillis() + offsetMs + err.retryAfterSeconds * 1000L)
+                        startRateLimitCooldown(
+                            seconds = err.retryAfterSeconds.toInt(),
+                            limit = err.limit,
+                            retryAtEpochMs = retryAtMs,
+                            serverOffsetMs = offsetMs,
+                            cooldownCategory = err.cooldownCategory
+                        )
+                        updateState { copy(isLoading = false, errorMessage = errorMsg) }
+                    }
+                    sendEffect(AuthUiEffect.ShowToast(errorMsg, isSuccess = false))
+                } else if (err is UnverifiedEmailException || errorMsg.contains("EMAIL_NOT_VERIFIED")) {
                     if (err is UnverifiedEmailException) emailContinuation.start(normalizedEmail, password)
                     updateState { copy(isLoading = false, errorMessage = null) }
                     sendEffect(AuthUiEffect.ShowToast(errorMsg, isSuccess = false))

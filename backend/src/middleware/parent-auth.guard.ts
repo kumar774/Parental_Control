@@ -10,6 +10,7 @@ export interface ParentJwtPayload {
   email: string;
   role: 'parent';
   emailVerified?: boolean;
+  typ?: string;
 }
 
 declare module 'fastify' {
@@ -37,7 +38,14 @@ export async function requireParentAuth(request: FastifyRequest, reply: FastifyR
 
   let decoded: ParentJwtPayload;
   try {
-    decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ParentJwtPayload;
+    decoded = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'parental-control-api',
+      audience: 'parental-control-parent',
+    }) as ParentJwtPayload;
+    if (decoded.typ !== 'parent_access' || decoded.role !== 'parent' || !decoded.userId) {
+      throw new Error('Invalid token type or role');
+    }
   } catch {
     return reply.status(401).send({
       statusCode: 401,

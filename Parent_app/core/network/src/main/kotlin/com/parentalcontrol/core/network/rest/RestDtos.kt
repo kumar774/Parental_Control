@@ -5,7 +5,11 @@ package com.parentalcontrol.core.network.rest
  */
 data class LoginRequestDto(
     val email: String,
-    val password: String
+    val password: String,
+    val installationId: String? = null,
+    val installationPublicKeyPem: String? = null,
+    val challenge: String? = null,
+    val challengeSignature: String? = null
 )
 
 data class RegisterRequestDto(

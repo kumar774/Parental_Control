@@ -36,6 +36,43 @@ export async function verifyPassword(hash: string, plain: string): Promise<boole
   }
 }
 
+const MAX_CONCURRENT_ARGON2 = Math.max(1, Number(process.env.MAX_CONCURRENT_PASSWORD_VERIFICATIONS || 8));
+let activeArgon2Count = 0;
+const argon2WaitQueue: Array<() => void> = [];
+const MAX_ARGON2_QUEUE = Math.max(8, Number(process.env.MAX_PASSWORD_VERIFICATION_QUEUE || 64));
+
+export class PasswordVerificationOverloadError extends Error {
+  constructor() {
+    super('Authentication service is temporarily busy. Please try again shortly.');
+    this.name = 'PasswordVerificationOverloadError';
+  }
+}
+
+async function withArgon2Permit<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeArgon2Count >= MAX_CONCURRENT_ARGON2) {
+    if (argon2WaitQueue.length >= MAX_ARGON2_QUEUE) {
+      throw new PasswordVerificationOverloadError();
+    }
+    await new Promise<void>((resolve) => argon2WaitQueue.push(resolve));
+  }
+  activeArgon2Count += 1;
+  try {
+    return await fn();
+  } finally {
+    activeArgon2Count = Math.max(0, activeArgon2Count - 1);
+    const next = argon2WaitQueue.shift();
+    if (next) next();
+  }
+}
+
+export async function verifyPasswordBounded(hash: string, plain: string): Promise<boolean> {
+  return withArgon2Permit(() => verifyPassword(hash, plain));
+}
+
+export async function verifyDummyPasswordBounded(plain: string): Promise<boolean> {
+  return withArgon2Permit(() => verifyDummyPassword(plain));
+}
+
 /**
  * Executes a dummy Argon2id verification using DUMMY_ARGON2_HASH to eliminate timing
  * differentials when handling nonexistent users or suspended accounts.

@@ -1502,4 +1502,147 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       setForceProductionModeForTest(null);
     }
   });
+
+  it('23. Enterprise login hardening: progressive cooldown, non-incrementing blocks, intact sessions, OTP recovery unlock, and challenge issuance', async () => {
+    let capturedOtp: string | null = null;
+    setEmailTransport({
+      async sendVerificationEmail(_to, _subject, _bodyText, otpCode) {
+        capturedOtp = otpCode;
+        return { delivered: true };
+      },
+    });
+
+    const testEmail = `hardening-pg-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email: testEmail,
+        fullName: 'Hardening Parent',
+        password: validPassword,
+      },
+    });
+    assert.equal(regRes.statusCode, 201);
+    const userId = regRes.json().user.id;
+
+    await db
+      .update(parentUsers)
+      .set({ emailVerified: true })
+      .where(eq(parentUsers.id, userId));
+
+    // Existing valid session before any failed attempts
+    const goodLogin = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: validPassword },
+    });
+    assert.equal(goodLogin.statusCode, 200);
+    const activeToken = goodLogin.json().accessToken;
+
+    // Attempts 1..4 fail with uniform 401 message
+    for (let i = 1; i <= 4; i++) {
+      const failRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: testEmail, password: 'WrongPassword!123' },
+      });
+      assert.equal(failRes.statusCode, 401);
+      assert.equal(failRes.json().message, 'Incorrect email or password.');
+    }
+
+    // Attempt 5 triggers 30s progressive cooldown
+    const fifthRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: 'WrongPassword!123' },
+    });
+    assert.equal(fifthRes.statusCode, 429);
+    assert.equal(fifthRes.json().code, 'LOGIN_COOLDOWN_ACTIVE');
+    assert.equal(fifthRes.json().retryAfterSeconds, 30);
+    assert.equal(fifthRes.json().cooldownCategory, 'account');
+    assert.equal(fifthRes.json().terminalLock, false);
+
+    // Blocked request during cooldown returns 429 and does NOT increment or extend
+    const blockedRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: validPassword },
+    });
+    assert.equal(blockedRes.statusCode, 429);
+    assert.ok(blockedRes.json().retryAfterSeconds <= 30);
+
+    // Existing authenticated session remains completely intact during cooldown/lock
+    const meDuringCooldown = await readyApp!.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(meDuringCooldown.statusCode, 200);
+
+    // Advance account failure to terminal lock (11)
+    const { recordFailedLoginOutcome } = await import('../../../src/services/login-security.service');
+    await recordFailedLoginOutcome({
+      normalizedEmail: testEmail.toLowerCase(),
+      reservedAttemptCount: 11,
+      rawIp: '127.0.0.1',
+    });
+
+    const lockedLoginRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: validPassword },
+    });
+    assert.equal(lockedLoginRes.statusCode, 429);
+    assert.equal(lockedLoginRes.json().code, 'PASSWORD_LOGIN_LOCKED');
+    assert.equal(lockedLoginRes.json().terminalLock, true);
+
+    // Requesting forgot-password OTP alone must NOT clear terminal lock
+    const forgotRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/forgot-password',
+      payload: { email: testEmail },
+    });
+    assert.equal(forgotRes.statusCode, 200);
+    assert.ok(capturedOtp);
+
+    const stillLockedRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: validPassword },
+    });
+    assert.equal(stillLockedRes.statusCode, 429);
+    assert.equal(stillLockedRes.json().terminalLock, true);
+
+    // Completing verified OTP reset-password clears terminal lock
+    const newPassword = 'NewHardenedPassword!2026';
+    const resetRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/reset-password',
+      payload: { email: testEmail, otpCode: capturedOtp, newPassword },
+    });
+    assert.equal(resetRes.statusCode, 200);
+
+    const unlockedLoginRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: newPassword },
+    });
+    assert.equal(unlockedLoginRes.statusCode, 200);
+    assert.ok(unlockedLoginRes.json().accessToken);
+
+    // Challenge endpoint issues signed single-use challenge
+    const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const challengeRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/challenge',
+      payload: {
+        installationId: 'pg-test-install-1',
+        publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        operation: 'login',
+      },
+    });
+    assert.equal(challengeRes.statusCode, 200);
+    assert.ok(challengeRes.json().challenge);
+    assert.ok(challengeRes.json().expiresAt);
+  });
 });

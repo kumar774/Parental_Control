@@ -268,6 +268,12 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'column', table: 'child_devices', name: 'widevine_id', isNullable: 'YES' },
     { type: 'index', table: 'child_devices', name: 'idx_child_devices_widevine_id' },
   ],
+  '0025_parent_login_security_hardening.sql': [
+    { type: 'column', table: 'users', name: 'password_login_locked_at', isNullable: 'YES' },
+    { type: 'column', table: 'users', name: 'password_login_lock_reason', isNullable: 'YES' },
+    { type: 'column', table: 'users', name: 'password_login_unlocked_at', isNullable: 'YES' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_expires_at' },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {

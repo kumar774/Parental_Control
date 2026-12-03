@@ -23,7 +23,13 @@ data class RateLimitStatus(
 class RateLimitExceededException(
     val retryAfterSeconds: Long,
     val limit: Int? = null,
-    override val message: String
+    override val message: String,
+    val retryAtEpochMs: Long? = null,
+    val serverTimeEpochMs: Long? = null,
+    val cooldownCategory: String? = null,
+    val terminalLock: Boolean = false,
+    val requiresChallenge: Boolean = false,
+    val remainingAttempts: Int? = null
 ) : Exception(message)
 
 /**
@@ -111,11 +117,38 @@ class FastifyRestClient(
         }
     }
 
+    suspend fun requestInstallationChallenge(
+        installationId: String,
+        publicKeyPem: String,
+        operation: String = "login"
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        try {
+            val jsonBody = JSONObject().apply {
+                put("installationId", installationId)
+                put("publicKeyPem", publicKeyPem)
+                put("operation", operation)
+            }.toString()
+            val response = executePost("/api/v1/auth/challenge", jsonBody, null)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                Result.success(json.getString("challenge") to json.optString("expiresAt", ""))
+            } else {
+                Result.failure(Exception("Challenge request failed (HTTP ${response.statusCode})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
     suspend fun login(request: LoginRequestDto): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", request.email.trim())
                 put("password", request.password)
+                request.installationId?.let { put("installationId", it) }
+                request.installationPublicKeyPem?.let { put("installationPublicKeyPem", it) }
+                request.challenge?.let { put("challenge", it) }
+                request.challengeSignature?.let { put("challengeSignature", it) }
             }.toString()
 
             val response = executePost("/api/v1/auth/login", jsonBody, accessToken)
@@ -140,6 +173,36 @@ class FastifyRestClient(
                     ?: "Authentication failed (HTTP ${response.statusCode})"
 
                 when {
+                    response.statusCode == 429 -> {
+                        val retryAfter = errorJson?.optLong("retryAfterSeconds", 0L)
+                            ?: response.rateLimit?.retryAfterSeconds
+                            ?: 0L
+                        val retryAtMs = errorJson?.optString("retryAt", "")?.takeIf { it.isNotBlank() }?.let {
+                            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                        }
+                        val serverTimeMs = errorJson?.optString("serverTime", "")?.takeIf { it.isNotBlank() }?.let {
+                            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                        }
+                        val category = errorJson?.optString("cooldownCategory", "")?.takeIf { it.isNotBlank() }
+                        val terminalLock = errorJson?.optBoolean("terminalLock", false) ?: false
+                        val requiresChallenge = errorJson?.optBoolean("requiresChallenge", false) ?: false
+                        val remainingAttempts = if (errorJson?.has("remainingAttempts") == true) {
+                            errorJson.optInt("remainingAttempts")
+                        } else null
+                        Result.failure(
+                            RateLimitExceededException(
+                                retryAfterSeconds = retryAfter,
+                                limit = response.rateLimit?.limit,
+                                message = msg,
+                                retryAtEpochMs = retryAtMs,
+                                serverTimeEpochMs = serverTimeMs,
+                                cooldownCategory = category,
+                                terminalLock = terminalLock,
+                                requiresChallenge = requiresChallenge,
+                                remainingAttempts = remainingAttempts
+                            )
+                        )
+                    }
                     code == "EMAIL_NOT_VERIFIED" || code == "UNVERIFIED_EMAIL" -> {
                         Result.failure(UnverifiedEmailException(response.statusCode, msg))
                     }
@@ -152,7 +215,7 @@ class FastifyRestClient(
                 }
             }
         } catch (e: Exception) {
-            if (e is AuthException) {
+            if (e is AuthException || e is RateLimitExceededException) {
                 Result.failure(e)
             } else {
                 Result.failure(Exception(toUserFriendlyError(e)))

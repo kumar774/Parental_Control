@@ -301,6 +301,34 @@ export const parentLoginRateLimiter = createParentRateLimiter({
   prefix: 'rl:parent:login',
 });
 
+export const parentGoogleAuthRateLimiter = createParentRateLimiter({
+  windowSeconds: 60,
+  maxRequests: 15,
+  cooldownSeconds: 180,
+  prefix: 'rl:parent:google',
+});
+
+export const parentGoogleCompleteRateLimiter = createParentRateLimiter({
+  windowSeconds: 60,
+  maxRequests: 10,
+  cooldownSeconds: 180,
+  prefix: 'rl:parent:google_complete',
+});
+
+export const parentRefreshRateLimiter = createParentRateLimiter({
+  windowSeconds: 60,
+  maxRequests: 30,
+  cooldownSeconds: 60,
+  prefix: 'rl:parent:refresh',
+});
+
+export const parentChallengeRateLimiter = createParentRateLimiter({
+  windowSeconds: 60,
+  maxRequests: 20,
+  cooldownSeconds: 120,
+  prefix: 'rl:parent:challenge',
+});
+
 export const parentForgotRateLimiter = createParentRateLimiter({
   windowSeconds: 300, // 5 minutes
   maxRequests: 3,
