@@ -148,6 +148,15 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0014_permanent_binding_code_and_association.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0015_pairing_architecture_and_cleanup.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0016_complete_pairing_lifecycle_and_cleanup.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0017_child_device_restore_credentials.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0018_child_token_pairing_session.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0019_child_device_consent.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0020_retire_webauthn_recovery_tables.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0021_pairing_session_qr_claim.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0022_child_device_details.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0023_consolidate_consents_and_token_cleanup.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0024_child_widevine_id.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0025_parent_login_security_hardening.sql
 
           # These migration files were applied directly above. Record only those exact
           # files so the migration runner can distinguish retired schema objects from
@@ -175,7 +184,16 @@ jobs:
             ('0013_enrollment_lifecycle_and_concurrency.sql'),
             ('0014_permanent_binding_code_and_association.sql'),
             ('0015_pairing_architecture_and_cleanup.sql'),
-            ('0016_complete_pairing_lifecycle_and_cleanup.sql');
+            ('0016_complete_pairing_lifecycle_and_cleanup.sql'),
+            ('0017_child_device_restore_credentials.sql'),
+            ('0018_child_token_pairing_session.sql'),
+            ('0019_child_device_consent.sql'),
+            ('0020_retire_webauthn_recovery_tables.sql'),
+            ('0021_pairing_session_qr_claim.sql'),
+            ('0022_child_device_details.sql'),
+            ('0023_consolidate_consents_and_token_cleanup.sql'),
+            ('0024_child_widevine_id.sql'),
+            ('0025_parent_login_security_hardening.sql');
           SQL
 
       - name: Post-Migration Grant Test Admin Privileges (Superuser Step)
