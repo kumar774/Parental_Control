@@ -33,9 +33,8 @@ import {
 } from '../../middleware/parent-rate-limiter';
 import {
   admitLoginAttempt,
-  recordFailedLoginOutcome,
-  resetLoginFailureCounter,
-  clearTerminalPasswordLock,
+  completeLoginReservation,
+  clearTerminalPasswordLockInTx,
   issueInstallationChallenge,
   verifyInstallationEcdsaProof,
   logAuthSecurityEvent,
@@ -65,7 +64,11 @@ export function hashRefreshToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function signParentAccessToken(user: { id: string; email: string }, emailVerified = true): string {
+export function signParentAccessToken(
+  user: { id: string; email: string },
+  emailVerified = true,
+  sid?: string,
+): string {
   return jwt.sign(
     {
       userId: user.id,
@@ -73,6 +76,7 @@ export function signParentAccessToken(user: { id: string; email: string }, email
       role: 'parent',
       emailVerified,
       typ: 'parent_access',
+      ...(sid ? { sid } : {}),
     },
     env.JWT_ACCESS_SECRET,
     {
@@ -544,13 +548,15 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         } else {
           // Email delivery not configured (dev / local test compatibility):
           // Issue access token and persist refresh token for immediate compatible session.
-          const token = signParentAccessToken(newUser, true);
+          const sessionFamilyId = crypto.randomUUID();
+          const token = signParentAccessToken(newUser, true, sessionFamilyId);
           const rawRefreshToken = crypto.randomBytes(32).toString('hex');
           const tokenHash = hashRefreshToken(rawRefreshToken);
 
           await tx.insert(parentRefreshTokens).values({
             parentId: newUser.id,
             tokenHash,
+            sessionFamilyId,
             deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
             ipAddress: request.ip,
             expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
@@ -644,6 +650,14 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
     const issued = await issueInstallationChallenge(parsed.data);
+    if (!issued) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_INSTALLATION_KEY',
+        message: 'Invalid or mismatched installation attestation key.',
+      });
+    }
     return reply.send(issued);
   });
 
@@ -690,86 +704,129 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    // Verify Keystore ECDSA proof when challenge proof is supplied or required
-    if (challenge || challengeSignature || (admission.requiresChallenge && installationId)) {
-      const proofValid =
-        Boolean(installationId && installationPublicKeyPem && challenge && challengeSignature) &&
-        (await verifyInstallationEcdsaProof({
-          challenge: challenge!,
-          signatureBase64: challengeSignature!,
-          publicKeyPem: installationPublicKeyPem!,
-          installationId: installationId!,
-          operation: 'login',
-        }));
-
-      if (!proofValid) {
-        return reply.status(429).send({
-          statusCode: 429,
-          code: 'CHALLENGE_REQUIRED',
-          error: 'Too Many Requests',
-          message: 'Additional security verification is required before signing in.',
-          requiresChallenge: true,
-          serverTime: new Date().toISOString(),
-          cooldownCategory: 'installation',
-          terminalLock: false,
-        });
-      }
-    }
-
-    const [user] = await db
-      .select()
-      .from(parentUsers)
-      .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
-      .limit(1);
-
-    const handleFailedPassword = async () => {
-      const outcome = await recordFailedLoginOutcome({
+    let reservationFinalized = false;
+    const finalizeReservation = async (
+      outcome: Parameters<typeof completeLoginReservation>[0]['outcome'],
+      parentId?: string,
+    ) => {
+      if (reservationFinalized) return null;
+      reservationFinalized = true;
+      return completeLoginReservation({
+        reservationId: admission.reservationId,
         normalizedEmail,
-        reservedAttemptCount: admission.reservedAttemptCount ?? 1,
+        outcome,
         rawIp: request.ip,
         installationId,
-      });
-      if (outcome.terminalLock) {
-        return reply.status(429).send({
-          statusCode: 429,
-          code: 'PASSWORD_LOGIN_LOCKED',
-          error: 'Too Many Requests',
-          message:
-            'Password sign-in is locked after too many incorrect attempts. Reset your password or contact support to unlock.',
-          serverTime: new Date().toISOString(),
-          cooldownCategory: 'account',
-          terminalLock: true,
-          remainingAttempts: 0,
-        });
-      }
-      if (outcome.cooldownSeconds > 0) {
-        reply.header('Retry-After', String(outcome.cooldownSeconds));
-        return reply.status(429).send({
-          statusCode: 429,
-          code: 'LOGIN_COOLDOWN_ACTIVE',
-          error: 'Too Many Requests',
-          message: `Too many incorrect attempts. Please try again in ${outcome.cooldownSeconds} seconds.`,
-          retryAfterSeconds: outcome.cooldownSeconds,
-          retryAt: outcome.retryAt,
-          serverTime: new Date().toISOString(),
-          cooldownCategory: 'account',
-          terminalLock: false,
-          remainingAttempts: 0,
-        });
-      }
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Incorrect email or password.',
-        remainingAttempts: outcome.remainingBeforeNextCooldown,
+        parentId,
       });
     };
 
-    if (!user || !user.passwordHash) {
+    let clientAborted = false;
+    const onClose = () => {
+      clientAborted = true;
+    };
+    request.raw.on('close', onClose);
+
+    try {
+      // Risk-based authentication & Keystore ECDSA proof verification
+      const hasAnyProofField = Boolean(challenge || challengeSignature);
+      if (hasAnyProofField || admission.requiresChallenge || admission.riskLevel === 'high') {
+        const proofValid =
+          Boolean(installationId && installationPublicKeyPem && challenge && challengeSignature) &&
+          (await verifyInstallationEcdsaProof({
+            challenge: challenge!,
+            signatureBase64: challengeSignature!,
+            publicKeyPem: installationPublicKeyPem!,
+            installationId: installationId!,
+            operation: 'login',
+          }));
+
+        if (!proofValid) {
+          await finalizeReservation(hasAnyProofField ? 'invalid_proof' : 'challenge_required');
+          return reply.status(429).send({
+            statusCode: 429,
+            code: 'CHALLENGE_REQUIRED',
+            error: 'Too Many Requests',
+            message: 'Additional security verification is required before signing in.',
+            requiresChallenge: true,
+            serverTime: new Date().toISOString(),
+            cooldownCategory: 'installation',
+            terminalLock: false,
+            remainingAttempts: admission.remainingBeforeNextCooldown ?? 0,
+          });
+        }
+      }
+
+      const [user] = await db
+        .select()
+        .from(parentUsers)
+        .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+        .limit(1);
+
+      const handleFailedPassword = async () => {
+        const outcome = await finalizeReservation('failed_password', user?.id);
+        if (outcome?.terminalLock) {
+          return reply.status(429).send({
+            statusCode: 429,
+            code: 'PASSWORD_LOGIN_LOCKED',
+            error: 'Too Many Requests',
+            message:
+              'Password sign-in is locked after too many incorrect attempts. Reset your password or contact support to unlock.',
+            serverTime: new Date().toISOString(),
+            cooldownCategory: 'account',
+            terminalLock: true,
+            remainingAttempts: 0,
+          });
+        }
+        if (outcome && outcome.cooldownSeconds > 0) {
+          reply.header('Retry-After', String(outcome.cooldownSeconds));
+          return reply.status(429).send({
+            statusCode: 429,
+            code: 'LOGIN_COOLDOWN_ACTIVE',
+            error: 'Too Many Requests',
+            message: `Too many incorrect attempts. Please try again in ${outcome.cooldownSeconds} seconds.`,
+            retryAfterSeconds: outcome.cooldownSeconds,
+            retryAt: outcome.retryAt,
+            serverTime: new Date().toISOString(),
+            cooldownCategory: 'account',
+            terminalLock: false,
+            remainingAttempts: 0,
+          });
+        }
+        return reply.status(401).send({
+          statusCode: 401,
+          error: 'Unauthorized',
+          message: 'Incorrect email or password.',
+          remainingAttempts: outcome?.remainingBeforeNextCooldown ?? 0,
+        });
+      };
+
+      if (!user || !user.passwordHash) {
+        try {
+          await verifyDummyPasswordBounded(password);
+        } catch (err) {
+          if (err instanceof PasswordVerificationOverloadError) {
+            await finalizeReservation('overload');
+            reply.header('Retry-After', '5');
+            return reply.status(503).send({
+              statusCode: 503,
+              code: 'AUTH_SERVICE_BUSY',
+              error: 'Service Unavailable',
+              message: 'Authentication service is temporarily busy. Please try again shortly.',
+            });
+          }
+          await finalizeReservation('internal_error');
+          throw err;
+        }
+        return handleFailedPassword();
+      }
+
+      let valid = false;
       try {
-        await verifyDummyPasswordBounded(password);
+        valid = await verifyPasswordBounded(user.passwordHash, password);
       } catch (err) {
         if (err instanceof PasswordVerificationOverloadError) {
+          await finalizeReservation('overload', user.id);
           reply.header('Retry-After', '5');
           return reply.status(503).send({
             statusCode: 503,
@@ -778,79 +835,78 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             message: 'Authentication service is temporarily busy. Please try again shortly.',
           });
         }
+        await finalizeReservation('internal_error', user.id);
         throw err;
       }
-      return handleFailedPassword();
-    }
 
-    let valid = false;
-    try {
-      valid = await verifyPasswordBounded(user.passwordHash, password);
-    } catch (err) {
-      if (err instanceof PasswordVerificationOverloadError) {
-        reply.header('Retry-After', '5');
-        return reply.status(503).send({
-          statusCode: 503,
-          code: 'AUTH_SERVICE_BUSY',
-          error: 'Service Unavailable',
-          message: 'Authentication service is temporarily busy. Please try again shortly.',
+      if (!valid) {
+        return handleFailedPassword();
+      }
+
+      // Zero-trust account suspension enforcement (checked after password verification to avoid enumeration)
+      if (user.status === 'suspended') {
+        await finalizeReservation('aborted', user.id);
+        return reply.status(403).send({
+          statusCode: 403,
+          code: 'ACCOUNT_SUSPENDED',
+          error: 'Forbidden',
+          message: 'Account suspended. Please contact support.',
         });
       }
-      throw err;
-    }
 
-    if (!valid) {
-      return handleFailedPassword();
-    }
-
-    // Zero-trust account suspension enforcement (checked after password verification to avoid enumeration)
-    if (user.status === 'suspended') {
-      return reply.status(403).send({
-        statusCode: 403,
-        code: 'ACCOUNT_SUSPENDED',
-        error: 'Forbidden',
-        message: 'Account suspended. Please contact support.',
+      await finalizeReservation('succeeded', user.id);
+      logAuthSecurityEvent({
+        event: 'login_success',
+        emailHash: hashRateLimitIdentifier('acct', normalizedEmail).slice(0, 12),
+        ipHash: hashRateLimitIdentifier('ip', normalizeIpForRateLimit(request.ip)).slice(0, 12),
+        installationHash: installationId ? hashRateLimitIdentifier('inst', installationId).slice(0, 12) : undefined,
       });
+
+      const isVerified = await isParentEmailVerified(user.id);
+      const sessionFamilyId = crypto.randomUUID();
+      const token = signParentAccessToken(user, isVerified, sessionFamilyId);
+      const rawRefreshToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+
+      const resolvedFullName = user.fullName || user.email.split('@')[0] || 'Parent';
+
+      // Persist hashed refresh token for real session lifecycle
+      await db.insert(parentRefreshTokens).values({
+        parentId: user.id,
+        tokenHash,
+        sessionFamilyId,
+        deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
+        ipAddress: request.ip,
+        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
+      });
+
+      return reply.send({
+        user: {
+          id: user.id,
+          email: user.email,
+          fullName: resolvedFullName,
+          familyCardNo: user.bindingCode || 'FAM-DEFAULT',
+          isGuest: false,
+          status: user.status,
+        },
+        accessToken: token,
+        refreshToken: rawRefreshToken,
+        expiresIn: 900,
+        requiresEmailVerification: !isVerified,
+      });
+    } catch (err) {
+      if (!reservationFinalized) {
+        const isDb = Boolean((err as any)?.code && String((err as any).code).startsWith('08')) ||
+          Boolean((err as any)?.code === 'ECONNREFUSED');
+        await finalizeReservation(clientAborted ? 'cancelled' : isDb ? 'db_error' : 'internal_error').catch(() => {});
+      }
+      throw err;
+    } finally {
+      request.raw.off('close', onClose);
+      if (!reservationFinalized) {
+        await finalizeReservation(clientAborted ? 'cancelled' : 'aborted').catch(() => {});
+      }
     }
-
-    await resetLoginFailureCounter(normalizedEmail, request.ip);
-    logAuthSecurityEvent({
-      event: 'login_success',
-      emailHash: hashRateLimitIdentifier('acct', normalizedEmail).slice(0, 12),
-      ipHash: hashRateLimitIdentifier('ip', normalizeIpForRateLimit(request.ip)).slice(0, 12),
-      installationId,
-    });
-
-    const isVerified = await isParentEmailVerified(user.id);
-    const token = signParentAccessToken(user, isVerified);
-    const rawRefreshToken = crypto.randomBytes(32).toString('hex');
-    const tokenHash = hashRefreshToken(rawRefreshToken);
-
-    const resolvedFullName = user.fullName || user.email.split('@')[0] || 'Parent';
-
-    // Persist hashed refresh token for real session lifecycle
-    await db.insert(parentRefreshTokens).values({
-      parentId: user.id,
-      tokenHash,
-      deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
-      ipAddress: request.ip,
-      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
-    });
-
-    return reply.send({
-      user: {
-        id: user.id,
-        email: user.email,
-        fullName: resolvedFullName,
-        familyCardNo: user.bindingCode || 'FAM-DEFAULT',
-        isGuest: false,
-        status: user.status,
-      },
-      accessToken: token,
-      refreshToken: rawRefreshToken,
-      expiresIn: 900,
-      requiresEmailVerification: !isVerified,
-    });
   });
 
   /**
@@ -1064,7 +1120,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    const token = signParentAccessToken(user, true);
+    const sessionFamilyId = crypto.randomUUID();
+    const token = signParentAccessToken(user, true, sessionFamilyId);
     const rawRefreshToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashRefreshToken(rawRefreshToken);
 
@@ -1073,6 +1130,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     await db.insert(parentRefreshTokens).values({
       parentId: user.id,
       tokenHash,
+      sessionFamilyId,
       deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App (Google Auth)',
       ipAddress: request.ip,
       expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
@@ -1222,7 +1280,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         throw new Error('Failed to complete user profile in transaction');
       }
 
-      const token = signParentAccessToken(user, true);
+      const sessionFamilyId = crypto.randomUUID();
+      const token = signParentAccessToken(user, true, sessionFamilyId);
       const rawRefreshToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashRefreshToken(rawRefreshToken);
       const resolvedFullName = user.fullName || user.email.split('@')[0] || 'Parent';
@@ -1230,6 +1289,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       await tx.insert(parentRefreshTokens).values({
         parentId: user.id,
         tokenHash,
+        sessionFamilyId,
         deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App (Google Complete Profile)',
         ipAddress: request.ip,
         expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
@@ -1409,13 +1469,15 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       }
 
       // 6. Generate new token pair and persist new token within transaction
-      const newAccessToken = signParentAccessToken(user, true);
+      const sessionFamilyId = revokedRecord.sessionFamilyId || crypto.randomUUID();
+      const newAccessToken = signParentAccessToken(user, true, sessionFamilyId);
       const newRawRefreshToken = crypto.randomBytes(32).toString('hex');
       const newTokenHash = hashRefreshToken(newRawRefreshToken);
 
       await tx.insert(parentRefreshTokens).values({
         parentId: user.id,
         tokenHash: newTokenHash,
+        sessionFamilyId,
         deviceInfo: (request.headers['user-agent'] as string) || record.deviceInfo,
         ipAddress: request.ip,
         expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
@@ -1447,14 +1509,32 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
   /**
    * POST /logout
-   * Revokes the provided refresh token.
+   * Revokes the provided refresh token and its session family (so active access tokens with `sid` are immediately invalidated).
    * Idempotent: If token is already revoked, preserves the original revoked_at timestamp.
    */
   app.post('/logout', async (request, reply) => {
     const parsed = logoutSchema.safeParse(request.body);
+    let sessionFamilyIdToRevoke: string | null = null;
+
+    const authHeader = request.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = jwt.verify(authHeader.slice(7), env.JWT_ACCESS_SECRET, {
+          algorithms: ['HS256'],
+          issuer: 'parental-control-api',
+          audience: 'parental-control-parent',
+        }) as { sid?: string };
+        if (decoded?.sid) {
+          sessionFamilyIdToRevoke = decoded.sid;
+        }
+      } catch {
+        // Ignore expired/invalid Bearer token on logout
+      }
+    }
+
     if (parsed.success && parsed.data.refreshToken) {
       const tokenHash = hashRefreshToken(parsed.data.refreshToken);
-      await db
+      const [revoked] = await db
         .update(parentRefreshTokens)
         .set({
           isRevoked: true,
@@ -1464,6 +1544,39 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         .where(
           and(
             eq(parentRefreshTokens.tokenHash, tokenHash),
+            or(
+              eq(parentRefreshTokens.isRevoked, false),
+              isNull(parentRefreshTokens.revokedAt)
+            )
+          )
+        )
+        .returning({ sessionFamilyId: parentRefreshTokens.sessionFamilyId });
+
+      if (revoked?.sessionFamilyId) {
+        sessionFamilyIdToRevoke = revoked.sessionFamilyId;
+      } else if (!sessionFamilyIdToRevoke) {
+        const [existing] = await db
+          .select({ sessionFamilyId: parentRefreshTokens.sessionFamilyId })
+          .from(parentRefreshTokens)
+          .where(eq(parentRefreshTokens.tokenHash, tokenHash))
+          .limit(1);
+        if (existing?.sessionFamilyId) {
+          sessionFamilyIdToRevoke = existing.sessionFamilyId;
+        }
+      }
+    }
+
+    if (sessionFamilyIdToRevoke) {
+      await db
+        .update(parentRefreshTokens)
+        .set({
+          isRevoked: true,
+          revokedAt: sql`NOW()`,
+          updatedAt: sql`NOW()`,
+        })
+        .where(
+          and(
+            eq(parentRefreshTokens.sessionFamilyId, sessionFamilyIdToRevoke),
             or(
               eq(parentRefreshTokens.isRevoked, false),
               isNull(parentRefreshTokens.revokedAt)
@@ -1682,6 +1795,11 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           .where(eq(parentUsers.id, currentUser.id));
         await tx.update(parentRefreshTokens).set({ isRevoked: true, revokedAt: now, updatedAt: now })
           .where(and(eq(parentRefreshTokens.parentId, currentUser.id), or(eq(parentRefreshTokens.isRevoked, false), isNull(parentRefreshTokens.revokedAt))));
+        await clearTerminalPasswordLockInTx(tx, {
+          normalizedEmail,
+          actor: 'verified_recovery',
+          reason: 'Verified OTP password reset',
+        });
       });
     } catch (error: any) {
       if (error.message === 'OTP_ACCOUNT_SUSPENDED') return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
@@ -1689,11 +1807,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       throw error;
     }
     if (verification === 'consumed') {
-      await clearTerminalPasswordLock({
-        normalizedEmail,
-        actor: 'verified_recovery',
-        reason: 'Verified OTP password reset',
-      });
       return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
     }
     if (verification === 'exhausted') {

@@ -39,7 +39,16 @@ export async function verifyPassword(hash: string, plain: string): Promise<boole
 const MAX_CONCURRENT_ARGON2 = Math.max(1, Number(process.env.MAX_CONCURRENT_PASSWORD_VERIFICATIONS || 8));
 let activeArgon2Count = 0;
 const argon2WaitQueue: Array<() => void> = [];
-const MAX_ARGON2_QUEUE = Math.max(8, Number(process.env.MAX_PASSWORD_VERIFICATION_QUEUE || 64));
+const MAX_ARGON2_QUEUE = Math.max(4, Number(process.env.MAX_PASSWORD_VERIFICATION_QUEUE || 16));
+
+export function getArgon2ConcurrencyStats(): { active: number; queued: number; maxConcurrent: number; maxQueue: number } {
+  return {
+    active: activeArgon2Count,
+    queued: argon2WaitQueue.length,
+    maxConcurrent: MAX_CONCURRENT_ARGON2,
+    maxQueue: MAX_ARGON2_QUEUE,
+  };
+}
 
 export class PasswordVerificationOverloadError extends Error {
   constructor() {

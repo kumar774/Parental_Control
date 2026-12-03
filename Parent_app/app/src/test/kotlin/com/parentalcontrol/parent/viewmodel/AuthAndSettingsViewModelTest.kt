@@ -281,4 +281,64 @@ class AuthAndSettingsViewModelTest {
         advanceUntilIdle()
         assertNull(authViewModel.uiState.value.errorMessage)
     }
+
+    @Test
+    fun accountCooldown_isolatedPerEmail_switchingToSecondEmailClearsCooldown() = runTest(testDispatcher) {
+        authAndSettingsRepo.loginResult = Result.failure(
+            com.parentalcontrol.core.network.rest.RateLimitExceededException(
+                retryAfterSeconds = 30L,
+                limit = 5,
+                message = "Too many attempts",
+                cooldownCategory = "account",
+                terminalLock = false
+            )
+        )
+        authViewModel.handleIntent(AuthUiIntent.Login("first@test.com", "WrongPass123!"))
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue(authViewModel.uiState.value.rateLimitCooldownSeconds > 0)
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        // Switching to another email must immediately clear the cooldown UI for the second account
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("second@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(0, authViewModel.uiState.value.rateLimitCooldownSeconds)
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        // Switching back to the first email restores its active cooldown
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("first@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(authViewModel.uiState.value.rateLimitCooldownSeconds > 0)
+    }
+
+    @Test
+    fun terminalLock_isolatedPerEmail_andClearedOnPasswordReset() = runTest(testDispatcher) {
+        authAndSettingsRepo.loginResult = Result.failure(
+            com.parentalcontrol.core.network.rest.RateLimitExceededException(
+                retryAfterSeconds = 0L,
+                limit = 11,
+                message = "Password sign-in is locked",
+                cooldownCategory = "account",
+                terminalLock = true
+            )
+        )
+        authViewModel.handleIntent(AuthUiIntent.Login("locked@test.com", "WrongPass123!"))
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue(authViewModel.uiState.value.terminalLock)
+        assertEquals(0, authViewModel.uiState.value.rateLimitCooldownSeconds)
+
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("other@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("locked@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(authViewModel.uiState.value.terminalLock)
+
+        authViewModel.handleIntent(AuthUiIntent.ResetPassword("locked@test.com", "123456", "ValidEnterprisePass2026!"))
+        advanceUntilIdle()
+        assertFalse(authViewModel.uiState.value.terminalLock)
+        assertTrue(authViewModel.uiState.value.isPasswordResetSuccess)
+    }
 }

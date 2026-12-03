@@ -293,12 +293,14 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
     assert.equal(harness.getClients().length, 1);
 
     const client = harness.getClients()[0]!;
-    assert.equal(client.queryCalls.length, 5);
+    assert.equal(client.queryCalls.length, 7);
     assert.match(client.queryCalls[0]!.text, /pg_try_advisory_lock\(\$1\) AS acquired/);
     assert.match(client.queryCalls[1]!.text, /DELETE FROM parent_rate_limits/);
     assert.match(client.queryCalls[2]!.text, /DELETE FROM parent_refresh_tokens/);
     assert.match(client.queryCalls[3]!.text, /DELETE FROM parent_verification_tokens/);
-    assert.match(client.queryCalls[4]!.text, /pg_advisory_unlock\(\$1\) AS unlocked/);
+    assert.match(client.queryCalls[4]!.text, /DELETE FROM parent_login_reservations/);
+    assert.match(client.queryCalls[5]!.text, /DELETE FROM parent_login_security_states/);
+    assert.match(client.queryCalls[6]!.text, /pg_advisory_unlock\(\$1\) AS unlocked/);
 
     assert.deepEqual(client.releaseCalls, [{ destroy: false }]);
     assert.equal(harness.getHeldLockClientId(), null);
@@ -360,8 +362,8 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
 
     assert.equal(report.rateLimitsPruned, 0);
     const client = harness.getClients()[0]!;
-    assert.equal(client.queryCalls.length, 5);
-    assert.match(client.queryCalls[4]!.text, /pg_advisory_unlock/);
+    assert.equal(client.queryCalls.length, 7);
+    assert.match(client.queryCalls[6]!.text, /pg_advisory_unlock/);
     assert.deepEqual(client.releaseCalls, [{ destroy: true }]);
   });
 
@@ -381,8 +383,8 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
 
     assert.equal(report.rateLimitsPruned, 0);
     const client = harness.getClients()[0]!;
-    assert.equal(client.queryCalls.length, 5);
-    assert.match(client.queryCalls[4]!.text, /pg_advisory_unlock/);
+    assert.equal(client.queryCalls.length, 7);
+    assert.match(client.queryCalls[6]!.text, /pg_advisory_unlock/);
     assert.deepEqual(client.releaseCalls, [{ destroy: true }]);
   });
 

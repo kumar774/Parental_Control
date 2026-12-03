@@ -44,6 +44,7 @@ data class AuthUiState(
 )
 
 sealed interface AuthUiIntent {
+    data class EmailInputChanged(val email: String) : AuthUiIntent
     data class Login(val email: String, val password: String) : AuthUiIntent
     data class Register(val email: String, val password: String, val fullName: String) : AuthUiIntent
     data class VerifyOtp(val email: String, val otpCode: String) : AuthUiIntent
@@ -125,44 +126,158 @@ class AuthViewModel(
     private var verifyOtpTimerJob: Job? = null
     private var lastOtpEmail: String? = null
 
-    private fun startRateLimitCooldown(
-        seconds: Int,
-        limit: Int? = null,
-        retryAtEpochMs: Long = 0L,
-        serverOffsetMs: Long = 0L,
-        cooldownCategory: String? = null
-    ) {
-        if (seconds <= 0 && retryAtEpochMs <= 0L) return
-        rateLimitTimerJob?.cancel()
-        val resolvedRetryAt = if (retryAtEpochMs > 0L) {
-            retryAtEpochMs
-        } else {
-            System.currentTimeMillis() + serverOffsetMs + seconds * 1000L
+    private data class CooldownEntry(
+        val monotonicDeadlineMs: Long,
+        val terminalLock: Boolean = false,
+        val category: String? = null,
+        val retryAtEpochMs: Long = 0L,
+        val serverOffsetMs: Long = 0L,
+        val limit: Int? = null,
+        val errorMessage: String? = null
+    )
+
+    private val cooldownEntries = mutableMapOf<String, CooldownEntry>()
+
+    private fun monotonicNowMs(): Long = try {
+        android.os.SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+        System.nanoTime() / 1_000_000L
+    }
+
+    private fun resolveCooldownKey(email: String?, category: String?): String {
+        val cat = category?.lowercase()
+        if (cat == "installation" || cat == "network" || email.isNullOrBlank()) {
+            return "global"
         }
+        return "acct:${email.trim().lowercase()}"
+    }
+
+    private fun launchCooldownTicker(
+        monotonicDeadlineMs: Long,
+        limit: Int?,
+        retryAtEpochMs: Long,
+        serverOffsetMs: Long,
+        cooldownCategory: String?
+    ) {
+        rateLimitTimerJob?.cancel()
         val initialRemaining = kotlin.math.max(
             0,
-            ((resolvedRetryAt - (System.currentTimeMillis() + serverOffsetMs) + 999L) / 1000L).toInt()
+            ((monotonicDeadlineMs - monotonicNowMs() + 999L) / 1000L).toInt()
         )
         updateState {
             copy(
                 rateLimitCooldownSeconds = initialRemaining,
                 rateLimitRemaining = 0,
                 rateLimitTotal = limit ?: rateLimitTotal,
-                retryAtEpochMs = resolvedRetryAt,
+                retryAtEpochMs = retryAtEpochMs,
                 serverOffsetMs = serverOffsetMs,
                 cooldownCategory = cooldownCategory,
                 terminalLock = false
             )
         }
         rateLimitTimerJob = viewModelScope.launch {
+            var fallbackRemaining = initialRemaining
             while (true) {
-                val rem = kotlin.math.max(
+                val monoRem = kotlin.math.max(
                     0,
-                    ((resolvedRetryAt - (System.currentTimeMillis() + serverOffsetMs) + 999L) / 1000L).toInt()
+                    ((monotonicDeadlineMs - monotonicNowMs() + 999L) / 1000L).toInt()
                 )
+                val rem = kotlin.math.min(monoRem, fallbackRemaining)
                 updateState { copy(rateLimitCooldownSeconds = rem) }
                 if (rem <= 0) break
                 delay(1000L)
+                fallbackRemaining -= 1
+            }
+        }
+    }
+
+    private fun startRateLimitCooldown(
+        seconds: Int,
+        limit: Int? = null,
+        retryAtEpochMs: Long = 0L,
+        serverOffsetMs: Long = 0L,
+        cooldownCategory: String? = null,
+        email: String? = null,
+        errorMessage: String? = null
+    ) {
+        if (seconds <= 0 && retryAtEpochMs <= 0L) return
+        val resolvedRetryAt = if (retryAtEpochMs > 0L) {
+            retryAtEpochMs
+        } else {
+            System.currentTimeMillis() + serverOffsetMs + seconds * 1000L
+        }
+        val durationMs = if (seconds > 0) {
+            seconds * 1000L
+        } else {
+            kotlin.math.max(0L, resolvedRetryAt - (System.currentTimeMillis() + serverOffsetMs))
+        }
+        val monotonicDeadlineMs = monotonicNowMs() + durationMs
+        val key = resolveCooldownKey(email, cooldownCategory)
+        cooldownEntries[key] = CooldownEntry(
+            monotonicDeadlineMs = monotonicDeadlineMs,
+            terminalLock = false,
+            category = cooldownCategory,
+            retryAtEpochMs = resolvedRetryAt,
+            serverOffsetMs = serverOffsetMs,
+            limit = limit,
+            errorMessage = errorMessage
+        )
+        launchCooldownTicker(
+            monotonicDeadlineMs = monotonicDeadlineMs,
+            limit = limit,
+            retryAtEpochMs = resolvedRetryAt,
+            serverOffsetMs = serverOffsetMs,
+            cooldownCategory = cooldownCategory
+        )
+    }
+
+    private fun handleEmailInputChanged(email: String) {
+        val nowMono = monotonicNowMs()
+        val globalEntry = cooldownEntries["global"]?.takeIf { !it.terminalLock && it.monotonicDeadlineMs > nowMono }
+        if (globalEntry != null) {
+            launchCooldownTicker(
+                monotonicDeadlineMs = globalEntry.monotonicDeadlineMs,
+                limit = globalEntry.limit,
+                retryAtEpochMs = globalEntry.retryAtEpochMs,
+                serverOffsetMs = globalEntry.serverOffsetMs,
+                cooldownCategory = globalEntry.category
+            )
+            return
+        }
+        val normalized = email.trim().lowercase()
+        val acctEntry = if (normalized.isNotEmpty()) cooldownEntries["acct:$normalized"] else null
+        if (acctEntry != null && acctEntry.terminalLock) {
+            rateLimitTimerJob?.cancel()
+            updateState {
+                copy(
+                    terminalLock = true,
+                    cooldownCategory = acctEntry.category,
+                    rateLimitCooldownSeconds = 0,
+                    retryAtEpochMs = 0L
+                )
+            }
+            return
+        }
+        if (acctEntry != null && acctEntry.monotonicDeadlineMs > nowMono) {
+            launchCooldownTicker(
+                monotonicDeadlineMs = acctEntry.monotonicDeadlineMs,
+                limit = acctEntry.limit,
+                retryAtEpochMs = acctEntry.retryAtEpochMs,
+                serverOffsetMs = acctEntry.serverOffsetMs,
+                cooldownCategory = acctEntry.category
+            )
+            return
+        }
+        // Switched to an email with no active cooldown or lock
+        rateLimitTimerJob?.cancel()
+        if (uiState.value.rateLimitCooldownSeconds > 0 || uiState.value.terminalLock) {
+            updateState {
+                copy(
+                    rateLimitCooldownSeconds = 0,
+                    terminalLock = false,
+                    cooldownCategory = null,
+                    retryAtEpochMs = 0L
+                )
             }
         }
     }
@@ -202,6 +317,7 @@ class AuthViewModel(
 
     override fun handleIntent(intent: AuthUiIntent) {
         when (intent) {
+            is AuthUiIntent.EmailInputChanged -> handleEmailInputChanged(intent.email)
             is AuthUiIntent.Login -> login(intent.email, intent.password)
             is AuthUiIntent.Register -> register(intent.email, intent.password, intent.fullName)
             is AuthUiIntent.VerifyOtp -> verifyOtp(intent.email, intent.otpCode)
@@ -248,6 +364,7 @@ class AuthViewModel(
             val result = authenticateParentUseCase.login(normalizedEmail, password)
             result.onSuccess { account ->
                 rateLimitTimerJob?.cancel()
+                cooldownEntries.remove("acct:$normalizedEmail")
                 if (account.requiresEmailVerification) {
                     emailContinuation.start(normalizedEmail, password)
                     updateState {
@@ -280,6 +397,12 @@ class AuthViewModel(
                 if (err is RateLimitExceededException) {
                     if (err.terminalLock) {
                         rateLimitTimerJob?.cancel()
+                        cooldownEntries[resolveCooldownKey(normalizedEmail, err.cooldownCategory)] = CooldownEntry(
+                            monotonicDeadlineMs = Long.MAX_VALUE,
+                            terminalLock = true,
+                            category = err.cooldownCategory,
+                            errorMessage = errorMsg
+                        )
                         updateState {
                             copy(
                                 isLoading = false,
@@ -298,7 +421,9 @@ class AuthViewModel(
                             limit = err.limit,
                             retryAtEpochMs = retryAtMs,
                             serverOffsetMs = offsetMs,
-                            cooldownCategory = err.cooldownCategory
+                            cooldownCategory = err.cooldownCategory,
+                            email = normalizedEmail,
+                            errorMessage = errorMsg
                         )
                         updateState { copy(isLoading = false, errorMessage = errorMsg) }
                     }
@@ -551,10 +676,14 @@ class AuthViewModel(
             }
             result.onSuccess { msg ->
                 ForgotPasswordSession.clear()
+                cooldownEntries.remove("acct:${email.trim().lowercase()}")
                 updateState {
                     copy(
                         isLoading = false,
                         isPasswordResetSuccess = true,
+                        terminalLock = false,
+                        rateLimitCooldownSeconds = 0,
+                        cooldownCategory = null,
                         statusMessage = msg
                     )
                 }

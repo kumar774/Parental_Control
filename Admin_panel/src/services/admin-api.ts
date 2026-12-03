@@ -153,6 +153,10 @@ export interface DashboardParentDetails extends DashboardParent {
   totalDevices?: number;
   devicePage?: number;
   devicePageSize?: number;
+  passwordLoginLocked?: boolean;
+  passwordLoginLockedAt?: string | null;
+  passwordLoginLockReason?: string | null;
+  failedPasswordAttempts?: number;
 }
 
 export interface DashboardAuditLog {
@@ -461,6 +465,23 @@ export const adminApi = {
       {
         method: 'PATCH',
         body: JSON.stringify({ status, reason }),
+      },
+      DASHBOARD_BASE_URL
+    );
+  },
+
+  /**
+   * Clears a terminal password-login lock after support identity verification (Super Admin only).
+   */
+  async unlockPasswordLogin(
+    id: string,
+    payload: { reason: string; identityVerified: true; verificationReference?: string }
+  ): Promise<{ success: boolean; parent: { id: string; email: string }; message: string }> {
+    return request<{ success: boolean; parent: { id: string; email: string }; message: string }>(
+      `/parents/${encodeURIComponent(id)}/unlock-password-login`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
       },
       DASHBOARD_BASE_URL
     );

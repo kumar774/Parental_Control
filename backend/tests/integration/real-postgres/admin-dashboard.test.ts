@@ -1173,7 +1173,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
   });
 
   it('16. Real Parent_app E2E Flow: proves pre-issued token is immediately rejected on protected routes after suspension', async () => {
-    resetParentRateLimitsForTest();
+    await resetParentRateLimitsForTest();
     const parentAuthTestId = crypto.randomUUID();
     const parentAuthEmail = `parent-app-flow-${Date.now()}@example.test`;
     const plainPassword = 'ParentSecurePassword2026!';
@@ -1446,23 +1446,41 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     });
     assert.equal(resReactivate.statusCode, 200);
 
-    // 16i. With the SAME token, access to /api/v1/auth/me is restored (HTTP 200)
-    const resMeRestored = await readyApp!.inject({
+    // 16i. Pre-suspension token remains permanently revoked (HTTP 401); fresh login restores access
+    const resMeRevoked = await readyApp!.inject({
       method: 'GET',
       url: '/api/v1/auth/me',
       headers: {
         authorization: `Bearer ${preIssuedToken}`,
       },
     });
+    assert.equal(resMeRevoked.statusCode, 401);
+
+    const resReLogin = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: {
+        email: parentAuthEmail,
+        password: plainPassword,
+      },
+    });
+    assert.equal(resReLogin.statusCode, 200);
+    const resMeRestored = await readyApp!.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: {
+        authorization: `Bearer ${resReLogin.json().accessToken}`,
+      },
+    });
     assert.equal(resMeRestored.statusCode, 200);
     assert.equal(resMeRestored.json().user.status, 'active');
 
-    // 16j. With the SAME token, access to protected /api/v1/devices is restored (HTTP 200)
+    // 16j. With the fresh post-reactivation token, access to protected /api/v1/devices is restored (HTTP 200)
     const resDevicesRestored = await readyApp!.inject({
       method: 'GET',
       url: '/api/v1/devices',
       headers: {
-        authorization: `Bearer ${preIssuedToken}`,
+        authorization: `Bearer ${resReLogin.json().accessToken}`,
       },
     });
     assert.equal(resDevicesRestored.statusCode, 200);
@@ -1496,7 +1514,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
   });
 
   it('18. Real Parent Refresh-Token Lifecycle: rotation, reuse detection, revocation, and logout', async () => {
-    resetParentRateLimitsForTest();
+    await resetParentRateLimitsForTest();
     const testEmail = `parent-refresh-${Date.now()}@example.test`;
     const testPassword = 'ParentSecureRefreshPass2026!';
     const passwordHash = await hashPassword(testPassword);

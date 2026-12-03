@@ -228,6 +228,7 @@ fun LoginScreen(
                             email = it
                             if (localErrorMessage != null) localErrorMessage = null
                             if (uiState.errorMessage != null) viewModel.handleIntent(AuthUiIntent.ClearError)
+                            viewModel.handleIntent(AuthUiIntent.EmailInputChanged(it))
                         },
                         textStyle = TextStyle(color = ParentTextDark, fontSize = 15.sp),
                         placeholder = {

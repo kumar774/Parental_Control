@@ -157,6 +157,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0023_consolidate_consents_and_token_cleanup.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0024_child_widevine_id.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0025_parent_login_security_hardening.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U parental_migrator -d auth001_ci_disposable_test -f drizzle/0026_parent_login_security_state_machine.sql
 
           # These migration files were applied directly above. Record only those exact
           # files so the migration runner can distinguish retired schema objects from
@@ -193,7 +194,8 @@ jobs:
             ('0022_child_device_details.sql'),
             ('0023_consolidate_consents_and_token_cleanup.sql'),
             ('0024_child_widevine_id.sql'),
-            ('0025_parent_login_security_hardening.sql');
+            ('0025_parent_login_security_hardening.sql'),
+            ('0026_parent_login_security_state_machine.sql');
           SQL
 
       - name: Post-Migration Grant Test Admin Privileges (Superuser Step)

@@ -1,5 +1,12 @@
 # Development History
 
+## 2026-12-03 — Parent Login Security Hardening Master Correction Task
+
+- **Reservation-Based Login State Machine (`0026_parent_login_security_state_machine.sql`)**: Added `parent_login_security_states`, `parent_login_reservations`, and `parent_refresh_tokens.session_family_id`. Only confirmed `failed_password` outcomes increment `failed_attempts`; non-password errors (`invalid_proof`, `overload`, `db_error`, `cancelled`, `aborted`) never consume password attempts.
+- **11th Attempt & Concurrency**: Permitted 11th password attempt after 30m cooldown (correct 11th resets state; incorrect 11th sets durable `terminal_locked_at`). Added `reset_generation` guard and `GREATEST(blocked_until, ...)` out-of-order protection.
+- **Session Revocation (`sid`) & High-Risk Gate**: Included `sid` in Parent access JWTs and enforced active `session_family_id` checks in `parent-auth.guard.ts` so logout, password reset, and suspension revoke active access tokens immediately. Enforced ECDSA P-256 installation public-key pinning and high-risk `CHALLENGE_REQUIRED` gate.
+- **Admin Support Unlock & Parent App Cooldowns**: Made support unlock atomic with `admin_control_audit_logs` (`super_admin` + `identityVerified: true`) with Admin Panel UI modal, and implemented monotonic per-account cooldown tracking in `AuthViewModel.kt` + `LoginScreen.kt`.
+
 ## 2026-12-01 — Direct targeted GitHub correction (verification pending)
 
 - Parent and Child removal routes return success only after commit; cancel unfinished authorization and validate current ownership.

@@ -406,6 +406,56 @@ export async function pruneExpiredRateLimits(
   });
 }
 
+export async function pruneExpiredLoginReservations(
+  options?: BoundedMaintenanceOptions
+): Promise<number> {
+  const now = Date.now();
+  return runBoundedPruneBatches({
+    table: 'parent_rate_limits',
+    sql: `WITH batch AS MATERIALIZED (
+           SELECT id FROM parent_login_reservations
+           WHERE expires_at <= $1
+           ORDER BY expires_at ASC
+           LIMIT $2
+           FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM parent_login_reservations
+         USING batch
+         WHERE parent_login_reservations.id = batch.id
+           AND expires_at <= $1
+         RETURNING parent_login_reservations.id;`,
+    buildValues: (batchSize) => [now, batchSize],
+    options,
+  });
+}
+
+export async function pruneExpiredLoginSecurityStates(
+  options?: BoundedMaintenanceOptions
+): Promise<number> {
+  const now = Date.now();
+  return runBoundedPruneBatches({
+    table: 'parent_rate_limits',
+    sql: `WITH batch AS MATERIALIZED (
+           SELECT email_hmac FROM parent_login_security_states
+           WHERE terminal_locked_at IS NULL
+             AND retention_expires_at > 0
+             AND retention_expires_at <= $1
+           ORDER BY retention_expires_at ASC
+           LIMIT $2
+           FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM parent_login_security_states
+         USING batch
+         WHERE parent_login_security_states.email_hmac = batch.email_hmac
+           AND terminal_locked_at IS NULL
+           AND retention_expires_at > 0
+           AND retention_expires_at <= $1
+         RETURNING parent_login_security_states.email_hmac;`,
+    buildValues: (batchSize) => [now, batchSize],
+    options,
+  });
+}
+
 export const MIN_REFRESH_TOKEN_RETENTION_DAYS = 7;
 export const DEFAULT_REFRESH_TOKEN_RETENTION_DAYS = 30;
 
@@ -794,6 +844,20 @@ export async function runAllAuthMaintenance(
           // Preserve unmasked propagation for unexpected/non-step exceptions (e.g., Task 01 hook tests)
           throw err;
         }
+      }
+
+      // Bounded cleanup of expired login reservations and decayed non-terminal login states (never touches terminal locks)
+      if (!aborted && !isRunShuttingDown()) {
+        await pruneExpiredLoginReservations(scopedOptions).catch((err) => {
+          if (err?.code !== '42P01') {
+            console.warn('[AuthMaintenance] Login reservation cleanup skipped/failed:', err?.message || err);
+          }
+        });
+        await pruneExpiredLoginSecurityStates(scopedOptions).catch((err) => {
+          if (err?.code !== '42P01') {
+            console.warn('[AuthMaintenance] Login security state cleanup skipped/failed:', err?.message || err);
+          }
+        });
       }
     }
   } finally {

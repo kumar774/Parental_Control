@@ -2,12 +2,13 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions, parentLoginSecurityStates } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
 import { sha256, constantTimeCompare } from '../../utils/crypto-vault';
-import { clearTerminalPasswordLock } from '../../services/login-security.service';
+import { clearTerminalPasswordLockInTx } from '../../services/login-security.service';
+import { hashRateLimitIdentifier } from '../../middleware/parent-rate-limiter';
 import { emailService } from '../../services/email/index';
 
 // Custom Error for Audit Persistence Failures
@@ -464,8 +465,30 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         Date.now() - new Date(device.lastSeenAt).getTime() <= 5 * 60 * 1000,
     }));
 
+    const emailHmac = hashRateLimitIdentifier('acct', parent.email.toLowerCase().trim());
+    const [securityState] = await db
+      .select({
+        terminalLockedAt: parentLoginSecurityStates.terminalLockedAt,
+        terminalLockReason: parentLoginSecurityStates.terminalLockReason,
+        failedAttempts: parentLoginSecurityStates.failedAttempts,
+      })
+      .from(parentLoginSecurityStates)
+      .where(
+        or(
+          eq(parentLoginSecurityStates.parentId, parent.id),
+          eq(parentLoginSecurityStates.emailHmac, emailHmac),
+        )
+      )
+      .limit(1);
+
     return reply.send({
       ...parent,
+      passwordLoginLocked: Boolean(securityState?.terminalLockedAt),
+      passwordLoginLockedAt: securityState?.terminalLockedAt
+        ? new Date(Number(securityState.terminalLockedAt)).toISOString()
+        : null,
+      passwordLoginLockReason: securityState?.terminalLockReason ?? null,
+      failedPasswordAttempts: securityState?.failedAttempts ?? 0,
       childDevices: enrichedDevices,
       deviceCount: totalDevices,
       totalDevices,
@@ -643,6 +666,10 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
 
   const unlockPasswordLoginSchema = z.object({
     reason: z.string().trim().min(10, 'Unlock reason must be at least 10 characters').max(500),
+    identityVerified: z.literal(true, {
+      errorMap: () => ({ message: 'Identity verification confirmation is required before unlocking password sign-in' }),
+    }),
+    verificationReference: z.string().trim().max(120).optional(),
   });
 
   /**
@@ -692,7 +719,7 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
     }
 
     const parentId = paramParsed.data.id;
-    const { reason } = bodyParsed.data;
+    const { reason, verificationReference } = bodyParsed.data;
 
     const [parent] = await db
       .select({
@@ -724,26 +751,28 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           userAgent: request.headers['user-agent'] || null,
           metadata: {
             reason,
+            identityVerified: true,
+            ...(verificationReference ? { verificationReference } : {}),
             unlockedBy: request.adminUser?.id || null,
             unlockedAt: new Date().toISOString(),
           },
         });
+
+        await clearTerminalPasswordLockInTx(tx, {
+          normalizedEmail: parent.email.toLowerCase().trim(),
+          actor: 'admin_support',
+          adminId: request.adminUser!.id,
+          reason,
+        });
       });
     } catch (err: any) {
-      app.log.error({ err: err?.message, parentId }, 'Failed to persist support unlock audit log');
+      app.log.error({ err: err?.message, parentId }, 'Failed to atomically persist support unlock and audit log');
       return reply.status(500).send({
         statusCode: 500,
         error: 'Internal Server Error',
-        message: 'Failed to record mandatory audit log',
+        message: 'Failed to record mandatory audit log and unlock password sign-in',
       });
     }
-
-    await clearTerminalPasswordLock({
-      normalizedEmail: parent.email.toLowerCase().trim(),
-      actor: 'admin_support',
-      adminId: request.adminUser.id,
-      reason,
-    });
 
     // Best-effort security notification to account owner
     try {

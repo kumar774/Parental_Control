@@ -7,3 +7,5 @@
 - Verify historical migration 0021 was never applied with the retired recovery-token schema in any persistent environment, and verify local database role privileges were not unintentionally changed by earlier testing.
 - Verify rolling key rotation, consent history and all enrollment concurrency cases. Do not weaken retention approval or remove the three approved Parent authentication tables.
 - PR #11 remains open and unmerged; no force push.
+- Play Integrity hardware attestation & full MFA/passkeys for Parent high-risk logins remain deployment-dependent enhancements (currently gated via ECDSA P-256 installation proof pinning & `429 CHALLENGE_REQUIRED`).
+- Legacy pre-`0026` Parent access tokens without a `sid` claim expire naturally within 15 minutes; all newly issued tokens carry `sid` and enforce immediate revocation.

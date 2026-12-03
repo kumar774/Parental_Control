@@ -1,8 +1,8 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import jwt from 'jsonwebtoken';
-import { eq } from 'drizzle-orm';
+import { and, eq, gt } from 'drizzle-orm';
 import { db } from '../db/index';
-import { parentUsers, ParentUser } from '../db/schema/parental-control';
+import { parentUsers, parentRefreshTokens, ParentUser } from '../db/schema/parental-control';
 import { env } from '../config/env';
 
 export interface ParentJwtPayload {
@@ -11,6 +11,7 @@ export interface ParentJwtPayload {
   role: 'parent';
   emailVerified?: boolean;
   typ?: string;
+  sid?: string;
 }
 
 declare module 'fastify' {
@@ -76,6 +77,31 @@ export async function requireParentAuth(request: FastifyRequest, reply: FastifyR
       error: 'Forbidden',
       message: 'Account suspended. Please contact support.',
     });
+  }
+
+  // Enforce individual session revocation when token carries a session family id (sid)
+  if (decoded.sid) {
+    const [activeSession] = await db
+      .select({ id: parentRefreshTokens.id })
+      .from(parentRefreshTokens)
+      .where(
+        and(
+          eq(parentRefreshTokens.parentId, user.id),
+          eq(parentRefreshTokens.sessionFamilyId, decoded.sid),
+          eq(parentRefreshTokens.isRevoked, false),
+          gt(parentRefreshTokens.expiresAt, new Date()),
+        ),
+      )
+      .limit(1);
+
+    if (!activeSession) {
+      return reply.status(401).send({
+        statusCode: 401,
+        code: 'SESSION_REVOKED',
+        error: 'Unauthorized',
+        message: 'Session has been revoked or expired. Please sign in again.',
+      });
+    }
   }
 
   request.parentUser = user;

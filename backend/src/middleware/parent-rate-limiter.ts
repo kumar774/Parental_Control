@@ -60,7 +60,6 @@ interface RateRecord {
 }
 
 const memoryStore = new Map<string, RateRecord>();
-let lastDbPruneAt = 0;
 
 const memoryLockStore = new Map<string, number>();
 
@@ -198,10 +197,6 @@ export function createParentRateLimiter(options: {
           }
         }
         handledByDb = true;
-        if (now - lastDbPruneAt > 300000) {
-          lastDbPruneAt = now;
-          db.execute(sql`DELETE FROM parent_rate_limits WHERE expires_at <= ${now}`).catch(() => {});
-        }
       } else {
         if (isProductionRateLimiting()) {
           request.log?.error?.('PostgreSQL database instance unavailable for production rate limiting');
@@ -303,29 +298,29 @@ export const parentLoginRateLimiter = createParentRateLimiter({
 
 export const parentGoogleAuthRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 15,
-  cooldownSeconds: 180,
+  maxRequests: 60,
+  cooldownSeconds: 60,
   prefix: 'rl:parent:google',
 });
 
 export const parentGoogleCompleteRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 10,
-  cooldownSeconds: 180,
+  maxRequests: 20,
+  cooldownSeconds: 120,
   prefix: 'rl:parent:google_complete',
 });
 
 export const parentRefreshRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 30,
+  maxRequests: 120,
   cooldownSeconds: 60,
   prefix: 'rl:parent:refresh',
 });
 
 export const parentChallengeRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 20,
-  cooldownSeconds: 120,
+  maxRequests: 60,
+  cooldownSeconds: 60,
   prefix: 'rl:parent:challenge',
 });
 

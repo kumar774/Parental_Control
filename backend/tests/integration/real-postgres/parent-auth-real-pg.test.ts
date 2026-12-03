@@ -1579,13 +1579,52 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     assert.equal(meDuringCooldown.statusCode, 200);
 
-    // Advance account failure to terminal lock (11)
-    const { recordFailedLoginOutcome } = await import('../../../src/services/login-security.service');
-    await recordFailedLoginOutcome({
-      normalizedEmail: testEmail.toLowerCase(),
-      reservedAttemptCount: 11,
-      rawIp: '127.0.0.1',
-    });
+    // Drive attempts 6..11 via real HTTP using injectable monotonic test clock
+    const { setLoginSecurityClockForTest, PROGRESSIVE_COOLDOWN_SECONDS } = await import(
+      '../../../src/services/login-security.service'
+    );
+    let fakeNowMs = Date.now() + 31_000;
+    setLoginSecurityClockForTest(() => fakeNowMs);
+    try {
+      // Invalid challenge proof (after 30s cooldown expires) must return 429 CHALLENGE_REQUIRED and NOT increment failed_attempts
+      const badProofRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: {
+          email: testEmail,
+          password: 'WrongPassword!123',
+          installationId: crypto.randomUUID(),
+          challenge: 'invalid-challenge-payload',
+          challengeSignature: 'invalid-signature-payload-for-test',
+        },
+      });
+      assert.equal(badProofRes.statusCode, 429);
+      assert.equal(badProofRes.json().code, 'CHALLENGE_REQUIRED');
+
+      for (let attempt = 6; attempt <= 10; attempt++) {
+        const res = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: testEmail, password: 'WrongPassword!123' },
+        });
+        assert.equal(res.statusCode, 429, `Attempt ${attempt} should trigger cooldown`);
+        assert.equal(res.json().code, 'LOGIN_COOLDOWN_ACTIVE');
+        assert.equal(res.json().retryAfterSeconds, PROGRESSIVE_COOLDOWN_SECONDS[attempt]);
+        fakeNowMs += (PROGRESSIVE_COOLDOWN_SECONDS[attempt]! + 2) * 1000;
+      }
+
+      // 11th attempt via real HTTP triggers durable terminal lock
+      const eleventhRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: testEmail, password: 'WrongPassword!123' },
+      });
+      assert.equal(eleventhRes.statusCode, 429);
+      assert.equal(eleventhRes.json().code, 'PASSWORD_LOGIN_LOCKED');
+      assert.equal(eleventhRes.json().terminalLock, true);
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
 
     const lockedLoginRes = await readyApp!.inject({
       method: 'POST',
@@ -1613,7 +1652,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(stillLockedRes.statusCode, 429);
     assert.equal(stillLockedRes.json().terminalLock, true);
 
-    // Completing verified OTP reset-password clears terminal lock
+    // Completing verified OTP reset-password atomically clears terminal lock & revokes prior sessions
     const newPassword = 'NewHardenedPassword!2026';
     const resetRes = await readyApp!.inject({
       method: 'POST',
@@ -1622,13 +1661,38 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     assert.equal(resetRes.statusCode, 200);
 
+    // Prior accessToken with revoked sid must now be rejected immediately
+    const revokedMeAfterReset = await readyApp!.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(revokedMeAfterReset.statusCode, 401);
+
     const unlockedLoginRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/login',
       payload: { email: testEmail, password: newPassword },
     });
     assert.equal(unlockedLoginRes.statusCode, 200);
-    assert.ok(unlockedLoginRes.json().accessToken);
+    const unlockedAccess = unlockedLoginRes.json().accessToken;
+    const unlockedRefresh = unlockedLoginRes.json().refreshToken;
+    assert.ok(unlockedAccess);
+
+    // Logout must immediately revoke sid so accessToken is rejected on /me
+    const logoutRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      payload: { refreshToken: unlockedRefresh },
+    });
+    assert.equal(logoutRes.statusCode, 200);
+
+    const meAfterLogout = await readyApp!.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${unlockedAccess}` },
+    });
+    assert.equal(meAfterLogout.statusCode, 401);
 
     // Challenge endpoint issues signed single-use challenge
     const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
