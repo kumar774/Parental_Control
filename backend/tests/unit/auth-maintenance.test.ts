@@ -2112,4 +2112,19 @@ describe('Authentication Maintenance & PostgreSQL Advisory Lock Lifecycle Unit T
       console.warn = originalConsoleWarn;
     }
   });
+
+  it('42. pruneExpiredRateLimits includes expired installation_binding and protects active counter/login_account blocks', async () => {
+    const queries: string[] = [];
+    const mockQuerier = {
+      async query(text: string) {
+        queries.push(text);
+        return { rows: [], rowCount: 0 };
+      },
+    };
+    const deleted = await pruneExpiredRateLimits(0, { querier: mockQuerier });
+    assert.equal(deleted, 0);
+    assert.equal(queries.length, 1);
+    assert.match(queries[0]!, /'installation_binding'/);
+    assert.match(queries[0]!, /record_type NOT IN \('login_account', 'counter'\) OR blocked_until <= \$3/);
+  });
 });

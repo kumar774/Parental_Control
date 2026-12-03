@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-03 — Parent Login Security Final Targeted Corrections
+
+- **Installation Retention & Exact Cooldowns**: Added 365-day rolling inactivity `expires_at` on `installation_binding` (bounded renewal when `< 300d` remain, never on invalid signatures), bounded new-binding creation (`30/hr` per network), `installation_binding` cleanup in `pruneExpiredRateLimits()`, and exact 300s/1800s `blocked_until` enforcement in `recordInstallationFailure()` / `readInstallationBlock()`.
+- **Unknown-Email Terminal Restriction & HMAC Rotation**: Enforced 7-day bounded `blocked_until` on 11th unknown-email failure with clean decay after 7 days, reconciled alias HMAC rows with canonical `ownerKey` + reservation transfer, preserved `installation_binding` (including legacy pre-`0027` `counter` upgrade) & `challenge_replay` across key rotation, and added per-installation `/challenge` (`15/60s`) & per-session `/refresh` (`30/60s`) limits.
+- **Regression & Concurrency Tests**: Added unit tests 14–18 (`parent-login-security-hardening.test.ts`), maintenance test 42 (`auth-maintenance.test.ts`), and real-PG HTTP tests 24–25 (`parent-auth-real-pg.test.ts`: correct 11th eligible password & 30-request HTTP concurrency).
+
 ## 2026-12-03 — Parent Login Security Consolidation & Concurrency Hardening
 
 - **Schema Consolidation (`0027_consolidate_parent_login_security.sql`)**: Eliminated `parent_login_security_states` and `parent_login_reservations` by extending `parent_rate_limits` (`blocked_until`, `last_failed_at`, `state_generation`, `record_type`, `reservation_owner_key`, `binding_fingerprint`), keeping terminal lock state authoritative in `users`, and updating `migrate.ts`, `dashboard.routes.ts`, `auth-maintenance.service.ts`, and CI migration checks.

@@ -23,6 +23,20 @@ export const TERMINAL_LOCK_THRESHOLD = 11;
 export const FAILURE_DECAY_MS = 24 * 60 * 60 * 1000; // 24 hours for non-terminal counts (<11)
 export const NONEXISTENT_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max for nonexistent emails
 export const RESERVATION_TTL_MS = 30 * 1000; // 30s bounded in-flight reservation TTL
+export const INSTALLATION_BINDING_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365d inactivity expiry
+export const INSTALLATION_BINDING_RENEWAL_THRESHOLD_MS = 300 * 24 * 60 * 60 * 1000; // renew when <300d remain
+export const INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR = Number(
+  process.env.INSTALL_BINDING_HOURLY_LIMIT || 30,
+);
+export const CHALLENGE_ISSUANCE_PER_INST_PER_MIN = Number(
+  process.env.CHALLENGE_PER_INST_PER_MIN || 15,
+);
+export const CHALLENGE_GLOBAL_INFLIGHT_MAX = Number(
+  process.env.CHALLENGE_GLOBAL_INFLIGHT_MAX || 200,
+);
+export const LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX = Number(
+  process.env.LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX || 128,
+);
 
 export const INSTALLATION_POLICY = {
   cooldownAttempts: Number(process.env.INSTALL_COOLDOWN_ATTEMPTS || 10),
@@ -252,6 +266,13 @@ interface MemSlot {
   count: number;
   windowStartedAt: number;
   expiresAt: number;
+  blockedUntil?: number;
+}
+
+interface MemInstPin {
+  pubHash: string;
+  createdAt: number;
+  expiresAt: number;
 }
 
 const memStates = new Map<string, MemSecurityState>();
@@ -259,8 +280,10 @@ const memReservations = new Map<string, MemReservation>();
 const memWindowStore = new Map<string, MemSlot>();
 const memDistinctStore = new Map<string, Map<string, number>>();
 const memChallengeStore = new Map<string, number>();
-const memInstPinStore = new Map<string, string>();
+const memInstPinStore = new Map<string, MemInstPin>();
 let forceInMemoryForTest = false;
+let activeLoginAdmissions = 0;
+let activeChallengeOps = 0;
 
 export function resetLoginSecurityMemoryForTest(): void {
   forceInMemoryForTest = true;
@@ -282,6 +305,16 @@ export function getAccountKeys(normalizedEmail: string, parentId?: string | null
   const prevKey = getPreviousRateLimitHmacKey();
   if (prevKey && !prevKey.equals(currentKey)) {
     keys.push(`rl:login:acct:hmac:${hashRateLimitIdentifier('login_acct_v2', normalizedEmail, prevKey)}`);
+  }
+  return Array.from(new Set(keys));
+}
+
+function getScopedHmacKeys(prefix: string, scope: string, rawId: string): string[] {
+  const currentKey = getRateLimitHmacKey();
+  const keys = [`${prefix}${hashRateLimitIdentifier(scope, rawId, currentKey)}`];
+  const prevKey = getPreviousRateLimitHmacKey();
+  if (prevKey && !prevKey.equals(currentKey)) {
+    keys.push(`${prefix}${hashRateLimitIdentifier(scope, rawId, prevKey)}`);
   }
   return Array.from(new Set(keys));
 }
@@ -361,6 +394,158 @@ async function readWindowCounter(key: string, now: number): Promise<{ count: num
   return { count: existing.count, expiresAt: existing.expiresAt };
 }
 
+async function recordInstallationFailure(
+  key: string,
+  windowMs: number,
+  threshold: number,
+  restrictionSec: number,
+  now: number,
+): Promise<{ count: number; blockedUntil: number }> {
+  const windowEnd = now + windowMs;
+  const restrictUntil = now + restrictionSec * 1000;
+  if (hasUsableDb()) {
+    const res = await db.execute<{ count: number; blocked_until: string | number }>(sql`
+      INSERT INTO parent_rate_limits (
+        "key", "count", "window_started_at", "expires_at", "blocked_until", "record_type"
+      )
+      VALUES (
+        ${key},
+        1,
+        ${now},
+        ${threshold <= 1 ? Math.max(windowEnd, restrictUntil) : windowEnd},
+        ${threshold <= 1 ? restrictUntil : 0},
+        'counter'
+      )
+      ON CONFLICT ("key") DO UPDATE
+      SET
+        "count" = CASE
+          WHEN (${now} - parent_rate_limits.window_started_at) >= ${windowMs}
+            OR (parent_rate_limits.blocked_until > 0 AND parent_rate_limits.blocked_until <= ${now} AND parent_rate_limits.count >= ${threshold})
+            THEN 1
+          ELSE parent_rate_limits.count + 1
+        END,
+        "window_started_at" = CASE
+          WHEN (${now} - parent_rate_limits.window_started_at) >= ${windowMs}
+            OR (parent_rate_limits.blocked_until > 0 AND parent_rate_limits.blocked_until <= ${now} AND parent_rate_limits.count >= ${threshold})
+            THEN ${now}
+          ELSE parent_rate_limits.window_started_at
+        END,
+        "blocked_until" = GREATEST(
+          parent_rate_limits.blocked_until,
+          CASE
+            WHEN (
+              CASE
+                WHEN (${now} - parent_rate_limits.window_started_at) >= ${windowMs}
+                  OR (parent_rate_limits.blocked_until > 0 AND parent_rate_limits.blocked_until <= ${now} AND parent_rate_limits.count >= ${threshold})
+                  THEN 1
+                ELSE parent_rate_limits.count + 1
+              END
+            ) >= ${threshold} THEN ${restrictUntil}
+            ELSE 0
+          END
+        ),
+        "expires_at" = GREATEST(
+          CASE
+            WHEN (${now} - parent_rate_limits.window_started_at) >= ${windowMs}
+              OR (parent_rate_limits.blocked_until > 0 AND parent_rate_limits.blocked_until <= ${now} AND parent_rate_limits.count >= ${threshold})
+              THEN ${windowEnd}
+            ELSE parent_rate_limits.expires_at
+          END,
+          CASE
+            WHEN (
+              CASE
+                WHEN (${now} - parent_rate_limits.window_started_at) >= ${windowMs}
+                  OR (parent_rate_limits.blocked_until > 0 AND parent_rate_limits.blocked_until <= ${now} AND parent_rate_limits.count >= ${threshold})
+                  THEN 1
+                ELSE parent_rate_limits.count + 1
+              END
+            ) >= ${threshold} THEN ${restrictUntil}
+            ELSE 0
+          END
+        )
+      RETURNING "count", "blocked_until";
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return { count: Number(row?.count || 1), blockedUntil: Number(row?.blocked_until || 0) };
+  }
+
+  const existing = memWindowStore.get(key);
+  const expiredWindow =
+    !existing ||
+    now - existing.windowStartedAt >= windowMs ||
+    ((existing.blockedUntil ?? 0) > 0 && (existing.blockedUntil ?? 0) <= now && existing.count >= threshold);
+  if (expiredWindow) {
+    const blockedUntil = threshold <= 1 ? restrictUntil : 0;
+    memWindowStore.set(key, {
+      count: 1,
+      windowStartedAt: now,
+      expiresAt: Math.max(windowEnd, blockedUntil),
+      blockedUntil,
+    });
+    return { count: 1, blockedUntil };
+  }
+  existing.count += 1;
+  if (existing.count >= threshold) {
+    existing.blockedUntil = Math.max(existing.blockedUntil ?? 0, restrictUntil);
+    existing.expiresAt = Math.max(existing.expiresAt, existing.blockedUntil);
+  }
+  return { count: existing.count, blockedUntil: existing.blockedUntil ?? 0 };
+}
+
+async function readInstallationBlock(keys: string[], now: number): Promise<number> {
+  if (hasUsableDb()) {
+    const res = await db.execute<{ max_blocked: string | number | null }>(sql`
+      SELECT MAX(blocked_until) AS max_blocked
+      FROM parent_rate_limits
+      WHERE ${keyInSql(keys)} AND blocked_until > ${now};
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return Number(row?.max_blocked || 0);
+  }
+  let maxBlocked = 0;
+  for (const k of keys) {
+    const slot = memWindowStore.get(k);
+    if (slot && (slot.blockedUntil ?? 0) > now) {
+      maxBlocked = Math.max(maxBlocked, slot.blockedUntil ?? 0);
+    }
+  }
+  return maxBlocked;
+}
+
+export async function checkChallengeIssuanceAdmission(params: {
+  installationId: string;
+  rawIp: string;
+}): Promise<{ allowed: boolean; statusCode?: 429 | 503; retryAfterSeconds?: number; code?: string; message?: string }> {
+  if (activeChallengeOps >= CHALLENGE_GLOBAL_INFLIGHT_MAX) {
+    return {
+      allowed: false,
+      statusCode: 503,
+      retryAfterSeconds: 5,
+      code: 'AUTH_SERVICE_BUSY',
+      message: 'Security challenge service is temporarily busy. Please try again shortly.',
+    };
+  }
+  activeChallengeOps += 1;
+  try {
+    const now = getSecurityNowMs();
+    const instKey = `rl:chal:inst:${hashRateLimitIdentifier('login_inst', params.installationId)}`;
+    const counter = await incrementWindowCounter(instKey, 60 * 1000, now);
+    if (counter.count > CHALLENGE_ISSUANCE_PER_INST_PER_MIN) {
+      const retryAfter = Math.max(1, Math.ceil((counter.expiresAt - now) / 1000));
+      return {
+        allowed: false,
+        statusCode: 429,
+        retryAfterSeconds: retryAfter,
+        code: 'INSTALLATION_CHALLENGE_RATE_LIMITED',
+        message: `Too many challenge requests from this installation. Please try again in ${retryAfter}s.`,
+      };
+    }
+    return { allowed: true };
+  } finally {
+    activeChallengeOps = Math.max(0, activeChallengeOps - 1);
+  }
+}
+
 async function trackDistinctAccount(bucketKey: string, acctTag: string, windowMs: number, now: number): Promise<number> {
   const memberKey = `${bucketKey}:${acctTag}`;
   await incrementWindowCounter(memberKey, windowMs, now);
@@ -415,40 +600,60 @@ export async function admitLoginAttempt(params: {
 }): Promise<LoginAdmissionResult> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
+
+  if (activeLoginAdmissions >= LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX) {
+    return {
+      allowed: false,
+      statusCode: 503,
+      code: 'AUTH_SERVICE_BUSY',
+      message: 'Authentication service is temporarily busy. Please try again shortly.',
+      serverTime,
+      riskLevel: 'high',
+    };
+  }
+  activeLoginAdmissions += 1;
+
   const acctKeys = getAccountKeys(params.normalizedEmail);
   const primaryKey = acctKeys[0]!;
   const netIp = normalizeIpForRateLimit(params.rawIp);
   const ipHash = hashRateLimitIdentifier('login_ip', netIp);
+  const ipHashes = getScopedHmacKeys('', 'login_ip', netIp);
   const emailLogHash = hashRateLimitIdentifier('login_email', params.normalizedEmail);
   const instHash = params.installationId ? hashRateLimitIdentifier('login_inst', params.installationId) : undefined;
+  const instHashes = params.installationId ? getScopedHmacKeys('', 'login_inst', params.installationId) : [];
 
   try {
     // A. Network CGNAT-safe read-only risk check (never blanket-rejects shared public IPs)
     let riskLevel: 'low' | 'elevated' | 'high' = 'low';
     let requiresChallenge = false;
 
-    const net5Min = await readWindowCounter(`rl:login:net5m:${ipHash}`, now);
-    if (net5Min.count >= NETWORK_CGNAT_POLICY.throttle5MinThreshold) {
-      logAuthSecurityEvent({ event: 'network_abuse', ipHash, cooldownCategory: 'network' });
-      riskLevel = 'high';
-      requiresChallenge = true;
+    for (const ih of ipHashes) {
+      const net5Min = await readWindowCounter(`rl:login:net5m:${ih}`, now);
+      if (net5Min.count >= NETWORK_CGNAT_POLICY.throttle5MinThreshold) {
+        logAuthSecurityEvent({ event: 'network_abuse', ipHash, cooldownCategory: 'network' });
+        riskLevel = 'high';
+        requiresChallenge = true;
+      }
+      const net1Min = await readWindowCounter(`rl:login:net1m:${ih}`, now);
+      if (net1Min.count >= NETWORK_CGNAT_POLICY.perMinRiskThreshold && riskLevel === 'low') {
+        riskLevel = 'elevated';
+      }
+      const netDistinct = await readDistinctAccountCount(`rl:login:net_accts:${ih}`, now);
+      if (netDistinct >= NETWORK_CGNAT_POLICY.distinctAccounts5MinThreshold) {
+        riskLevel = 'high';
+        requiresChallenge = true;
+      }
     }
 
-    const net1Min = await readWindowCounter(`rl:login:net1m:${ipHash}`, now);
-    if (net1Min.count >= NETWORK_CGNAT_POLICY.perMinRiskThreshold && riskLevel === 'low') {
-      riskLevel = 'elevated';
-    }
-    const netDistinct = await readDistinctAccountCount(`rl:login:net_accts:${ipHash}`, now);
-    if (netDistinct >= NETWORK_CGNAT_POLICY.distinctAccounts5MinThreshold) {
-      riskLevel = 'high';
-      requiresChallenge = true;
-    }
-
-    // B. Installation read-only check (independent of shared public IP)
-    if (instHash) {
-      const inst5m = await readWindowCounter(`rl:login:inst5m:${instHash}`, now);
-      if (inst5m.count >= INSTALLATION_POLICY.cooldownAttempts) {
-        const retryAfter = Math.max(1, Math.ceil((inst5m.expiresAt - now) / 1000));
+    // B. Installation read-only check (independent of shared public IP; uses exact blocked_until)
+    if (instHash && instHashes.length > 0) {
+      const instCheckKeys = [
+        ...instHashes.map((h) => `rl:login:inst5m:${h}`),
+        ...instHashes.map((h) => `rl:login:inst1h:${h}`),
+      ];
+      const instBlockedUntil = await readInstallationBlock(instCheckKeys, now);
+      if (instBlockedUntil > now) {
+        const retryAfter = Math.max(1, Math.ceil((instBlockedUntil - now) / 1000));
         logAuthSecurityEvent({
           event: 'suspicious_installation',
           installationHash: instHash,
@@ -461,30 +666,17 @@ export async function admitLoginAttempt(params: {
           message: `Too many failed attempts from this app installation. Please try again in ${retryAfter}s.`,
           cooldownCategory: 'installation',
           retryAfterSeconds: retryAfter,
-          retryAt: new Date(inst5m.expiresAt).toISOString(),
+          retryAt: new Date(instBlockedUntil).toISOString(),
           serverTime,
           riskLevel: 'high',
         };
       }
-      const inst1h = await readWindowCounter(`rl:login:inst1h:${instHash}`, now);
-      if (inst1h.count >= INSTALLATION_POLICY.hourlyMaxAttempts) {
-        const retryAfter = Math.max(1, Math.ceil((inst1h.expiresAt - now) / 1000));
-        return {
-          allowed: false,
-          statusCode: 429,
-          code: 'INSTALLATION_RATE_LIMITED',
-          message: `App installation temporarily restricted. Please try again in ${retryAfter}s.`,
-          cooldownCategory: 'installation',
-          retryAfterSeconds: retryAfter,
-          retryAt: new Date(inst1h.expiresAt).toISOString(),
-          serverTime,
-          riskLevel: 'high',
-        };
-      }
-      const instDistinct = await readDistinctAccountCount(`rl:login:inst_accts:${instHash}`, now);
-      if (instDistinct >= INSTALLATION_POLICY.distinctAccountsThreshold) {
-        riskLevel = 'high';
-        requiresChallenge = true;
+      for (const ih of instHashes) {
+        const instDistinct = await readDistinctAccountCount(`rl:login:inst_accts:${ih}`, now);
+        if (instDistinct >= INSTALLATION_POLICY.distinctAccountsThreshold) {
+          riskLevel = 'high';
+          requiresChallenge = true;
+        }
       }
     }
 
@@ -693,19 +885,22 @@ export async function admitLoginAttempt(params: {
       memStates.set(primaryKey, state);
     }
 
-    // Apply 24h decay for non-terminal counts
+    // Apply 24h decay for non-terminal counts, and 7d bounded expiry for unknown-email terminal restrictions
     if (
-      state.terminalLockedAt == null &&
       state.retentionExpiresAt > 0 &&
       state.retentionExpiresAt <= now &&
+      state.blockedUntil <= now &&
+      (state.terminalLockedAt == null || state.parentId == null) &&
       (state.lastFailedAt == null || now - state.lastFailedAt >= FAILURE_DECAY_MS)
     ) {
       state.failedAttempts = 0;
       state.blockedUntil = 0;
       state.retentionExpiresAt = 0;
+      state.terminalLockedAt = null;
+      state.terminalLockReason = null;
     }
 
-    if (state.terminalLockedAt != null) {
+    if (state.terminalLockedAt != null && (state.parentId != null || state.blockedUntil > now)) {
       return {
         allowed: false,
         statusCode: 429,
@@ -801,12 +996,42 @@ export async function admitLoginAttempt(params: {
       serverTime,
       riskLevel: 'high',
     };
+  } finally {
+    activeLoginAdmissions = Math.max(0, activeLoginAdmissions - 1);
   }
 }
 
 // ---------------------------------------------------------------------------
 // 2. Idempotent Reservation Completion (Out-of-Order & Generation Safe)
 // ---------------------------------------------------------------------------
+
+async function recordConfirmedFailureMetrics(
+  ipHash: string,
+  emailLogHash: string,
+  instHash: string | undefined,
+  now: number,
+): Promise<void> {
+  await incrementWindowCounter(`rl:login:net1m:${ipHash}`, 60 * 1000, now);
+  await incrementWindowCounter(`rl:login:net5m:${ipHash}`, 5 * 60 * 1000, now);
+  await trackDistinctAccount(`rl:login:net_accts:${ipHash}`, emailLogHash, 5 * 60 * 1000, now);
+  if (instHash) {
+    await recordInstallationFailure(
+      `rl:login:inst5m:${instHash}`,
+      INSTALLATION_POLICY.cooldownWindowMs,
+      INSTALLATION_POLICY.cooldownAttempts,
+      INSTALLATION_POLICY.cooldownDurationSec,
+      now,
+    );
+    await recordInstallationFailure(
+      `rl:login:inst1h:${instHash}`,
+      INSTALLATION_POLICY.hourlyWindowMs,
+      INSTALLATION_POLICY.hourlyMaxAttempts,
+      INSTALLATION_POLICY.hourlyRestrictionSec,
+      now,
+    );
+    await trackDistinctAccount(`rl:login:inst_accts:${instHash}`, emailLogHash, 5 * 60 * 1000, now);
+  }
+}
 
 export async function completeLoginReservation(params: {
   reservationId?: string;
@@ -833,18 +1058,6 @@ export async function completeLoginReservation(params: {
 
   const isConfirmedFailure = params.outcome === 'failed_password';
   const isSuccess = params.outcome === 'succeeded';
-
-  // Record network/installation abuse metrics ONLY on confirmed failed password
-  if (isConfirmedFailure) {
-    await incrementWindowCounter(`rl:login:net1m:${ipHash}`, 60 * 1000, now);
-    await incrementWindowCounter(`rl:login:net5m:${ipHash}`, 5 * 60 * 1000, now);
-    await trackDistinctAccount(`rl:login:net_accts:${ipHash}`, emailLogHash, 5 * 60 * 1000, now);
-    if (instHash) {
-      await incrementWindowCounter(`rl:login:inst5m:${instHash}`, INSTALLATION_POLICY.cooldownWindowMs, now);
-      await incrementWindowCounter(`rl:login:inst1h:${instHash}`, INSTALLATION_POLICY.hourlyWindowMs, now);
-      await trackDistinctAccount(`rl:login:inst_accts:${instHash}`, emailLogHash, 5 * 60 * 1000, now);
-    }
-  }
 
   if (!isConfirmedFailure && !isSuccess) {
     // Non-password outcomes (overload, invalid proof, db error, cancelled, etc.) NEVER touch account failure state
@@ -900,7 +1113,6 @@ export async function completeLoginReservation(params: {
         FOR UPDATE;
       `);
       const rows = (stateRes as any).rows ?? stateRes;
-      const primaryRow = rows.find((r: any) => r.key === ownerKey) ?? rows[0];
       let currentResetGen = 1;
       let maxBlockedUntil = 0;
       for (const r of rows) {
@@ -908,39 +1120,54 @@ export async function completeLoginReservation(params: {
         maxBlockedUntil = Math.max(maxBlockedUntil, Number(r.blocked_until || 0));
       }
 
-      // Lock Order 3: consume reservation atomically
-      if (params.reservationId) {
-        const resKey = `rl:login:res:${params.reservationId}`;
-        const resDel = await tx.execute<{ state_generation: string | number | null; expires_at: string | number }>(sql`
-          DELETE FROM parent_rate_limits
-          WHERE "key" = ${resKey} AND record_type = 'login_reservation'
-          RETURNING state_generation, expires_at;
-        `);
-        const resRow = (resDel as any).rows ? (resDel as any).rows[0] : (resDel as any)[0];
-        if (!resRow || Number(resRow.expires_at) <= now) {
-          return {
-            authorized: false,
-            reason: 'reservation_missing_or_expired',
-            statusCode: 401,
-            code: 'LOGIN_SESSION_EXPIRED',
-            message: 'Sign-in attempt expired or already completed. Please try again.',
-            cooldownSeconds: 0,
-            terminalLock: false,
-            remainingBeforeNextCooldown: 0,
-          };
-        }
-        if (Number(resRow.state_generation || 1) !== currentResetGen) {
-          return {
-            authorized: false,
-            reason: 'stale_generation',
-            statusCode: 401,
-            code: 'LOGIN_SESSION_EXPIRED',
-            message: 'Sign-in attempt superseded. Please try again.',
-            cooldownSeconds: 0,
-            terminalLock: false,
-            remainingBeforeNextCooldown: 5,
-          };
-        }
+      // Lock Order 3: require & consume reservation atomically
+      if (!params.reservationId) {
+        return {
+          authorized: false,
+          reason: 'reservation_missing_or_expired',
+          statusCode: 401,
+          code: 'LOGIN_SESSION_EXPIRED',
+          message: 'Missing sign-in reservation. Please try again.',
+          cooldownSeconds: 0,
+          terminalLock: false,
+          remainingBeforeNextCooldown: 0,
+        };
+      }
+      const resKey = `rl:login:res:${params.reservationId}`;
+      const resDel = await tx.execute<{
+        state_generation: string | number | null;
+        expires_at: string | number;
+        reservation_owner_key: string | null;
+      }>(sql`
+        DELETE FROM parent_rate_limits
+        WHERE "key" = ${resKey}
+          AND record_type = 'login_reservation'
+        RETURNING state_generation, expires_at, reservation_owner_key;
+      `);
+      const resRow = (resDel as any).rows ? (resDel as any).rows[0] : (resDel as any)[0];
+      if (!resRow || Number(resRow.expires_at) <= now || !resRow.reservation_owner_key || !sortedKeys.includes(resRow.reservation_owner_key)) {
+        return {
+          authorized: false,
+          reason: 'reservation_missing_or_expired',
+          statusCode: 401,
+          code: 'LOGIN_SESSION_EXPIRED',
+          message: 'Sign-in attempt expired, mismatched, or already completed. Please try again.',
+          cooldownSeconds: 0,
+          terminalLock: false,
+          remainingBeforeNextCooldown: 0,
+        };
+      }
+      if (Number(resRow.state_generation || 1) !== currentResetGen) {
+        return {
+          authorized: false,
+          reason: 'stale_generation',
+          statusCode: 401,
+          code: 'LOGIN_SESSION_EXPIRED',
+          message: 'Sign-in attempt superseded. Please try again.',
+          cooldownSeconds: 0,
+          terminalLock: false,
+          remainingBeforeNextCooldown: 5,
+        };
       }
 
       if (isSuccess) {
@@ -1061,21 +1288,40 @@ export async function completeLoginReservation(params: {
       if (lockedUser?.password_login_locked_at != null) {
         return { authorized: false, reason: 'terminal_lock', cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
       }
+      if (!lockedUser && maxBlockedUntil > now) {
+        // Active unknown-email restriction must not be extended by ordinary blocked attempts
+        let maxCount = 0;
+        for (const r of rows) maxCount = Math.max(maxCount, Number(r.count || 0));
+        if (maxCount >= TERMINAL_LOCK_THRESHOLD) {
+          return { authorized: false, reason: 'terminal_lock', cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
+        }
+      }
 
-      const lastFailed = primaryRow?.last_failed_at != null ? Number(primaryRow.last_failed_at) : null;
-      const retExp = Number(primaryRow?.expires_at || 0);
-      const decayed =
-        maxBlockedUntil <= now && retExp > 0 && retExp <= now && (lastFailed == null || now - lastFailed >= FAILURE_DECAY_MS);
-      const baseAttempts = decayed ? 0 : Number(primaryRow?.count || 0);
+      // Reconcile across all locked key aliases (current + previous HMAC)
+      let baseAttempts = 0;
+      for (const r of rows) {
+        const rLast = r.last_failed_at != null ? Number(r.last_failed_at) : null;
+        const rExp = Number(r.expires_at || 0);
+        const rBlocked = Number(r.blocked_until || 0);
+        const rDecayed =
+          rBlocked <= now && rExp > 0 && rExp <= now && (rLast == null || now - rLast >= FAILURE_DECAY_MS);
+        if (!rDecayed) {
+          baseAttempts = Math.max(baseAttempts, Number(r.count || 0));
+        }
+      }
+
       const nextAttempts = baseAttempts + 1;
       const cooldownSec = cooldownSecondsForAttempts(nextAttempts);
       const terminalLock = nextAttempts >= TERMINAL_LOCK_THRESHOLD;
       const candidateBlockedUntil = cooldownSec > 0 ? now + cooldownSec * 1000 : 0;
-      const nextBlockedUntil = Math.max(maxBlockedUntil, candidateBlockedUntil);
+      const nextBlockedUntil =
+        terminalLock && !lockedUser
+          ? Math.max(maxBlockedUntil, now + NONEXISTENT_TERMINAL_RETENTION_MS)
+          : Math.max(maxBlockedUntil, candidateBlockedUntil);
       const nextRetention = terminalLock
         ? lockedUser
           ? now + FAILURE_DECAY_MS
-          : now + NONEXISTENT_TERMINAL_RETENTION_MS
+          : nextBlockedUntil
         : now + FAILURE_DECAY_MS;
 
       await tx.execute(sql`
@@ -1095,6 +1341,21 @@ export async function completeLoginReservation(params: {
             "state_generation" = ${currentResetGen};
       `);
 
+      // Retire obsolete HMAC aliases once reconciled into canonical ownerKey and transfer any pending reservations
+      const obsoleteAliases = sortedKeys.filter((k) => k !== ownerKey);
+      if (obsoleteAliases.length > 0) {
+        await tx.execute(sql`
+          UPDATE parent_rate_limits
+          SET reservation_owner_key = ${ownerKey}
+          WHERE record_type = 'login_reservation'
+            AND ${ownerKeyInSql(obsoleteAliases)};
+        `);
+        await tx.execute(sql`
+          DELETE FROM parent_rate_limits
+          WHERE ${keyInSql(obsoleteAliases)} AND record_type = 'login_account';
+        `);
+      }
+
       if (terminalLock && lockedUser) {
         await tx
           .update(parentUsers)
@@ -1106,6 +1367,8 @@ export async function completeLoginReservation(params: {
           .where(sql`LOWER(${parentUsers.email}) = ${params.normalizedEmail}`);
       }
 
+      await recordConfirmedFailureMetrics(ipHash, emailLogHash, instHash, now);
+
       logAuthSecurityEvent({
         event: terminalLock ? 'terminal_password_lock' : 'login_failed',
         emailHash: emailLogHash,
@@ -1114,7 +1377,7 @@ export async function completeLoginReservation(params: {
         cooldownCategory: 'account',
       });
 
-      const effectiveCooldown = nextBlockedUntil > now ? Math.ceil((nextBlockedUntil - now) / 1000) : 0;
+      const effectiveCooldown = terminalLock ? 0 : nextBlockedUntil > now ? Math.ceil((nextBlockedUntil - now) / 1000) : 0;
       return {
         authorized: false,
         reason: 'failed_password',
@@ -1129,7 +1392,7 @@ export async function completeLoginReservation(params: {
   // In-memory path
   if (params.reservationId) {
     const res = memReservations.get(params.reservationId);
-    if (!res || res.status !== 'pending' || res.expiresAt <= now) {
+    if (!res || res.status !== 'pending' || res.expiresAt <= now || !acctKeys.includes(res.emailHmac)) {
       return {
         authorized: false,
         reason: 'reservation_missing_or_expired',
@@ -1142,7 +1405,7 @@ export async function completeLoginReservation(params: {
       };
     }
     res.status = isSuccess ? 'succeeded' : 'failed_password';
-    const state = memStates.get(primaryKey);
+    const state = memStates.get(primaryKey) ?? acctKeys.map((k) => memStates.get(k)).find(Boolean);
     if (isSuccess) {
       if (state && res.resetGeneration !== state.resetGeneration) {
         return {
@@ -1167,15 +1430,18 @@ export async function completeLoginReservation(params: {
           remainingBeforeNextCooldown: 0,
         };
       }
-      if (state) {
-        state.failedAttempts = 0;
-        state.lastFailedAt = null;
-        state.blockedUntil = 0;
-        state.retentionExpiresAt = 0;
-        state.terminalLockedAt = null;
-        state.terminalLockReason = null;
-        state.stateVersion += 1;
-        state.resetGeneration += 1;
+      for (const k of acctKeys) {
+        const s = memStates.get(k);
+        if (s) {
+          s.failedAttempts = 0;
+          s.lastFailedAt = null;
+          s.blockedUntil = 0;
+          s.retentionExpiresAt = 0;
+          s.terminalLockedAt = null;
+          s.terminalLockReason = null;
+          s.stateVersion += 1;
+          s.resetGeneration += 1;
+        }
       }
       for (const r of memReservations.values()) {
         if (acctKeys.includes(r.emailHmac) && r.status === 'pending') r.status = 'aborted';
@@ -1194,6 +1460,16 @@ export async function completeLoginReservation(params: {
   }
 
   let state = memStates.get(primaryKey);
+  if (!state) {
+    for (const k of acctKeys) {
+      const prev = memStates.get(k);
+      if (prev) {
+        state = { ...prev, emailHmac: primaryKey };
+        memStates.set(primaryKey, state);
+        break;
+      }
+    }
+  }
   if (!state) {
     state = {
       emailHmac: primaryKey,
@@ -1231,13 +1507,14 @@ export async function completeLoginReservation(params: {
     };
   }
 
-  if (state.terminalLockedAt != null) {
+  if (state.terminalLockedAt != null && (state.parentId != null || state.blockedUntil > now)) {
     return { authorized: false, reason: 'terminal_lock', cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
   }
 
   const decayed =
     state.retentionExpiresAt > 0 &&
     state.retentionExpiresAt <= now &&
+    state.blockedUntil <= now &&
     (state.lastFailedAt == null || now - state.lastFailedAt >= FAILURE_DECAY_MS);
   const baseAttempts = decayed ? 0 : state.failedAttempts;
   const nextAttempts = baseAttempts + 1;
@@ -1247,17 +1524,25 @@ export async function completeLoginReservation(params: {
 
   state.failedAttempts = nextAttempts;
   state.lastFailedAt = now;
-  state.blockedUntil = Math.max(state.blockedUntil, candidateBlocked);
+  state.blockedUntil =
+    terminalLock && !params.parentId
+      ? Math.max(state.blockedUntil, now + NONEXISTENT_TERMINAL_RETENTION_MS)
+      : Math.max(state.blockedUntil, candidateBlocked);
   state.retentionExpiresAt = terminalLock
     ? params.parentId
       ? 0
-      : now + NONEXISTENT_TERMINAL_RETENTION_MS
+      : state.blockedUntil
     : now + FAILURE_DECAY_MS;
   if (terminalLock) {
     state.terminalLockedAt = now;
     state.terminalLockReason = 'CONSECUTIVE_FAILED_LOGINS';
   }
   state.stateVersion += 1;
+  for (const k of acctKeys) {
+    if (k !== primaryKey) memStates.delete(k);
+  }
+
+  await recordConfirmedFailureMetrics(ipHash, emailLogHash, instHash, now);
 
   logAuthSecurityEvent({
     event: terminalLock ? 'terminal_password_lock' : 'login_failed',
@@ -1267,7 +1552,7 @@ export async function completeLoginReservation(params: {
     cooldownCategory: 'account',
   });
 
-  const effectiveCooldown = state.blockedUntil > now ? Math.ceil((state.blockedUntil - now) / 1000) : 0;
+  const effectiveCooldown = terminalLock ? 0 : state.blockedUntil > now ? Math.ceil((state.blockedUntil - now) / 1000) : 0;
   return {
     authorized: false,
     reason: 'failed_password',
@@ -1377,11 +1662,23 @@ export async function clearTerminalPasswordLock(params: {
 // 4. Installation Challenge & Strict ECDSA P-256 Proof Verification (Task 8)
 // ---------------------------------------------------------------------------
 
-function signChallengePayload(payloadB64: string): string {
+function signChallengePayload(payloadB64: string, key = getRateLimitHmacKey()): string {
   return crypto
-    .createHmac('sha256', getRateLimitHmacKey())
+    .createHmac('sha256', key)
     .update(`challenge_v2:${payloadB64}`)
     .digest('base64url');
+}
+
+function verifyChallengePayloadSignature(payloadB64: string, providedSig: string): boolean {
+  const a = Buffer.from(providedSig, 'utf8');
+  const keys = [getRateLimitHmacKey()];
+  const prev = getPreviousRateLimitHmacKey();
+  if (prev && !prev.equals(keys[0]!)) keys.push(prev);
+  for (const k of keys) {
+    const b = Buffer.from(signChallengePayload(payloadB64, k), 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
 }
 
 function validateEcP256PublicKey(publicKeyPem: string): crypto.KeyObject | null {
@@ -1408,30 +1705,45 @@ export async function issueInstallationChallenge(params: {
   const nonce = crypto.randomBytes(24).toString('hex');
   const expiresAtMs = now + 2 * 60 * 1000;
   const pubHash = crypto.createHash('sha256').update(params.publicKeyPem.trim()).digest('hex');
+  const legacyTag = parseInt(pubHash.slice(0, 12), 16);
 
-  // Enforce per-installation public-key pinning before issuing a new challenge
+  // Enforce per-installation public-key pinning across current + previous HMAC keys
   const instHash = hashRateLimitIdentifier('login_inst', params.installationId);
-  const pinKey = `rl:inst_pin:${instHash}`;
+  const pinKeys = getScopedHmacKeys('rl:inst_pin:', 'login_inst', params.installationId);
   if (hasUsableDb()) {
     try {
-      const existingPin = await db.execute<{ binding_fingerprint: string | null }>(sql`
-        SELECT binding_fingerprint FROM parent_rate_limits
-        WHERE "key" = ${pinKey} AND record_type = 'installation_binding'
-        LIMIT 1;
+      const existingPin = await db.execute<{
+        binding_fingerprint: string | null;
+        record_type: string;
+        window_started_at: string | number;
+      }>(sql`
+        SELECT binding_fingerprint, record_type, window_started_at
+        FROM parent_rate_limits
+        WHERE ${keyInSql(pinKeys)}
+          AND record_type IN ('installation_binding', 'counter')
+          AND expires_at > ${now}
+        ORDER BY "key" ASC;
       `);
-      const pinRow = (existingPin as any).rows ? (existingPin as any).rows[0] : (existingPin as any)[0];
-      if (pinRow?.binding_fingerprint && pinRow.binding_fingerprint !== pubHash) {
-        logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-        return null;
+      const pinRows = (existingPin as any).rows ?? existingPin;
+      for (const pinRow of pinRows) {
+        const matches = pinRow.binding_fingerprint
+          ? pinRow.binding_fingerprint === pubHash
+          : Number(pinRow.window_started_at) === legacyTag;
+        if (!matches) {
+          logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+          return null;
+        }
       }
     } catch {
       if (isProductionRateLimiting()) return null;
     }
   } else {
-    const pinned = memInstPinStore.get(instHash);
-    if (pinned && pinned !== pubHash) {
-      logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-      return null;
+    for (const pk of pinKeys) {
+      const pinned = memInstPinStore.get(pk);
+      if (pinned && pinned.expiresAt > now && pinned.pubHash !== pubHash) {
+        logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+        return null;
+      }
     }
   }
 
@@ -1449,6 +1761,7 @@ export async function verifyInstallationEcdsaProof(params: {
   publicKeyPem: string;
   installationId: string;
   operation: 'login' | 'recovery';
+  rawIp?: string;
 }): Promise<boolean> {
   if (!params.challenge || params.challenge.length > 1024) return false;
   if (!params.signatureBase64 || params.signatureBase64.length > 512) return false;
@@ -1461,10 +1774,7 @@ export async function verifyInstallationEcdsaProof(params: {
   const [payloadB64, providedSig] = parts;
   if (!payloadB64 || !providedSig) return false;
 
-  const expectedSig = signChallengePayload(payloadB64);
-  const a = Buffer.from(providedSig, 'utf8');
-  const b = Buffer.from(expectedSig, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  if (!verifyChallengePayloadSignature(payloadB64, providedSig)) return false;
 
   let parsed: { n?: string; i?: string; p?: string; o?: string; e?: number };
   try {
@@ -1475,6 +1785,7 @@ export async function verifyInstallationEcdsaProof(params: {
 
   const now = getSecurityNowMs();
   const pubHash = crypto.createHash('sha256').update(params.publicKeyPem.trim()).digest('hex');
+  const legacyTag = parseInt(pubHash.slice(0, 12), 16);
   if (
     !parsed.n ||
     !parsed.e ||
@@ -1499,34 +1810,113 @@ export async function verifyInstallationEcdsaProof(params: {
     return false;
   }
 
-  // 2. Atomically bind full 64-char SHA-256 fingerprint and consume single-use challenge nonce
+  // 2. Atomically reconcile/bind full 64-char SHA-256 fingerprint (with rolling 365d inactivity expiry) & consume nonce
   const instHash = hashRateLimitIdentifier('login_inst', params.installationId);
-  const pinKey = `rl:inst_pin:${instHash}`;
-  const replayKey = `rl:challenge_used:${hashRateLimitIdentifier('challenge', parsed.n)}`;
+  const pinKeys = getScopedHmacKeys('rl:inst_pin:', 'login_inst', params.installationId);
+  const pinKey = pinKeys[0]!;
+  const replayKeys = getScopedHmacKeys('rl:challenge_used:', 'challenge', parsed.n);
+  const replayKey = replayKeys[0]!;
+  const nextBindingExpiry = now + INSTALLATION_BINDING_TTL_MS;
 
   if (hasUsableDb()) {
     try {
       return await db.transaction(async (tx) => {
-        await tx.execute(sql`
-          INSERT INTO parent_rate_limits (
-            "key", "count", "window_started_at", "expires_at", "blocked_until",
-            "record_type", "binding_fingerprint"
-          )
-          VALUES (
-            ${pinKey}, 1, ${now}, ${now + 365 * 24 * 60 * 60 * 1000}, 0,
-            'installation_binding', ${pubHash}
-          )
-          ON CONFLICT ("key") DO NOTHING;
-        `);
-
-        const pinRes = await tx.execute<{ binding_fingerprint: string | null }>(sql`
-          SELECT binding_fingerprint FROM parent_rate_limits
-          WHERE "key" = ${pinKey} AND record_type = 'installation_binding'
+        const pinRes = await tx.execute<{
+          key: string;
+          binding_fingerprint: string | null;
+          record_type: string;
+          window_started_at: string | number;
+          expires_at: string | number;
+        }>(sql`
+          SELECT "key", binding_fingerprint, record_type, window_started_at, expires_at
+          FROM parent_rate_limits
+          WHERE ${keyInSql(pinKeys)}
+            AND record_type IN ('installation_binding', 'counter')
+          ORDER BY "key" ASC
           FOR UPDATE;
         `);
-        const pinRow = (pinRes as any).rows ? (pinRes as any).rows[0] : (pinRes as any)[0];
-        if (!pinRow || pinRow.binding_fingerprint !== pubHash) {
-          logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+        const pinRows = ((pinRes as any).rows ?? pinRes).filter((r: any) => Number(r.expires_at) > now);
+
+        if (pinRows.length > 0) {
+          let earliestCreated = now;
+          let maxExpires = 0;
+          for (const r of pinRows) {
+            const matches = r.binding_fingerprint
+              ? r.binding_fingerprint === pubHash
+              : Number(r.window_started_at) === legacyTag;
+            if (!matches) {
+              logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+              return false;
+            }
+            earliestCreated = Math.min(earliestCreated, Number(r.window_started_at || now));
+            maxExpires = Math.max(maxExpires, Number(r.expires_at || 0));
+          }
+          const shouldRenew = maxExpires - now < INSTALLATION_BINDING_RENEWAL_THRESHOLD_MS;
+          const targetExpiry = shouldRenew ? nextBindingExpiry : maxExpires;
+          const hasCanonical = pinRows.some((r: any) => r.key === pinKey && r.record_type === 'installation_binding' && r.binding_fingerprint === pubHash);
+          if (!hasCanonical || shouldRenew) {
+            await tx.execute(sql`
+              INSERT INTO parent_rate_limits (
+                "key", "count", "window_started_at", "expires_at", "blocked_until",
+                "record_type", "binding_fingerprint"
+              )
+              VALUES (
+                ${pinKey}, 1, ${earliestCreated}, ${targetExpiry}, 0,
+                'installation_binding', ${pubHash}
+              )
+              ON CONFLICT ("key") DO UPDATE
+              SET "window_started_at" = LEAST(parent_rate_limits.window_started_at, ${earliestCreated}),
+                  "expires_at" = ${targetExpiry},
+                  "record_type" = 'installation_binding',
+                  "binding_fingerprint" = ${pubHash};
+            `);
+          }
+          const obsoletePins = pinKeys.filter((k) => k !== pinKey);
+          if (obsoletePins.length > 0) {
+            await tx.execute(sql`
+              DELETE FROM parent_rate_limits
+              WHERE ${keyInSql(obsoletePins)} AND record_type IN ('installation_binding', 'counter');
+            `);
+          }
+        } else {
+          if (params.rawIp) {
+            const netIp = normalizeIpForRateLimit(params.rawIp);
+            const bindCounter = await incrementWindowCounter(
+              `rl:inst_bind_net:${hashRateLimitIdentifier('login_ip', netIp)}`,
+              60 * 60 * 1000,
+              now,
+            );
+            if (bindCounter.count > INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR) {
+              logAuthSecurityEvent({ event: 'suspicious_installation', installationHash: instHash, reason: 'new_binding_budget_exceeded' });
+              return false;
+            }
+          }
+          await tx.execute(sql`
+            INSERT INTO parent_rate_limits (
+              "key", "count", "window_started_at", "expires_at", "blocked_until",
+              "record_type", "binding_fingerprint"
+            )
+            VALUES (
+              ${pinKey}, 1, ${now}, ${nextBindingExpiry}, 0,
+              'installation_binding', ${pubHash}
+            )
+            ON CONFLICT ("key") DO UPDATE
+            SET "window_started_at" = ${now},
+                "expires_at" = ${nextBindingExpiry},
+                "record_type" = 'installation_binding',
+                "binding_fingerprint" = ${pubHash}
+            WHERE parent_rate_limits.expires_at <= ${now};
+          `);
+        }
+
+        const existingReplay = await tx.execute<{ key: string }>(sql`
+          SELECT "key" FROM parent_rate_limits
+          WHERE ${keyInSql(replayKeys)} AND record_type = 'challenge_replay'
+          LIMIT 1;
+        `);
+        const replayRows = (existingReplay as any).rows ?? existingReplay;
+        if (replayRows.length > 0) {
+          logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
           return false;
         }
 
@@ -1551,16 +1941,58 @@ export async function verifyInstallationEcdsaProof(params: {
     }
   }
 
-  const pinned = memInstPinStore.get(instHash);
-  if (pinned && pinned !== pubHash) {
-    logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-    return false;
+  let existingMemPin: MemInstPin | undefined;
+  for (const pk of pinKeys) {
+    const p = memInstPinStore.get(pk);
+    if (p && p.expiresAt > now) {
+      if (p.pubHash !== pubHash) {
+        logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+        return false;
+      }
+      existingMemPin = p;
+    }
   }
   if (memChallengeStore.has(parsed.n)) {
     logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
     return false;
   }
-  memInstPinStore.set(instHash, pubHash);
+  if (existingMemPin) {
+    const shouldRenew = existingMemPin.expiresAt - now < INSTALLATION_BINDING_RENEWAL_THRESHOLD_MS;
+    memInstPinStore.set(pinKey, {
+      pubHash,
+      createdAt: existingMemPin.createdAt,
+      expiresAt: shouldRenew ? nextBindingExpiry : existingMemPin.expiresAt,
+    });
+    for (const pk of pinKeys) {
+      if (pk !== pinKey) memInstPinStore.delete(pk);
+    }
+  } else {
+    if (params.rawIp) {
+      const netIp = normalizeIpForRateLimit(params.rawIp);
+      const bindCounter = await incrementWindowCounter(
+        `rl:inst_bind_net:${hashRateLimitIdentifier('login_ip', netIp)}`,
+        60 * 60 * 1000,
+        now,
+      );
+      if (bindCounter.count > INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR) {
+        return false;
+      }
+    }
+    memInstPinStore.set(pinKey, { pubHash, createdAt: now, expiresAt: nextBindingExpiry });
+  }
   memChallengeStore.set(parsed.n, parsed.e);
   return true;
+}
+
+export async function checkRefreshSessionLimit(sessionFamilyId: string): Promise<{
+  allowed: boolean;
+  retryAfterSeconds?: number;
+}> {
+  const now = getSecurityNowMs();
+  const key = `rl:refresh:sid:${hashRateLimitIdentifier('refresh_sid', sessionFamilyId)}`;
+  const counter = await incrementWindowCounter(key, 60 * 1000, now);
+  if (counter.count > 30) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((counter.expiresAt - now) / 1000)) };
+  }
+  return { allowed: true };
 }

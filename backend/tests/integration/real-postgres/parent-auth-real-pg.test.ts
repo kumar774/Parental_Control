@@ -1730,4 +1730,91 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     const colRows = (colsRes as any).rows ?? colsRes;
     assert.equal(colRows.length, 6, 'parent_rate_limits must contain all 6 consolidated columns');
   });
+
+  it('24. Correct 11th eligible password after 10 failures & 1800s cooldown succeeds via HTTP and resets counter', async () => {
+    const testEmail = `eleventh-http-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: testEmail, fullName: 'Eleventh Success', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+    const { user } = regRes.json();
+    await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, user.id));
+
+    let fakeNowMs = Date.now();
+    setLoginSecurityClockForTest(() => fakeNowMs);
+    try {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const res = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: testEmail, password: 'WrongPassword!123' },
+        });
+        assert.equal(res.statusCode, 401);
+        assert.equal(res.json().remainingAttempts, 5 - attempt);
+      }
+
+      for (let attempt = 5; attempt <= 10; attempt++) {
+        const res = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: testEmail, password: 'WrongPassword!123' },
+        });
+        assert.equal(res.statusCode, 429, `Attempt ${attempt} must enforce cooldown`);
+        assert.equal(res.json().retryAfterSeconds, PROGRESSIVE_COOLDOWN_SECONDS[attempt]);
+        fakeNowMs += (PROGRESSIVE_COOLDOWN_SECONDS[attempt]! + 2) * 1000;
+      }
+
+      // 11th attempt with CORRECT password -> HTTP 200, valid tokens, counter reset, passwordLoginLockedAt NULL
+      const successRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: testEmail, password: validPassword },
+      });
+      assert.equal(successRes.statusCode, 200, '11th eligible attempt with correct password must succeed');
+      const body = successRes.json();
+      assert.ok(body.accessToken);
+      assert.ok(body.refreshToken);
+
+      const meRes = await readyApp!.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { authorization: `Bearer ${body.accessToken}` },
+      });
+      assert.equal(meRes.statusCode, 200);
+
+      const [dbUser] = await db.select().from(parentUsers).where(eq(parentUsers.id, user.id)).limit(1);
+      assert.equal(dbUser?.passwordLoginLockedAt ?? null, null, 'users.password_login_locked_at must remain NULL');
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
+  });
+
+  it('25. HTTP concurrency: 30 concurrent same-account logins enforce bounded admission & atomic session state', async () => {
+    const testEmail = `http-concurrent-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: testEmail, fullName: 'Concurrent Parent', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+    const { user } = regRes.json();
+    await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, user.id));
+
+    const responses = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: testEmail, password: 'WrongPassword!123' },
+        }),
+      ),
+    );
+
+    const unauthorized = responses.filter((r) => r.statusCode === 401);
+    const throttled = responses.filter((r) => r.statusCode === 429);
+    assert.ok(unauthorized.length <= 5, `At most 5 attempts may be verified before cooldown, got ${unauthorized.length}`);
+    assert.ok(throttled.length >= 25, `Remaining concurrent attempts must be throttled, got ${throttled.length}`);
+  });
 });

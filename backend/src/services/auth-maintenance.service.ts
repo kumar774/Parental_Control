@@ -389,8 +389,8 @@ export async function pruneExpiredRateLimits(
     table: 'parent_rate_limits',
     sql: `WITH batch AS MATERIALIZED (
            SELECT "key" FROM parent_rate_limits
-           WHERE record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay')
-             AND (record_type <> 'login_account' OR blocked_until <= $3)
+           WHERE record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay', 'installation_binding')
+             AND (record_type NOT IN ('login_account', 'counter') OR blocked_until <= $3)
              AND expires_at < $1
              AND expires_at <= $3
            ORDER BY expires_at ASC
@@ -400,8 +400,8 @@ export async function pruneExpiredRateLimits(
          DELETE FROM parent_rate_limits
          USING batch
          WHERE parent_rate_limits."key" = batch."key"
-           AND record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay')
-           AND (record_type <> 'login_account' OR blocked_until <= $3)
+           AND record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay', 'installation_binding')
+           AND (record_type NOT IN ('login_account', 'counter') OR blocked_until <= $3)
            AND expires_at < $1
            AND expires_at <= $3
          RETURNING parent_rate_limits."key";`,

@@ -8,11 +8,15 @@ import {
   clearTerminalPasswordLock,
   issueInstallationChallenge,
   verifyInstallationEcdsaProof,
+  checkChallengeIssuanceAdmission,
+  checkRefreshSessionLimit,
   resetLoginSecurityMemoryForTest,
   setLoginSecurityClockForTest,
   normalizeIpForRateLimit,
   PROGRESSIVE_COOLDOWN_SECONDS,
   TERMINAL_LOCK_THRESHOLD,
+  NONEXISTENT_TERMINAL_RETENTION_MS,
+  INSTALLATION_BINDING_TTL_MS,
 } from '../../src/services/login-security.service';
 import {
   resetParentRateLimitsForTest,
@@ -444,5 +448,195 @@ describe('Parent Login Security Hardening (Unit & Concurrency)', () => {
   it('13. normalizes IPv4-mapped IPv6 hex form uniformly', () => {
     assert.equal(normalizeIpForRateLimit('::ffff:c000:020a'), '192.0.2.10');
     assert.equal(normalizeIpForRateLimit('0:0:0:0:0:ffff:192.0.2.10'), '192.0.2.10');
+  });
+
+  it('14. installation binding uses 365d rolling inactivity expiry, renews on valid activity, ignores invalid activity, and expires cleanly', async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const { publicKey: roguePub } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const roguePem = roguePub.export({ type: 'spki', format: 'pem' }).toString();
+    const installationId = 'inst-retention-test-1';
+
+    const c1 = await issueInstallationChallenge({ installationId, publicKeyPem, operation: 'login' });
+    assert.ok(c1);
+    const s1 = crypto.createSign('SHA256').update(`login|${installationId}|${c1.challenge}`).sign(privateKey, 'base64');
+    assert.equal(
+      await verifyInstallationEcdsaProof({ challenge: c1.challenge, signatureBase64: s1, publicKeyPem, installationId, operation: 'login' }),
+      true,
+    );
+
+    // Advance 100 days (>65 days elapsed, <300 days remaining) -> valid proof renews expiry by +365d
+    fakeNowMs += 100 * 24 * 60 * 60 * 1000;
+    const c2 = await issueInstallationChallenge({ installationId, publicKeyPem, operation: 'login' });
+    assert.ok(c2);
+    const s2 = crypto.createSign('SHA256').update(`login|${installationId}|${c2.challenge}`).sign(privateKey, 'base64');
+    assert.equal(
+      await verifyInstallationEcdsaProof({ challenge: c2.challenge, signatureBase64: s2, publicKeyPem, installationId, operation: 'login' }),
+      true,
+    );
+
+    // Advance 300 more days (<365d from c2, >365d from c1): rogue key must STILL be rejected because c2 renewed expiry!
+    fakeNowMs += 300 * 24 * 60 * 60 * 1000;
+    assert.equal(await issueInstallationChallenge({ installationId, publicKeyPem: roguePem, operation: 'login' }), null);
+
+    // Advance past full 365d inactivity without valid proof -> binding expires cleanly
+    fakeNowMs += INSTALLATION_BINDING_TTL_MS + 1000;
+    const c3 = await issueInstallationChallenge({ installationId, publicKeyPem: roguePem, operation: 'login' });
+    assert.ok(c3, 'Expired inactive binding should allow clean re-establishment');
+  });
+
+  it('15. unknown-email activates bounded 7-day terminal-equivalent restriction on 11th failure and decays after 7 days', async () => {
+    const email = 'unknown-terminal@example.test';
+    const ip = '198.51.100.44';
+
+    for (let n = 1; n <= 10; n++) {
+      const adm = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+      assert.equal(adm.allowed, true);
+      const out = await completeLoginReservation({
+        reservationId: adm.reservationId,
+        normalizedEmail: email,
+        outcome: 'failed_password',
+        rawIp: ip,
+      });
+      if (out.cooldownSeconds > 0) fakeNowMs += (out.cooldownSeconds + 1) * 1000;
+    }
+
+    const adm11 = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    assert.equal(adm11.allowed, true);
+    const out11 = await completeLoginReservation({
+      reservationId: adm11.reservationId,
+      normalizedEmail: email,
+      outcome: 'failed_password',
+      rawIp: ip,
+    });
+    assert.equal(out11.terminalLock, true);
+
+    // Active within 7 days -> blocked with PASSWORD_LOGIN_LOCKED without extending restriction
+    fakeNowMs += 2 * 24 * 60 * 60 * 1000;
+    const blocked = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.terminalLock, true);
+    assert.equal(blocked.code, 'PASSWORD_LOGIN_LOCKED');
+
+    // After full 7-day retention -> decays cleanly
+    fakeNowMs += NONEXISTENT_TERMINAL_RETENTION_MS + 1000;
+    const afterExpiry = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    assert.equal(afterExpiry.allowed, true);
+    assert.equal(afterExpiry.remainingBeforeNextCooldown, 5);
+  });
+
+  it('16. installation 10th failure near end of 5m window still enforces full 300s cooldown without retriggering after expiry', async () => {
+    const instId = 'inst-exact-cooldown-1';
+    const ip = '198.51.100.55';
+
+    // 9 failures spread across 4m50s (near end of 5m window)
+    for (let i = 1; i <= 9; i++) {
+      const adm = await admitLoginAttempt({ normalizedEmail: `u${i}@example.test`, rawIp: ip, installationId: instId });
+      assert.equal(adm.allowed, true);
+      await completeLoginReservation({
+        reservationId: adm.reservationId,
+        normalizedEmail: `u${i}@example.test`,
+        outcome: 'failed_password',
+        rawIp: ip,
+        installationId: instId,
+      });
+      if (i === 1) fakeNowMs += 280 * 1000; // jump to 4m40s into window
+    }
+
+    // 10th failure at 4m40s -> must activate FULL 300s restriction (not remaining 20s!)
+    const adm10 = await admitLoginAttempt({ normalizedEmail: 'u10@example.test', rawIp: ip, installationId: instId });
+    assert.equal(adm10.allowed, true);
+    await completeLoginReservation({
+      reservationId: adm10.reservationId,
+      normalizedEmail: 'u10@example.test',
+      outcome: 'failed_password',
+      rawIp: ip,
+      installationId: instId,
+    });
+
+    const duringBlock = await admitLoginAttempt({ normalizedEmail: 'other@example.test', rawIp: ip, installationId: instId });
+    assert.equal(duringBlock.allowed, false);
+    assert.equal(duringBlock.code, 'INSTALLATION_RATE_LIMITED');
+    assert.equal(duringBlock.retryAfterSeconds, 300);
+
+    // Repeated blocked requests must not extend 300s cooldown; after 301s it must allow again
+    fakeNowMs += 150 * 1000;
+    const stillBlocked = await admitLoginAttempt({ normalizedEmail: 'other2@example.test', rawIp: ip, installationId: instId });
+    assert.equal(stillBlocked.allowed, false);
+    assert.equal(stillBlocked.retryAfterSeconds, 150);
+
+    fakeNowMs += 151 * 1000;
+    const afterCooldown = await admitLoginAttempt({ normalizedEmail: 'other3@example.test', rawIp: ip, installationId: instId });
+    assert.equal(afterCooldown.allowed, true);
+  });
+
+  it('17. HMAC rotation continuity preserves unknown-email state, installation bindings, and challenge replay across key change', async () => {
+    const origKey = process.env.IDENTIFIER_RATE_LIMIT_KEY;
+    const origPrev = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+    const key1 = '1111111111111111111111111111111111111111111111111111111111111111';
+    const key2 = '2222222222222222222222222222222222222222222222222222222222222222';
+    try {
+      process.env.IDENTIFIER_RATE_LIMIT_KEY = key1;
+      delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+
+      const email = 'rotate-unknown@example.test';
+      const ip = '198.51.100.77';
+      for (let i = 1; i <= 4; i++) {
+        const adm = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+        assert.equal(adm.allowed, true);
+        await completeLoginReservation({ reservationId: adm.reservationId, normalizedEmail: email, outcome: 'failed_password', rawIp: ip });
+      }
+
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const { publicKey: roguePub } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const roguePem = roguePub.export({ type: 'spki', format: 'pem' }).toString();
+      const instId = 'inst-rotate-1';
+      const ch = await issueInstallationChallenge({ installationId: instId, publicKeyPem: pubPem, operation: 'login' });
+      assert.ok(ch);
+      const sig = crypto.createSign('SHA256').update(`login|${instId}|${ch.challenge}`).sign(privateKey, 'base64');
+      assert.equal(await verifyInstallationEcdsaProof({ challenge: ch.challenge, signatureBase64: sig, publicKeyPem: pubPem, installationId: instId, operation: 'login' }), true);
+
+      // Rotate HMAC key1 -> key2 (with key1 as previous)
+      process.env.IDENTIFIER_RATE_LIMIT_KEY = key2;
+      process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = key1;
+
+      // 5th failure on unknown email must trigger 30s cooldown (continuity of 4 prior attempts!)
+      const adm5 = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+      assert.equal(adm5.allowed, true);
+      const out5 = await completeLoginReservation({ reservationId: adm5.reservationId, normalizedEmail: email, outcome: 'failed_password', rawIp: ip });
+      assert.equal(out5.cooldownSeconds, 30);
+
+      // Rogue key for same installationId must STILL be rejected after rotation
+      assert.equal(await issueInstallationChallenge({ installationId: instId, publicKeyPem: roguePem, operation: 'login' }), null);
+
+      // Previously consumed challenge must STILL be rejected as replay after rotation
+      assert.equal(await verifyInstallationEcdsaProof({ challenge: ch.challenge, signatureBase64: sig, publicKeyPem: pubPem, installationId: instId, operation: 'login' }), false);
+    } finally {
+      if (origKey !== undefined) process.env.IDENTIFIER_RATE_LIMIT_KEY = origKey; else delete process.env.IDENTIFIER_RATE_LIMIT_KEY;
+      if (origPrev !== undefined) process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = origPrev; else delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+    }
+  });
+
+  it('18. CGNAT per-installation challenge quota & per-session refresh quota isolate unrelated users', async () => {
+    const sharedIp = '203.0.113.88';
+    for (let i = 0; i < 15; i++) {
+      const ok = await checkChallengeIssuanceAdmission({ installationId: 'noisy-inst', rawIp: sharedIp });
+      assert.equal(ok.allowed, true);
+    }
+    const noisyBlocked = await checkChallengeIssuanceAdmission({ installationId: 'noisy-inst', rawIp: sharedIp });
+    assert.equal(noisyBlocked.allowed, false);
+    assert.equal(noisyBlocked.statusCode, 429);
+
+    // Unrelated installation on same IP still succeeds
+    const cleanAllowed = await checkChallengeIssuanceAdmission({ installationId: 'clean-inst', rawIp: sharedIp });
+    assert.equal(cleanAllowed.allowed, true);
+
+    // Per-session refresh quota
+    for (let i = 0; i < 30; i++) {
+      assert.equal((await checkRefreshSessionLimit('sid-noisy')).allowed, true);
+    }
+    assert.equal((await checkRefreshSessionLimit('sid-noisy')).allowed, false);
+    assert.equal((await checkRefreshSessionLimit('sid-clean')).allowed, true);
   });
 });

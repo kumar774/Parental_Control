@@ -37,6 +37,8 @@ import {
   clearTerminalPasswordLockInTx,
   issueInstallationChallenge,
   verifyInstallationEcdsaProof,
+  checkChallengeIssuanceAdmission,
+  checkRefreshSessionLimit,
   logAuthSecurityEvent,
   normalizeIpForRateLimit,
 } from '../../services/login-security.service';
@@ -649,6 +651,22 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         message: 'Invalid challenge request',
       });
     }
+    const challengeAdmission = await checkChallengeIssuanceAdmission({
+      installationId: parsed.data.installationId,
+      rawIp: request.ip,
+    });
+    if (!challengeAdmission.allowed) {
+      if (challengeAdmission.retryAfterSeconds) {
+        reply.header('Retry-After', String(challengeAdmission.retryAfterSeconds));
+      }
+      return reply.status(challengeAdmission.statusCode ?? 429).send({
+        statusCode: challengeAdmission.statusCode ?? 429,
+        code: challengeAdmission.code,
+        error: challengeAdmission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
+        message: challengeAdmission.message,
+        retryAfterSeconds: challengeAdmission.retryAfterSeconds,
+      });
+    }
     const issued = await issueInstallationChallenge(parsed.data);
     if (!issued) {
       return reply.status(400).send({
@@ -750,6 +768,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             publicKeyPem: installationPublicKeyPem!,
             installationId: installationId!,
             operation: 'login',
+            rawIp: request.ip,
           }));
 
         if (!proofValid) {
@@ -1397,10 +1416,30 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       | { ok: true; accessToken: string; refreshToken: string; expiresIn: number }
       | { ok: false; status: number; code?: string; error: string; message: string };
 
-    const [candidate] = await db.select({ id: parentRefreshTokens.id, parentId: parentRefreshTokens.parentId })
-      .from(parentRefreshTokens).where(eq(parentRefreshTokens.tokenHash, tokenHash)).limit(1);
+    const [candidate] = await db
+      .select({
+        id: parentRefreshTokens.id,
+        parentId: parentRefreshTokens.parentId,
+        sessionFamilyId: parentRefreshTokens.sessionFamilyId,
+      })
+      .from(parentRefreshTokens)
+      .where(eq(parentRefreshTokens.tokenHash, tokenHash))
+      .limit(1);
     if (!candidate) {
       return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', code: 'INVALID_REFRESH_TOKEN', message: 'Invalid refresh token' });
+    }
+    if (candidate.sessionFamilyId) {
+      const sidLimit = await checkRefreshSessionLimit(candidate.sessionFamilyId);
+      if (!sidLimit.allowed) {
+        reply.header('Retry-After', String(sidLimit.retryAfterSeconds ?? 60));
+        return reply.status(429).send({
+          statusCode: 429,
+          code: 'SESSION_REFRESH_RATE_LIMITED',
+          error: 'Too Many Requests',
+          message: 'Too many refresh requests for this session. Please try again shortly.',
+          retryAfterSeconds: sidLimit.retryAfterSeconds ?? 60,
+        });
+      }
     }
 
     // Lock in parent -> token order. Account suspension uses the same order before revoking sessions.

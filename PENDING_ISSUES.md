@@ -9,3 +9,6 @@
 - PR #11 remains open and unmerged; no force push.
 - Play Integrity hardware attestation & full MFA/passkeys for Parent high-risk logins remain deployment-dependent enhancements (currently gated via ECDSA P-256 installation proof pinning & `429 CHALLENGE_REQUIRED`).
 - Legacy pre-`0026` Parent access tokens without a `sid` claim expire naturally within 15 minutes; all newly issued tokens carry `sid` and enforce immediate revocation.
+- Documented `0027` upgrade edge case: if a pre-`0027` database has multiple `parent_login_security_states` rows sharing the same non-null `parent_id` (from prior HMAC rotation), `0027`'s ungrouped `INSERT ... ON CONFLICT DO UPDATE` would fail without pre-deduplication (`0027` was not silently modified per applied-migration policy).
+- Documented privacy limitation: real-account permanent locks in `users` persist until authorized recovery, whereas unknown-email terminal-equivalent restrictions expire after 7 days (`NONEXISTENT_TERMINAL_RETENTION_MS`), creating residual long-term distinguishability.
+- Physical Vivo `I2220` interactive UI scenarios (screen was locked during the latest automated UI dump) beyond initial APK install/launch and live API checks remain pending interactive unlock on-device.
