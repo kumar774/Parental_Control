@@ -151,7 +151,31 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       || identity.rows[0].comment !== `codex-test-run:${runId}`) {
       throw new Error('Refusing to clean up a database whose owner or run marker does not match this test run.');
     }
-    await mainConn.pool.query(`DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`);
+    let dropped = false;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      try {
+        // Prefer plain DROP DATABASE on retry after 42501 so transient autovacuum/exiting backends can detach
+        const sqlDrop = attempt === 1
+          ? `DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`
+          : `DROP DATABASE ${quoteIdentifier(dbName)};`;
+        await mainConn.pool.query(sqlDrop);
+        dropped = true;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.code === '42501' || err?.code === '55006') {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!dropped) {
+      await mainConn.pool.query(`DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`).catch(() => {
+        throw lastErr;
+      });
+    }
     const idx = createdTestDbs.indexOf(dbName);
     if (idx !== -1) {
       createdTestDbs.splice(idx, 1);

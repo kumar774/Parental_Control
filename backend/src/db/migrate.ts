@@ -129,7 +129,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_lookup' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_parent' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_expires' },
-    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check', definitionIncludes: ['password_reset', 'email_verification'] },
+    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check', definitionIncludes: ['password_reset', 'email_verification'], retiredIn: '0028_add_password_reset_grant_type.sql' },
   ],
   '0008_system_smtp_settings.sql': [
     { type: 'table', name: 'system_smtp_settings' },
@@ -298,7 +298,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     {
       type: 'constraint',
       table: 'parent_verification_tokens',
-      name: 'parent_verification_tokens_type_check',
+      name: 'parent_verification_tokens_type_v2_check',
       definitionIncludes: ['password_reset', 'password_reset_grant', 'email_verification'],
     },
   ],

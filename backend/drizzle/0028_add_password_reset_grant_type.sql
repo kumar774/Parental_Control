@@ -6,5 +6,8 @@ ALTER TABLE parent_verification_tokens
   DROP CONSTRAINT IF EXISTS parent_verification_tokens_type_check;
 
 ALTER TABLE parent_verification_tokens
-  ADD CONSTRAINT parent_verification_tokens_type_check
+  DROP CONSTRAINT IF EXISTS parent_verification_tokens_type_v2_check;
+
+ALTER TABLE parent_verification_tokens
+  ADD CONSTRAINT parent_verification_tokens_type_v2_check
   CHECK (type IN ('password_reset', 'password_reset_grant', 'email_verification'));
