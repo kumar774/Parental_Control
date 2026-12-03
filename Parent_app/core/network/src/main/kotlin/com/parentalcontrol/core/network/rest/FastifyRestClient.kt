@@ -29,7 +29,8 @@ class RateLimitExceededException(
     val cooldownCategory: String? = null,
     val terminalLock: Boolean = false,
     val requiresChallenge: Boolean = false,
-    val remainingAttempts: Int? = null
+    val remainingAttempts: Int? = null,
+    val code: String? = null
 ) : Exception(message)
 
 /**
@@ -327,23 +328,56 @@ class FastifyRestClient(
                 ?: response.rateLimit?.retryAfterSeconds
                 ?: 60L
             val limit = json?.optInt("limit", -1)?.takeIf { it > 0 } ?: response.rateLimit?.limit
+            val retryAtMs = json?.optString("retryAt", "")?.takeIf { it.isNotBlank() }?.let {
+                try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+            }
+            val serverTimeMs = json?.optString("serverTime", "")?.takeIf { it.isNotBlank() }?.let {
+                try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+            }
+            val category = json?.optString("cooldownCategory", "")?.takeIf { it.isNotBlank() }
+            val code = json?.optString("code", "")?.takeIf { it.isNotBlank() }
             lastAuthRateLimit = RateLimitStatus(limit = limit ?: 3, remaining = 0, retryAfterSeconds = retryAfter)
-            return RateLimitExceededException(retryAfter, limit, msg)
+            return RateLimitExceededException(
+                retryAfterSeconds = retryAfter,
+                limit = limit,
+                message = msg,
+                retryAtEpochMs = retryAtMs,
+                serverTimeEpochMs = serverTimeMs,
+                cooldownCategory = category,
+                code = code
+            )
         }
         return Exception(msg)
     }
 
-    suspend fun requestPasswordReset(email: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun requestPasswordReset(email: String): Result<String> =
+        requestPasswordResetDetailed(email).map { it.message }
+
+    suspend fun requestPasswordResetDetailed(
+        email: String,
+        installationId: String? = null
+    ): Result<ForgotPasswordResultDto> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", email.trim().lowercase())
+                if (!installationId.isNullOrBlank()) {
+                    put("installationId", installationId)
+                }
             }.toString()
 
             val response = executePost("/api/v1/auth/forgot-password", jsonBody, null)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val msg = json.optString("message", "A 6-digit verification code has been dispatched to your email address.")
-                Result.success(msg)
+                val dto = ForgotPasswordResultDto(
+                    code = json.optString("code", "PASSWORD_RESET_REQUEST_ACCEPTED"),
+                    resendCooldownSeconds = json.optInt("resendCooldownSeconds", 60).coerceAtLeast(1),
+                    serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                    message = json.optString(
+                        "message",
+                        "If an eligible guardian account exists for this email address, a 6-digit verification code has been sent."
+                    )
+                )
+                Result.success(dto)
             } else {
                 Result.failure(buildHttpFailure(response, "Unable to request password reset (HTTP ${response.statusCode})"))
             }
@@ -352,7 +386,7 @@ class FastifyRestClient(
         }
     }
 
-    suspend fun verifyResetOtp(email: String, otpCode: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun verifyResetOtp(email: String, otpCode: String): Result<VerifyResetOtpResultDto> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", email.trim().lowercase())
@@ -362,8 +396,14 @@ class FastifyRestClient(
             val response = executePost("/api/v1/auth/verify-reset-otp", jsonBody, null)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val msg = json.optString("message", "Verification code confirmed.")
-                Result.success(msg)
+                val dto = VerifyResetOtpResultDto(
+                    verified = json.optBoolean("verified", true),
+                    resetToken = json.optString("resetToken", "").takeIf { it.isNotBlank() },
+                    resetTokenExpiresAt = json.optString("resetTokenExpiresAt", "").takeIf { it.isNotBlank() },
+                    serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                    message = json.optString("message", "Verification code confirmed.")
+                )
+                Result.success(dto)
             } else {
                 Result.failure(buildHttpFailure(response, "Verification code check failed (HTTP ${response.statusCode})"))
             }
@@ -372,11 +412,20 @@ class FastifyRestClient(
         }
     }
 
-    suspend fun resetPassword(email: String, otpCode: String, newPassword: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun resetPassword(
+        email: String,
+        otpCode: String,
+        newPassword: String,
+        resetToken: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", email.trim().lowercase())
-                put("otpCode", otpCode.trim())
+                if (!resetToken.isNullOrBlank()) {
+                    put("resetToken", resetToken.trim())
+                } else {
+                    put("otpCode", otpCode.trim())
+                }
                 put("newPassword", newPassword)
             }.toString()
 
@@ -386,12 +435,7 @@ class FastifyRestClient(
                 val msg = json.optString("message", "Your guardian account password has been reset successfully.")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Invalid or expired verification code")
-                } catch (_: Exception) {
-                    "Password reset failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Invalid or expired verification code"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))

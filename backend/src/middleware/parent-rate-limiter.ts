@@ -106,7 +106,7 @@ export function createParentRateLimiter(options: {
   maxRequests: number;
   cooldownSeconds?: number;
   prefix?: string;
-  keyMode?: 'ip_and_acct' | 'acct_preferred';
+  keyMode?: 'ip_and_acct' | 'acct_preferred' | 'ip_only';
 }) {
   const { windowSeconds, maxRequests, cooldownSeconds = windowSeconds, prefix = 'rl:parent', keyMode = 'ip_and_acct' } = options;
 
@@ -124,15 +124,19 @@ export function createParentRateLimiter(options: {
     const useAcctOnly = keyMode === 'acct_preferred' && Boolean(email);
     const rawKeys = useAcctOnly
       ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`]
-      : [
-          `${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`,
-          ...(email ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`] : []),
-        ];
+      : keyMode === 'ip_only'
+        ? [`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`]
+        : [
+            `${prefix}:ip:${hashRateLimitIdentifier('ip', ip, currentKey)}`,
+            ...(email ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`] : []),
+          ];
 
     const prevKey = getPreviousRateLimitHmacKey();
     if (prevKey && !prevKey.equals(currentKey)) {
       if (useAcctOnly) {
         rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, prevKey)}`);
+      } else if (keyMode === 'ip_only') {
+        rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
       } else {
         rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
         if (email) {
@@ -187,10 +191,14 @@ export function createParentRateLimiter(options: {
               return reply.status(429).send({
                 statusCode: 429,
                 error: 'Too Many Requests',
+                code: 'RATE_LIMIT_EXCEEDED',
+                cooldownCategory: key.includes(':acct:') ? 'account' : 'network',
                 limit: maxRequests,
                 used: maxRequests,
                 remaining: 0,
                 retryAfterSeconds: retryAfter,
+                retryAt: new Date(now + retryAfter * 1000).toISOString(),
+                serverTime: new Date(now).toISOString(),
                 message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
               });
             }
@@ -234,10 +242,14 @@ export function createParentRateLimiter(options: {
           return reply.status(429).send({
             statusCode: 429,
             error: 'Too Many Requests',
+            code: 'RATE_LIMIT_EXCEEDED',
+            cooldownCategory: key.includes(':acct:') ? 'account' : 'network',
             limit: maxRequests,
             used: maxRequests,
             remaining: 0,
             retryAfterSeconds: retryAfter,
+            retryAt: new Date(now + retryAfter * 1000).toISOString(),
+            serverTime: new Date(now).toISOString(),
             message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
           });
         }
@@ -259,10 +271,14 @@ export function createParentRateLimiter(options: {
           return reply.status(429).send({
             statusCode: 429,
             error: 'Too Many Requests',
+            code: 'RATE_LIMIT_EXCEEDED',
+            cooldownCategory: key.includes(':acct:') ? 'account' : 'network',
             limit: maxRequests,
             used: maxRequests,
             remaining: 0,
             retryAfterSeconds: retryAfter,
+            retryAt: new Date(now + retryAfter * 1000).toISOString(),
+            serverTime: new Date(now).toISOString(),
             message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
           });
         }
@@ -325,11 +341,19 @@ export const parentChallengeRateLimiter = createParentRateLimiter({
 });
 
 export const parentForgotRateLimiter = createParentRateLimiter({
-  windowSeconds: 300, // 5 minutes
-  maxRequests: 3,
-  cooldownSeconds: 600, // 10 minutes lockout
+  windowSeconds: 300, // 5 minutes emergency CGNAT-safe IP ceiling
+  maxRequests: Number(process.env.FORGOT_NET_EMERGENCY_MAX || 300),
+  cooldownSeconds: 60,
   prefix: 'rl:parent:forgot',
-  keyMode: 'acct_preferred',
+  keyMode: 'ip_only',
+});
+
+export const parentVerifyResetOtpRateLimiter = createParentRateLimiter({
+  windowSeconds: 300, // 5 minutes
+  maxRequests: 15,
+  cooldownSeconds: 300,
+  prefix: 'rl:parent:verify-reset-otp',
+  keyMode: 'ip_and_acct',
 });
 
 export const parentVerifyEmailRateLimiter = createParentRateLimiter({
@@ -350,10 +374,10 @@ export const parentResendVerificationRateLimiter = createParentRateLimiter({
 
 export const parentResetPasswordRateLimiter = createParentRateLimiter({
   windowSeconds: 300, // 5 minutes
-  maxRequests: 3,
-  cooldownSeconds: 600, // 10 minutes lockout
+  maxRequests: 5,
+  cooldownSeconds: 300, // 5 minutes lockout
   prefix: 'rl:parent:reset-password',
-  keyMode: 'acct_preferred',
+  keyMode: 'ip_and_acct',
 });
 
 export const FORBIDDEN_TEST_DATABASES = new Set([

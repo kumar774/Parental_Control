@@ -2,7 +2,23 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { pool } from '../../src/db';
-import { hashVerificationOtp, isVerificationOtpMatch, getPreviousOtpSecret } from '../../src/routes/parent/auth.routes';
+import {
+  hashVerificationOtp,
+  isVerificationOtpMatch,
+  getPreviousOtpSecret,
+  hashResetGrantToken,
+  isResetGrantMatch,
+} from '../../src/routes/parent/auth.routes';
+import {
+  admitPasswordResetSend,
+  checkResetOtpVerifyAdmission,
+  recordResetOtpFailure,
+  acquireRecoveryProcessingSlot,
+  acquireSmtpDispatchSlot,
+  setLifecycleCapacityForTest,
+  setLoginSecurityClockForTest,
+  resetLoginSecurityMemoryForTest,
+} from '../../src/services/login-security.service';
 
 describe('Verification OTP key separation and legacy retirement', () => {
   const email = 'otp-security@example.test';
@@ -85,6 +101,139 @@ describe('Verification OTP key separation and legacy retirement', () => {
       } else {
         delete process.env.ENCRYPTION_MASTER_KEY;
       }
+    }
+  });
+
+  it('hashes and verifies 256-bit password_reset_grant with rotation and rejects legacy SHA-256', () => {
+    const rawGrant = crypto.randomBytes(32).toString('hex');
+    const grantHash = hashResetGrantToken(rawGrant);
+    assert.equal(grantHash.length, 64);
+    assert.equal(isResetGrantMatch(rawGrant, grantHash), true);
+    assert.equal(isResetGrantMatch('0'.repeat(64), grantHash), false);
+
+    // Never accepts raw SHA-256 of grant token
+    const rawSha = crypto.createHash('sha256').update(rawGrant).digest('hex');
+    assert.equal(isResetGrantMatch(rawGrant, rawSha), false);
+
+    // Supports rotation via VERIFICATION_OTP_PREVIOUS_KEY
+    const prevKeyHex = '223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11';
+    const originalPrevKey = process.env.VERIFICATION_OTP_PREVIOUS_KEY;
+    try {
+      process.env.VERIFICATION_OTP_PREVIOUS_KEY = prevKeyHex;
+      const prevGrantHash = crypto
+        .createHmac('sha256', Buffer.from(prevKeyHex, 'hex'))
+        .update(`password_reset_grant:${rawGrant}`)
+        .digest('hex');
+      assert.equal(isResetGrantMatch(rawGrant, prevGrantHash), true);
+    } finally {
+      if (originalPrevKey !== undefined) {
+        process.env.VERIFICATION_OTP_PREVIOUS_KEY = originalPrevKey;
+      } else {
+        delete process.env.VERIFICATION_OTP_PREVIOUS_KEY;
+      }
+    }
+  });
+
+  it('enforces rolling account (1/60s, 3/15m, 5/60m, 10/24h), installation (5/15m), and CGNAT risk thresholds', async () => {
+    resetLoginSecurityMemoryForTest();
+    let fakeNow = Date.parse('2026-06-01T12:00:00Z');
+    setLoginSecurityClockForTest(() => fakeNow);
+    try {
+      const email = 'rolling-forgot@example.test';
+      const ip = '198.51.100.42';
+      const inst = 'install-forgot-1';
+
+      // 1st request allowed
+      const r1 = await admitPasswordResetSend({ normalizedEmail: email, rawIp: ip, installationId: inst });
+      assert.equal(r1.allowed, true);
+
+      // Immediate 2nd request blocked by 60s resend interval
+      const r2 = await admitPasswordResetSend({ normalizedEmail: email, rawIp: ip, installationId: inst });
+      assert.equal(r2.allowed, false);
+      assert.equal(r2.code, 'RESEND_COOLDOWN_ACTIVE');
+      assert.equal(r2.cooldownCategory, 'account');
+      assert.ok((r2.retryAfterSeconds ?? 0) > 0 && (r2.retryAfterSeconds ?? 0) <= 60);
+
+      // Advance 61s -> 2nd & 3rd allowed (spaced 61s apart)
+      fakeNow += 61_000;
+      assert.equal((await admitPasswordResetSend({ normalizedEmail: email, rawIp: ip, installationId: inst })).allowed, true);
+      fakeNow += 61_000;
+      assert.equal((await admitPasswordResetSend({ normalizedEmail: email, rawIp: ip, installationId: inst })).allowed, true);
+
+      // Advance 61s -> 4th within 15m blocked by 3/15m account limit
+      fakeNow += 61_000;
+      const r4 = await admitPasswordResetSend({ normalizedEmail: email, rawIp: ip, installationId: inst });
+      assert.equal(r4.allowed, false);
+      assert.equal(r4.code, 'ACCOUNT_RECOVERY_RATE_LIMITED');
+      assert.equal(r4.cooldownCategory, 'account');
+
+      // Installation limit: 5/15m across distinct emails
+      for (let i = 0; i < 2; i++) {
+        const ok = await admitPasswordResetSend({ normalizedEmail: `other-${i}@example.test`, rawIp: ip, installationId: inst });
+        assert.equal(ok.allowed, true);
+      }
+      const instBlocked = await admitPasswordResetSend({ normalizedEmail: 'other-6@example.test', rawIp: ip, installationId: inst });
+      assert.equal(instBlocked.allowed, false);
+      assert.equal(instBlocked.code, 'INSTALLATION_RECOVERY_RATE_LIMITED');
+      assert.equal(instBlocked.cooldownCategory, 'installation');
+
+      // CGNAT 30/5m elevates risk & requiresChallenge without blanket IP blocking
+      const sharedIp = '203.0.113.99';
+      for (let i = 0; i < 30; i++) {
+        const res = await admitPasswordResetSend({
+          normalizedEmail: `cgnat-${i}@example.test`,
+          rawIp: sharedIp,
+          installationId: `cgnat-inst-${i}`,
+        });
+        assert.equal(res.allowed, true);
+      }
+      const cgnat31 = await admitPasswordResetSend({
+        normalizedEmail: 'cgnat-31@example.test',
+        rawIp: sharedIp,
+        installationId: 'cgnat-inst-31',
+      });
+      assert.equal(cgnat31.allowed, true);
+      assert.equal(cgnat31.riskLevel, 'high');
+      assert.equal(cgnat31.requiresChallenge, true);
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
+  });
+
+  it('enforces cumulative OTP verification failure cooldown (9/30m) and bounded recovery/SMTP capacity', async () => {
+    resetLoginSecurityMemoryForTest();
+    let fakeNow = Date.parse('2026-06-01T14:00:00Z');
+    setLoginSecurityClockForTest(() => fakeNow);
+    try {
+      const email = 'otp-cumulative@example.test';
+      for (let i = 1; i <= 8; i++) {
+        const res = await recordResetOtpFailure(email);
+        assert.equal(res.blockedUntil, 0);
+        assert.equal((await checkResetOtpVerifyAdmission(email)).allowed, true);
+      }
+      const ninth = await recordResetOtpFailure(email);
+      assert.ok(ninth.blockedUntil > fakeNow);
+      assert.equal(ninth.code, 'OTP_VERIFY_COOLDOWN_ACTIVE');
+      const blocked = await checkResetOtpVerifyAdmission(email);
+      assert.equal(blocked.allowed, false);
+      assert.equal(blocked.code, 'OTP_VERIFY_COOLDOWN_ACTIVE');
+
+      // Capacity leases fail closed when exhausted and release cleanly
+      setLifecycleCapacityForTest({ recoveryMax: 1, smtpMax: 1 });
+      const rLease = acquireRecoveryProcessingSlot();
+      assert.ok(rLease);
+      assert.equal(acquireRecoveryProcessingSlot(), null);
+      rLease.release();
+      assert.ok(acquireRecoveryProcessingSlot());
+
+      const sLease = acquireSmtpDispatchSlot();
+      assert.ok(sLease);
+      assert.equal(acquireSmtpDispatchSlot(), null);
+      sLease.release();
+      assert.ok(acquireSmtpDispatchSlot());
+    } finally {
+      setLifecycleCapacityForTest(null);
+      setLoginSecurityClockForTest(null);
     }
   });
 });

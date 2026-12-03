@@ -294,6 +294,14 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_count_nonneg_check' },
     { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_reservation_owner_check' },
   ],
+  '0028_add_password_reset_grant_type.sql': [
+    {
+      type: 'constraint',
+      table: 'parent_verification_tokens',
+      name: 'parent_verification_tokens_type_check',
+      definitionIncludes: ['password_reset', 'password_reset_grant', 'email_verification'],
+    },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {

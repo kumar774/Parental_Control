@@ -11,4 +11,4 @@
 - Legacy pre-`0026` Parent access tokens without a `sid` claim expire naturally within 15 minutes; all newly issued tokens carry `sid` and enforce immediate revocation.
 - Documented privacy limitation: real-account permanent locks in `users` persist until authorized recovery, whereas unknown-email terminal-equivalent restrictions expire after 7 days (`NONEXISTENT_TERMINAL_RETENTION_MS`), creating residual long-term distinguishability.
 - Process-local capacity limits (`LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX = 128`, `CHALLENGE_GLOBAL_INFLIGHT_MAX = 200`) are per-backend-instance controls; deployment-wide distributed throttling and TLS/WAF/Play Integrity remain external production infrastructure items.
-- Physical Vivo `I2220` (`100.80.27.76:5555`) interactive UI scenarios (1–17) remain pending device unlock/reconnection (`adb.exe: device offline` / screen locked during latest run).
+- Physical Vivo `I2220` (`100.80.27.76:5555`) interactive UI scenarios (1–17 and Forgot Password end-to-end device checks) remain pending device reconnection/unlock (`adb.exe devices` returned no attached devices during latest run).

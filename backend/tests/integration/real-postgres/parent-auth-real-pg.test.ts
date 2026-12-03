@@ -2016,4 +2016,268 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       }),
     );
   });
+
+  it('29. Real PG Forgot Password returns identical generic 200 for registered, unregistered, and suspended emails without fake DB rows', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { parentVerificationTokens } = await import('../../../src/db/schema/parental-control');
+    const sentEmails: string[] = [];
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(to) {
+        sentEmails.push(to);
+        return { delivered: true };
+      },
+    });
+    try {
+      const ts = Date.now();
+      const activeEmail = `fp-active-${ts}@example.test`;
+      const suspEmail = `fp-susp-${ts}@example.test`;
+      const unregEmail = `fp-unreg-${ts}@example.test`;
+
+      const regActive = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email: activeEmail, fullName: 'FP Active', password: validPassword },
+      });
+      assert.equal(regActive.statusCode, 201);
+
+      const regSusp = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email: suspEmail, fullName: 'FP Suspended', password: validPassword },
+      });
+      assert.equal(regSusp.statusCode, 201);
+      await db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.email, suspEmail));
+      sentEmails.length = 0;
+
+      const rActive = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: activeEmail },
+      });
+      const rUnreg = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: unregEmail },
+      });
+      const rSusp = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: suspEmail },
+      });
+
+      assert.equal(rActive.statusCode, 200);
+      assert.equal(rUnreg.statusCode, 200);
+      assert.equal(rSusp.statusCode, 200);
+      assert.equal(rActive.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+      assert.equal(rUnreg.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+      assert.equal(rSusp.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+      assert.equal(rActive.json().message, rUnreg.json().message);
+      assert.equal(rActive.json().message, rSusp.json().message);
+
+      // Only activeEmail received a password_reset email and a password_reset token row
+      assert.deepEqual(sentEmails, [activeEmail]);
+      const unregTokens = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(
+          and(
+            eq(parentVerificationTokens.email, unregEmail),
+            eq(parentVerificationTokens.type, 'password_reset'),
+          ),
+        );
+      const suspTokens = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(
+          and(
+            eq(parentVerificationTokens.email, suspEmail),
+            eq(parentVerificationTokens.type, 'password_reset'),
+          ),
+        );
+      assert.equal(unregTokens.length, 0);
+      assert.equal(suspTokens.length, 0);
+    } finally {
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('30. Real PG 100-request concurrent same-email Forgot Password serializes to 1 OTP and 99 rate-limited 429s', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getActiveLifecycleCountsForTest } = await import('../../../src/services/login-security.service');
+    const { parentVerificationTokens } = await import('../../../src/db/schema/parental-control');
+
+    const testEmail = `fp-100-conc-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: testEmail, fullName: 'FP Concurrent', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+
+    let dispatchCount = 0;
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail() {
+        dispatchCount += 1;
+        return { delivered: true };
+      },
+    });
+    try {
+      const responses = await Promise.all(
+        Array.from({ length: 100 }, () =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/forgot-password',
+            payload: { email: testEmail },
+          }),
+        ),
+      );
+      const c200 = responses.filter((r) => r.statusCode === 200).length;
+      const c429 = responses.filter((r) => r.statusCode === 429).length;
+      const c503 = responses.filter((r) => r.statusCode === 503).length;
+      const c5xx = responses.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
+
+      assert.equal(c5xx, 0);
+      assert.equal(c200, 1, 'Advisory lock must allow exactly 1 OTP generation across 100 concurrent sends');
+      assert.equal(c429 + c503, 99, 'Remaining 99 concurrent sends must be rejected with 429 or bounded 503');
+      assert.ok(c429 > 0, 'At least some concurrent sends must be rejected with 429');
+      assert.equal(dispatchCount, 1);
+      assert.equal(getActiveLifecycleCountsForTest().recovery, 0);
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+
+      const tokens = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(
+          and(
+            eq(parentVerificationTokens.email, testEmail),
+            eq(parentVerificationTokens.type, 'password_reset'),
+          ),
+        );
+      assert.equal(tokens.length, 1);
+    } finally {
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('31. Real PG Forgot Password -> Verify OTP -> Single-Use Grant -> Concurrent Reset -> Session Revocation -> Terminal Lock Clear', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getArgon2ConcurrencyStats } = await import('../../../src/utils/crypto-vault');
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+
+    const testEmail = `fp-full-flow-${Date.now()}@example.test`;
+    const newPassword = 'NewHardened!Password2026';
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: testEmail, fullName: 'FP Full Flow', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+    const { user } = regRes.json();
+    await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, user.id));
+
+    // Create an active session and a terminal password lock
+    const loginRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: testEmail, password: validPassword },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const oldRefreshToken = loginRes.json().refreshToken;
+
+    await db
+      .update(parentUsers)
+      .set({ passwordLoginLockedAt: new Date(), passwordLoginLockReason: 'Test terminal lock' })
+      .where(eq(parentUsers.id, user.id));
+
+    let capturedOtp = '';
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(_to, _sub, _body, otp) {
+        capturedOtp = otp;
+        return { delivered: true };
+      },
+    });
+    try {
+      const forgotRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: testEmail },
+      });
+      assert.equal(forgotRes.statusCode, 200);
+      assert.match(capturedOtp, /^[0-9]{6}$/);
+
+      // Concurrent verify-reset-otp: exactly 1 succeeds and returns resetToken
+      const verifyResponses = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/verify-reset-otp',
+            payload: { email: testEmail, otpCode: capturedOtp },
+          }),
+        ),
+      );
+      const v200 = verifyResponses.filter((r) => r.statusCode === 200);
+      assert.equal(v200.length, 1, 'Concurrent verify-reset-otp must allow only 1 single-use OTP consumption');
+      const resetToken = v200[0]!.json().resetToken;
+      assert.match(resetToken, /^[0-9a-f]{64}$/);
+
+      // Invalid grant must fail with 401 without queuing Argon2id work
+      const statsBefore = getArgon2ConcurrencyStats();
+      const badReset = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        payload: { email: testEmail, resetToken: 'a'.repeat(64), newPassword },
+      });
+      assert.equal(badReset.statusCode, 401);
+      assert.equal(getArgon2ConcurrencyStats().active, statsBefore.active);
+
+      // Concurrent reset-password with same resetToken: at most 1 succeeds (keep total /reset-password <= 5/5m IP limit)
+      const resetResponses = await Promise.all(
+        Array.from({ length: 3 }, () =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/reset-password',
+            payload: { email: testEmail, resetToken, newPassword },
+          }),
+        ),
+      );
+      const r200 = resetResponses.filter((r) => r.statusCode === 200);
+      assert.equal(r200.length, 1, 'Concurrent reset-password must consume password_reset_grant atomically once');
+
+      // Reusing consumed resetToken returns 401
+      const replayReset = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        payload: { email: testEmail, resetToken, newPassword: 'Another!Password2026' },
+      });
+      assert.equal(replayReset.statusCode, 401);
+
+      // Old refresh token is revoked
+      const refreshAfter = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        payload: { refreshToken: oldRefreshToken },
+      });
+      assert.equal(refreshAfter.statusCode, 401);
+
+      // Terminal password lock is cleared and new password logs in
+      const loginNew = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: testEmail, password: newPassword },
+      });
+      assert.equal(loginNew.statusCode, 200);
+    } finally {
+      setLoginSecurityClockForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
 });

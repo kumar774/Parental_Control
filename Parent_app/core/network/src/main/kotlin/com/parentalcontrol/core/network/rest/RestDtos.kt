@@ -453,3 +453,18 @@ data class OnboardingDto(
     val pendingStatus: String? = null,
     val pendingDeviceModel: String? = null
 )
+
+data class ForgotPasswordResultDto(
+    val code: String = "PASSWORD_RESET_REQUEST_ACCEPTED",
+    val resendCooldownSeconds: Int = 60,
+    val serverTime: String? = null,
+    val message: String
+)
+
+data class VerifyResetOtpResultDto(
+    val verified: Boolean = true,
+    val resetToken: String? = null,
+    val resetTokenExpiresAt: String? = null,
+    val serverTime: String? = null,
+    val message: String
+)

@@ -253,7 +253,7 @@ export const parentVerificationTokens = pgTable(
     index('idx_parent_verification_tokens_lookup').on(table.email, table.type, table.isUsed),
     index('idx_parent_verification_tokens_parent').on(table.parentId),
     index('idx_parent_verification_tokens_expires').on(table.expiresAt),
-    check('parent_verification_tokens_type_check', sql`${table.type} IN ('password_reset', 'email_verification')`),
+    check('parent_verification_tokens_type_check', sql`${table.type} IN ('password_reset', 'password_reset_grant', 'email_verification')`),
   ]
 );
 

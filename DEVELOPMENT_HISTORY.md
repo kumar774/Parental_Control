@@ -1,5 +1,13 @@
 # Development History
 
+## 2026-12-03 — Complete Parent Forgot Password Security Hardening (`0028_add_password_reset_grant_type.sql`)
+
+- **Schema & Storage Reuse**: Added minimal migration `0028_add_password_reset_grant_type.sql` extending `parent_verification_tokens_type_check` to allow `'password_reset_grant'`, and updated `parental-control.ts`, `migrate.ts`, `ci.yml`, and `migration-runner.test.ts` (29 migrations total) with zero new tables or columns.
+- **Backend Hardening (`auth.routes.ts`, `login-security.service.ts`, `parent-rate-limiter.ts`, `crypto-vault.ts`, `auth-maintenance.service.ts`)**:
+  - Removed account enumeration & dummy Argon2id hashing on `POST /forgot-password`; added advisory-locked `admitPasswordResetSend` (`1/60s`, `3/15m`, `5/60m`, `10/24h` account; `5/15m`, `20/24h` installation; `30/5m`, `100/1h` CGNAT risk elevation + `FORGOT_NET_EMERGENCY_MAX=300`), distinct 6-digit OTP generation, and generation-scoped bounded SMTP dispatch (`acquireSmtpDispatchSlot()`, `12s` timeout).
+  - Separated `parentVerifyResetOtpRateLimiter` & `parentResetPasswordRateLimiter`; added cumulative OTP failure tracking (`checkResetOtpVerifyAdmission` / `recordResetOtpFailure` `9/30m` & `20/24h`); issued single-use 256-bit `password_reset_grant` on `/verify-reset-otp`; pre-validated grant BEFORE `hashPasswordBounded()` on `/reset-password` with atomic consumption, refresh session revocation, terminal lock clear, and pending token invalidation.
+- **Parent App & Verification**: Updated `RestDtos.kt`, `FastifyRestClient.kt`, `AuthViewModel.kt`, and `ForgotPasswordScreen.kt` for in-memory `resetToken` exchange and monotonic countdowns (`SystemClock.elapsedRealtime()`); verified via `verification-otp-security.test.ts` (8/8), `parent-auth-e2e-mailpit.test.ts` (14/14), and `parent-auth-real-pg.test.ts` (32/32).
+
 ## 2026-12-03 — Parent Login Security Completion (Binding Race, Lifecycle Leases, CGNAT & 0027 Upgrade)
 
 - **Concurrent Installation Binding & Rollback**: Added authoritative `FOR UPDATE` canonical row verification in `verifyInstallationEcdsaProof()` and `RollbackProofError` transaction rollback on any conflicting binding or replay rejection; `recordConfirmedFailureMetrics()` now runs on the `tx` executor inside `completeLoginReservation()`.

@@ -372,6 +372,7 @@ fun ForgotPasswordScreen(
                             value = email,
                             onValueChange = {
                                 email = it
+                                viewModel.handleIntent(AuthUiIntent.EmailInputChanged(it))
                                 if (localErrorMessage != null) localErrorMessage = null
                                 if (uiState.errorMessage != null) viewModel.handleIntent(AuthUiIntent.ClearError)
                             },

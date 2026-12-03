@@ -74,6 +74,10 @@ async function withArgon2Permit<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+export async function hashPasswordBounded(password: string): Promise<string> {
+  return withArgon2Permit(() => hashPassword(password));
+}
+
 export async function verifyPasswordBounded(hash: string, plain: string): Promise<boolean> {
   return withArgon2Permit(() => verifyPassword(hash, plain));
 }
