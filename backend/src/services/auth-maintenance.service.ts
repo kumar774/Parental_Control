@@ -395,12 +395,12 @@ export async function pruneExpiredRateLimits(
            LIMIT $2
            FOR UPDATE SKIP LOCKED
          )
-         DELETE FROM parent_rate_limits p
+         DELETE FROM parent_rate_limits
          USING batch
-         WHERE p."key" = batch."key"
-           AND p.expires_at < $1
-           AND p.expires_at <= $3
-         RETURNING p."key";`,
+         WHERE parent_rate_limits."key" = batch."key"
+           AND expires_at < $1
+           AND expires_at <= $3
+         RETURNING parent_rate_limits."key";`,
     buildValues: (batchSize) => [cutoff, batchSize, now],
     options,
   });
