@@ -387,8 +387,7 @@ export async function pruneExpiredRateLimits(
   const cutoff = now - safeOlderThan;
   return runBoundedPruneBatches({
     table: 'parent_rate_limits',
-    sql: `DELETE FROM parent_rate_limits
-         WHERE "key" IN (
+    sql: `WITH batch AS MATERIALIZED (
            SELECT "key" FROM parent_rate_limits
            WHERE expires_at < $1
              AND expires_at <= $3
@@ -396,9 +395,12 @@ export async function pruneExpiredRateLimits(
            LIMIT $2
            FOR UPDATE SKIP LOCKED
          )
-         AND expires_at < $1
-         AND expires_at <= $3
-         RETURNING "key";`,
+         DELETE FROM parent_rate_limits p
+         USING batch
+         WHERE p."key" = batch."key"
+           AND p.expires_at < $1
+           AND p.expires_at <= $3
+         RETURNING p."key";`,
     buildValues: (batchSize) => [cutoff, batchSize, now],
     options,
   });
