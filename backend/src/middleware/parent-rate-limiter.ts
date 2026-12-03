@@ -312,14 +312,14 @@ export const parentGoogleCompleteRateLimiter = createParentRateLimiter({
 
 export const parentRefreshRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 120,
+  maxRequests: Number(process.env.REFRESH_NET_EMERGENCY_MAX || 1200),
   cooldownSeconds: 60,
   prefix: 'rl:parent:refresh',
 });
 
 export const parentChallengeRateLimiter = createParentRateLimiter({
   windowSeconds: 60,
-  maxRequests: 60,
+  maxRequests: Number(process.env.CHALLENGE_NET_EMERGENCY_MAX || 600),
   cooldownSeconds: 60,
   prefix: 'rl:parent:challenge',
 });

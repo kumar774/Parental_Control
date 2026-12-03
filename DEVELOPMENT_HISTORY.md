@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-03 — Parent Login Security Completion (Binding Race, Lifecycle Leases, CGNAT & 0027 Upgrade)
+
+- **Concurrent Installation Binding & Rollback**: Added authoritative `FOR UPDATE` canonical row verification in `verifyInstallationEcdsaProof()` and `RollbackProofError` transaction rollback on any conflicting binding or replay rejection; `recordConfirmedFailureMetrics()` now runs on the `tx` executor inside `completeLoginReservation()`.
+- **Full-Lifecycle Capacity & CGNAT Limits**: Refactored `activeLoginAdmissions` (`128`/instance) and `activeChallengeOps` (`200`/instance) into idempotent route-level leases (`acquireLoginProcessingSlot()`, `acquireChallengeProcessingSlot()`); updated `parentChallengeRateLimiter` (`600/60s` emergency network ceiling) and `parentRefreshRateLimiter` (`1200/60s` emergency network ceiling) with per-installation `/challenge` (`15/60s`), per-session `/refresh` (`30/60s`), and invalid-refresh (`60/60s` network) limits; added `InstallationCapacityExceededError` (`503`).
+- **0027 Historical Upgrade & Verification**: Added pre-`0027` duplicate `parent_id` deduplication in `migrate.ts` (preserving `MAX` counts/cooldowns and durable locks) and verified via `migration-runner.test.ts` Test 9, `parent-login-security-hardening.test.ts` Test 19, and `parent-auth-real-pg.test.ts` Tests 26–28 (including 100-request HTTP concurrency).
+
 ## 2026-12-03 — Parent Login Security Final Targeted Corrections
 
 - **Installation Retention & Exact Cooldowns**: Added 365-day rolling inactivity `expires_at` on `installation_binding` (bounded renewal when `< 300d` remain, never on invalid signatures), bounded new-binding creation (`30/hr` per network), `installation_binding` cleanup in `pruneExpiredRateLimits()`, and exact 300s/1800s `blocked_until` enforcement in `recordInstallationFailure()` / `readInstallationBlock()`.

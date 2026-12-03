@@ -22,20 +22,33 @@ export const PROGRESSIVE_COOLDOWN_SECONDS: Record<number, number> = {
 export const TERMINAL_LOCK_THRESHOLD = 11;
 export const FAILURE_DECAY_MS = 24 * 60 * 60 * 1000; // 24 hours for non-terminal counts (<11)
 export const NONEXISTENT_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max for nonexistent emails
+function parseBoundedPositiveInt(raw: string | undefined, fallback: number, min = 1, max = 10_000): number {
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    return fallback;
+  }
+  return n;
+}
+
 export const RESERVATION_TTL_MS = 30 * 1000; // 30s bounded in-flight reservation TTL
 export const INSTALLATION_BINDING_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365d inactivity expiry
 export const INSTALLATION_BINDING_RENEWAL_THRESHOLD_MS = 300 * 24 * 60 * 60 * 1000; // renew when <300d remain
-export const INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR = Number(
-  process.env.INSTALL_BINDING_HOURLY_LIMIT || 30,
+export const INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR = parseBoundedPositiveInt(
+  process.env.INSTALL_BINDING_HOURLY_LIMIT,
+  30,
 );
-export const CHALLENGE_ISSUANCE_PER_INST_PER_MIN = Number(
-  process.env.CHALLENGE_PER_INST_PER_MIN || 15,
+export const CHALLENGE_ISSUANCE_PER_INST_PER_MIN = parseBoundedPositiveInt(
+  process.env.CHALLENGE_PER_INST_PER_MIN,
+  15,
 );
-export const CHALLENGE_GLOBAL_INFLIGHT_MAX = Number(
-  process.env.CHALLENGE_GLOBAL_INFLIGHT_MAX || 200,
+export const CHALLENGE_GLOBAL_INFLIGHT_MAX = parseBoundedPositiveInt(
+  process.env.CHALLENGE_GLOBAL_INFLIGHT_MAX,
+  200,
 );
-export const LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX = Number(
-  process.env.LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX || 128,
+export const LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX = parseBoundedPositiveInt(
+  process.env.LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX,
+  128,
 );
 
 export const INSTALLATION_POLICY = {
@@ -284,6 +297,66 @@ const memInstPinStore = new Map<string, MemInstPin>();
 let forceInMemoryForTest = false;
 let activeLoginAdmissions = 0;
 let activeChallengeOps = 0;
+let testLoginInflightMax: number | null = null;
+let testChallengeInflightMax: number | null = null;
+
+export interface ProcessingSlotLease {
+  release: () => void;
+}
+
+export function setLifecycleCapacityForTest(
+  opts: { loginMax?: number; challengeMax?: number } | null,
+): void {
+  testLoginInflightMax = opts?.loginMax ?? null;
+  testChallengeInflightMax = opts?.challengeMax ?? null;
+  if (opts === null) {
+    activeLoginAdmissions = 0;
+    activeChallengeOps = 0;
+  }
+}
+
+export function getActiveLifecycleCountsForTest(): { login: number; challenge: number } {
+  return { login: activeLoginAdmissions, challenge: activeChallengeOps };
+}
+
+export function acquireLoginProcessingSlot(): ProcessingSlotLease | null {
+  const max = testLoginInflightMax ?? LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX;
+  if (activeLoginAdmissions >= max) return null;
+  activeLoginAdmissions += 1;
+  let released = false;
+  return {
+    release: () => {
+      if (!released) {
+        released = true;
+        activeLoginAdmissions = Math.max(0, activeLoginAdmissions - 1);
+      }
+    },
+  };
+}
+
+export function acquireChallengeProcessingSlot(): ProcessingSlotLease | null {
+  const max = testChallengeInflightMax ?? CHALLENGE_GLOBAL_INFLIGHT_MAX;
+  if (activeChallengeOps >= max) return null;
+  activeChallengeOps += 1;
+  let released = false;
+  return {
+    release: () => {
+      if (!released) {
+        released = true;
+        activeChallengeOps = Math.max(0, activeChallengeOps - 1);
+      }
+    },
+  };
+}
+
+export class InstallationCapacityExceededError extends Error {
+  readonly retryAfterSeconds: number;
+  constructor(retryAfterSeconds = 60) {
+    super('Installation binding creation capacity temporarily exceeded');
+    this.name = 'InstallationCapacityExceededError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
 
 export function resetLoginSecurityMemoryForTest(): void {
   forceInMemoryForTest = true;
@@ -341,10 +414,11 @@ async function incrementWindowCounter(
   key: string,
   windowMs: number,
   now: number,
+  executor: { execute: typeof db.execute } = db,
 ): Promise<{ count: number; expiresAt: number }> {
   const nextExpires = now + windowMs;
   if (hasUsableDb()) {
-    const res = await db.execute<{ count: number; expires_at: string | number }>(sql`
+    const res = await executor.execute<{ count: number; expires_at: string | number }>(sql`
       INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at")
       VALUES (${key}, 1, ${now}, ${nextExpires})
       ON CONFLICT ("key") DO UPDATE
@@ -400,11 +474,12 @@ async function recordInstallationFailure(
   threshold: number,
   restrictionSec: number,
   now: number,
+  executor: { execute: typeof db.execute } = db,
 ): Promise<{ count: number; blockedUntil: number }> {
   const windowEnd = now + windowMs;
   const restrictUntil = now + restrictionSec * 1000;
   if (hasUsableDb()) {
-    const res = await db.execute<{ count: number; blocked_until: string | number }>(sql`
+    const res = await executor.execute<{ count: number; blocked_until: string | number }>(sql`
       INSERT INTO parent_rate_limits (
         "key", "count", "window_started_at", "expires_at", "blocked_until", "record_type"
       )
@@ -516,42 +591,34 @@ export async function checkChallengeIssuanceAdmission(params: {
   installationId: string;
   rawIp: string;
 }): Promise<{ allowed: boolean; statusCode?: 429 | 503; retryAfterSeconds?: number; code?: string; message?: string }> {
-  if (activeChallengeOps >= CHALLENGE_GLOBAL_INFLIGHT_MAX) {
+  const now = getSecurityNowMs();
+  const instKey = `rl:chal:inst:${hashRateLimitIdentifier('login_inst', params.installationId)}`;
+  const counter = await incrementWindowCounter(instKey, 60 * 1000, now);
+  if (counter.count > CHALLENGE_ISSUANCE_PER_INST_PER_MIN) {
+    const retryAfter = Math.max(1, Math.ceil((counter.expiresAt - now) / 1000));
     return {
       allowed: false,
-      statusCode: 503,
-      retryAfterSeconds: 5,
-      code: 'AUTH_SERVICE_BUSY',
-      message: 'Security challenge service is temporarily busy. Please try again shortly.',
+      statusCode: 429,
+      retryAfterSeconds: retryAfter,
+      code: 'INSTALLATION_CHALLENGE_RATE_LIMITED',
+      message: `Too many challenge requests from this installation. Please try again in ${retryAfter}s.`,
     };
   }
-  activeChallengeOps += 1;
-  try {
-    const now = getSecurityNowMs();
-    const instKey = `rl:chal:inst:${hashRateLimitIdentifier('login_inst', params.installationId)}`;
-    const counter = await incrementWindowCounter(instKey, 60 * 1000, now);
-    if (counter.count > CHALLENGE_ISSUANCE_PER_INST_PER_MIN) {
-      const retryAfter = Math.max(1, Math.ceil((counter.expiresAt - now) / 1000));
-      return {
-        allowed: false,
-        statusCode: 429,
-        retryAfterSeconds: retryAfter,
-        code: 'INSTALLATION_CHALLENGE_RATE_LIMITED',
-        message: `Too many challenge requests from this installation. Please try again in ${retryAfter}s.`,
-      };
-    }
-    return { allowed: true };
-  } finally {
-    activeChallengeOps = Math.max(0, activeChallengeOps - 1);
-  }
+  return { allowed: true };
 }
 
-async function trackDistinctAccount(bucketKey: string, acctTag: string, windowMs: number, now: number): Promise<number> {
+async function trackDistinctAccount(
+  bucketKey: string,
+  acctTag: string,
+  windowMs: number,
+  now: number,
+  executor: { execute: typeof db.execute } = db,
+): Promise<number> {
   const memberKey = `${bucketKey}:${acctTag}`;
-  await incrementWindowCounter(memberKey, windowMs, now);
+  await incrementWindowCounter(memberKey, windowMs, now, executor);
   if (hasUsableDb()) {
     const prefix = `${bucketKey}:%`;
-    const res = await db.execute<{ cnt: number }>(sql`
+    const res = await executor.execute<{ cnt: number }>(sql`
       SELECT count(*)::int AS cnt FROM parent_rate_limits
       WHERE "key" LIKE ${prefix} AND expires_at > ${now};
     `);
@@ -600,18 +667,6 @@ export async function admitLoginAttempt(params: {
 }): Promise<LoginAdmissionResult> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
-
-  if (activeLoginAdmissions >= LOGIN_ADMISSION_GLOBAL_INFLIGHT_MAX) {
-    return {
-      allowed: false,
-      statusCode: 503,
-      code: 'AUTH_SERVICE_BUSY',
-      message: 'Authentication service is temporarily busy. Please try again shortly.',
-      serverTime,
-      riskLevel: 'high',
-    };
-  }
-  activeLoginAdmissions += 1;
 
   const acctKeys = getAccountKeys(params.normalizedEmail);
   const primaryKey = acctKeys[0]!;
@@ -996,8 +1051,6 @@ export async function admitLoginAttempt(params: {
       serverTime,
       riskLevel: 'high',
     };
-  } finally {
-    activeLoginAdmissions = Math.max(0, activeLoginAdmissions - 1);
   }
 }
 
@@ -1010,10 +1063,11 @@ async function recordConfirmedFailureMetrics(
   emailLogHash: string,
   instHash: string | undefined,
   now: number,
+  executor: { execute: typeof db.execute } = db,
 ): Promise<void> {
-  await incrementWindowCounter(`rl:login:net1m:${ipHash}`, 60 * 1000, now);
-  await incrementWindowCounter(`rl:login:net5m:${ipHash}`, 5 * 60 * 1000, now);
-  await trackDistinctAccount(`rl:login:net_accts:${ipHash}`, emailLogHash, 5 * 60 * 1000, now);
+  await incrementWindowCounter(`rl:login:net1m:${ipHash}`, 60 * 1000, now, executor);
+  await incrementWindowCounter(`rl:login:net5m:${ipHash}`, 5 * 60 * 1000, now, executor);
+  await trackDistinctAccount(`rl:login:net_accts:${ipHash}`, emailLogHash, 5 * 60 * 1000, now, executor);
   if (instHash) {
     await recordInstallationFailure(
       `rl:login:inst5m:${instHash}`,
@@ -1021,6 +1075,7 @@ async function recordConfirmedFailureMetrics(
       INSTALLATION_POLICY.cooldownAttempts,
       INSTALLATION_POLICY.cooldownDurationSec,
       now,
+      executor,
     );
     await recordInstallationFailure(
       `rl:login:inst1h:${instHash}`,
@@ -1028,8 +1083,9 @@ async function recordConfirmedFailureMetrics(
       INSTALLATION_POLICY.hourlyMaxAttempts,
       INSTALLATION_POLICY.hourlyRestrictionSec,
       now,
+      executor,
     );
-    await trackDistinctAccount(`rl:login:inst_accts:${instHash}`, emailLogHash, 5 * 60 * 1000, now);
+    await trackDistinctAccount(`rl:login:inst_accts:${instHash}`, emailLogHash, 5 * 60 * 1000, now, executor);
   }
 }
 
@@ -1367,7 +1423,7 @@ export async function completeLoginReservation(params: {
           .where(sql`LOWER(${parentUsers.email}) = ${params.normalizedEmail}`);
       }
 
-      await recordConfirmedFailureMetrics(ipHash, emailLogHash, instHash, now);
+      await recordConfirmedFailureMetrics(ipHash, emailLogHash, instHash, now, tx);
 
       logAuthSecurityEvent({
         event: terminalLock ? 'terminal_password_lock' : 'login_failed',
@@ -1755,6 +1811,12 @@ export async function issueInstallationChallenge(params: {
   return { challenge: `${payloadB64}.${sig}`, expiresAt: new Date(expiresAtMs).toISOString() };
 }
 
+class RollbackProofError extends Error {
+  constructor() {
+    super('Proof rejected; rollback transaction');
+  }
+}
+
 export async function verifyInstallationEcdsaProof(params: {
   challenge: string;
   signatureBase64: string;
@@ -1846,7 +1908,7 @@ export async function verifyInstallationEcdsaProof(params: {
               : Number(r.window_started_at) === legacyTag;
             if (!matches) {
               logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-              return false;
+              throw new RollbackProofError();
             }
             earliestCreated = Math.min(earliestCreated, Number(r.window_started_at || now));
             maxExpires = Math.max(maxExpires, Number(r.expires_at || 0));
@@ -1888,7 +1950,8 @@ export async function verifyInstallationEcdsaProof(params: {
             );
             if (bindCounter.count > INSTALLATION_BINDING_CREATION_LIMIT_PER_HOUR) {
               logAuthSecurityEvent({ event: 'suspicious_installation', installationHash: instHash, reason: 'new_binding_budget_exceeded' });
-              return false;
+              const retrySec = Math.max(1, Math.ceil((bindCounter.expiresAt - now) / 1000));
+              throw new InstallationCapacityExceededError(retrySec);
             }
           }
           await tx.execute(sql`
@@ -1909,6 +1972,28 @@ export async function verifyInstallationEcdsaProof(params: {
           `);
         }
 
+        // Authoritative re-read & verification across ALL paths (prevents first-time / expired-binding races)
+        const authRes = await tx.execute<{
+          binding_fingerprint: string | null;
+          record_type: string;
+          expires_at: string | number;
+        }>(sql`
+          SELECT binding_fingerprint, record_type, expires_at
+          FROM parent_rate_limits
+          WHERE "key" = ${pinKey}
+          FOR UPDATE;
+        `);
+        const authRow = (authRes as any).rows ? (authRes as any).rows[0] : (authRes as any)[0];
+        if (
+          !authRow ||
+          authRow.record_type !== 'installation_binding' ||
+          authRow.binding_fingerprint !== pubHash ||
+          Number(authRow.expires_at) <= now
+        ) {
+          logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+          throw new RollbackProofError();
+        }
+
         const existingReplay = await tx.execute<{ key: string }>(sql`
           SELECT "key" FROM parent_rate_limits
           WHERE ${keyInSql(replayKeys)} AND record_type = 'challenge_replay'
@@ -1917,7 +2002,7 @@ export async function verifyInstallationEcdsaProof(params: {
         const replayRows = (existingReplay as any).rows ?? existingReplay;
         if (replayRows.length > 0) {
           logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
-          return false;
+          throw new RollbackProofError();
         }
 
         const inserted = await tx.execute(sql`
@@ -1931,13 +2016,19 @@ export async function verifyInstallationEcdsaProof(params: {
         const rows = (inserted as any).rows ?? (Array.isArray(inserted) ? inserted : []);
         if (rows.length === 0) {
           logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
-          return false;
+          throw new RollbackProofError();
         }
 
         return true;
       });
-    } catch {
-      return !isProductionRateLimiting();
+    } catch (err) {
+      if (err instanceof InstallationCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof RollbackProofError) {
+        return false;
+      }
+      return false;
     }
   }
 
@@ -1992,6 +2083,20 @@ export async function checkRefreshSessionLimit(sessionFamilyId: string): Promise
   const key = `rl:refresh:sid:${hashRateLimitIdentifier('refresh_sid', sessionFamilyId)}`;
   const counter = await incrementWindowCounter(key, 60 * 1000, now);
   if (counter.count > 30) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((counter.expiresAt - now) / 1000)) };
+  }
+  return { allowed: true };
+}
+
+export async function recordInvalidRefreshAttempt(rawIp: string): Promise<{
+  allowed: boolean;
+  retryAfterSeconds?: number;
+}> {
+  const now = getSecurityNowMs();
+  const netIp = normalizeIpForRateLimit(rawIp);
+  const key = `rl:refresh:invalid:${hashRateLimitIdentifier('login_ip', netIp)}`;
+  const counter = await incrementWindowCounter(key, 60 * 1000, now);
+  if (counter.count > 60) {
     return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((counter.expiresAt - now) / 1000)) };
   }
   return { allowed: true };

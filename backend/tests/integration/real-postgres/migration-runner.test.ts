@@ -840,4 +840,61 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     }
   });
 
+  it('9. Upgrade from 0026 with duplicate parent_id HMAC rows in parent_login_security_states succeeds and preserves state', async () => {
+    const testDbName = newTestDatabaseName('mig_0027_dup');
+    const testDbUrl = await createDisposableDatabase(testDbName);
+    try {
+      const clientPool = createTestPool(testDbUrl);
+      try {
+        await applyRecordedMigrationsBefore(clientPool, '0027_consolidate_parent_login_security.sql');
+        const parentId = '00000000-0000-4000-8000-000000000027';
+        const futureCooldown = Date.now() + 300_000;
+        const lockTs = Date.now() - 10_000;
+        await clientPool.query(
+          `INSERT INTO public.users (id, email, password_hash, status, binding_code)
+           VALUES ($1, 'dup-0027@example.test', 'hash', 'active', '123456789')`,
+          [parentId],
+        );
+        await clientPool.query(
+          `INSERT INTO public.parent_login_security_states (
+             email_hmac, parent_id, failed_attempts, last_failed_at, blocked_until,
+             retention_expires_at, terminal_locked_at, terminal_lock_reason, state_version, reset_generation
+           ) VALUES
+             ('hmac_old_alias', $1, 4, $2, 0, $3, NULL, NULL, 1, 1),
+             ('hmac_new_alias', $1, 7, $2, $4, $3, $5, 'CONSECUTIVE_FAILED_LOGINS', 2, 3)`,
+          [parentId, Date.now(), Date.now() + 86_400_000, futureCooldown, lockTs],
+        );
+
+        runMigrationCli(testDbUrl);
+
+        const userRes = await clientPool.query(
+          `SELECT password_login_locked_at, password_login_lock_reason FROM public.users WHERE id = $1`,
+          [parentId],
+        );
+        assert.ok(userRes.rows[0]?.password_login_locked_at, 'Durable lock must be preserved in users');
+        assert.equal(userRes.rows[0]?.password_login_lock_reason, 'CONSECUTIVE_FAILED_LOGINS');
+
+        const rlRes = await clientPool.query(
+          `SELECT count, blocked_until, state_generation, record_type FROM public.parent_rate_limits WHERE "key" = $1`,
+          [`rl:login:acct:uid:${parentId}`],
+        );
+        assert.equal(rlRes.rows.length, 1);
+        assert.equal(Number(rlRes.rows[0]?.count), 7);
+        assert.equal(Number(rlRes.rows[0]?.blocked_until), futureCooldown);
+        assert.equal(Number(rlRes.rows[0]?.state_generation), 3);
+        assert.equal(rlRes.rows[0]?.record_type, 'login_account');
+
+        const retired = await clientPool.query(
+          `SELECT table_name FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name IN ('parent_login_security_states', 'parent_login_reservations')`,
+        );
+        assert.equal(retired.rows.length, 0);
+      } finally {
+        await clientPool.end();
+      }
+    } finally {
+      await dropDisposableDatabase(testDbName);
+    }
+  });
 });

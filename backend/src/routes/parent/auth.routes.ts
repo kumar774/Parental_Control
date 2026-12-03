@@ -39,6 +39,10 @@ import {
   verifyInstallationEcdsaProof,
   checkChallengeIssuanceAdmission,
   checkRefreshSessionLimit,
+  recordInvalidRefreshAttempt,
+  acquireLoginProcessingSlot,
+  acquireChallengeProcessingSlot,
+  InstallationCapacityExceededError,
   logAuthSecurityEvent,
   normalizeIpForRateLimit,
 } from '../../services/login-security.service';
@@ -651,32 +655,47 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         message: 'Invalid challenge request',
       });
     }
-    const challengeAdmission = await checkChallengeIssuanceAdmission({
-      installationId: parsed.data.installationId,
-      rawIp: request.ip,
-    });
-    if (!challengeAdmission.allowed) {
-      if (challengeAdmission.retryAfterSeconds) {
-        reply.header('Retry-After', String(challengeAdmission.retryAfterSeconds));
+    const challengeSlot = acquireChallengeProcessingSlot();
+    if (!challengeSlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        code: 'AUTH_SERVICE_BUSY',
+        error: 'Service Unavailable',
+        message: 'Security challenge service is temporarily busy. Please try again shortly.',
+        retryAfterSeconds: 5,
+      });
+    }
+    try {
+      const challengeAdmission = await checkChallengeIssuanceAdmission({
+        installationId: parsed.data.installationId,
+        rawIp: request.ip,
+      });
+      if (!challengeAdmission.allowed) {
+        if (challengeAdmission.retryAfterSeconds) {
+          reply.header('Retry-After', String(challengeAdmission.retryAfterSeconds));
+        }
+        return reply.status(challengeAdmission.statusCode ?? 429).send({
+          statusCode: challengeAdmission.statusCode ?? 429,
+          code: challengeAdmission.code,
+          error: challengeAdmission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
+          message: challengeAdmission.message,
+          retryAfterSeconds: challengeAdmission.retryAfterSeconds,
+        });
       }
-      return reply.status(challengeAdmission.statusCode ?? 429).send({
-        statusCode: challengeAdmission.statusCode ?? 429,
-        code: challengeAdmission.code,
-        error: challengeAdmission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
-        message: challengeAdmission.message,
-        retryAfterSeconds: challengeAdmission.retryAfterSeconds,
-      });
+      const issued = await issueInstallationChallenge(parsed.data);
+      if (!issued) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_INSTALLATION_KEY',
+          message: 'Invalid or mismatched installation attestation key.',
+        });
+      }
+      return reply.send(issued);
+    } finally {
+      challengeSlot.release();
     }
-    const issued = await issueInstallationChallenge(parsed.data);
-    if (!issued) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        code: 'INVALID_INSTALLATION_KEY',
-        message: 'Invalid or mismatched installation attestation key.',
-      });
-    }
-    return reply.send(issued);
   });
 
   app.post('/login', async (request, reply) => {
@@ -689,6 +708,17 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
+    const loginSlot = acquireLoginProcessingSlot();
+    if (!loginSlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        code: 'AUTH_SERVICE_BUSY',
+        error: 'Service Unavailable',
+        message: 'Authentication service is temporarily busy. Please try again shortly.',
+      });
+    }
+
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
     const {
       password,
@@ -698,32 +728,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       challengeSignature,
     } = parsed.data;
 
-    const admission = await admitLoginAttempt({
-      normalizedEmail,
-      rawIp: request.ip,
-      installationId,
-    });
-
-    if (!admission.allowed) {
-      if (admission.retryAfterSeconds && admission.retryAfterSeconds > 0) {
-        reply.header('Retry-After', String(admission.retryAfterSeconds));
-      }
-      return reply.status(admission.statusCode ?? 429).send({
-        statusCode: admission.statusCode ?? 429,
-        code: admission.code,
-        error: admission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
-        message: admission.message,
-        retryAfterSeconds: admission.retryAfterSeconds,
-        retryAt: admission.retryAt,
-        serverTime: admission.serverTime,
-        cooldownCategory: admission.cooldownCategory,
-        terminalLock: Boolean(admission.terminalLock),
-        remainingAttempts: admission.remainingBeforeNextCooldown ?? 0,
-      });
-    }
-
-    let reservationFinalized = false;
-    const finalizeReservation = async (
+    let reservationFinalized = true;
+    let clientAborted = false;
+    let finalizeReservation: (
       outcome: Parameters<typeof completeLoginReservation>[0]['outcome'],
       parentId?: string,
       extra?: {
@@ -736,40 +743,82 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           expiresAt: Date;
         };
       },
-    ) => {
-      if (reservationFinalized) return null;
-      reservationFinalized = true;
-      return completeLoginReservation({
-        reservationId: admission.reservationId,
-        normalizedEmail,
-        outcome,
-        rawIp: request.ip,
-        installationId,
-        parentId,
-        ...extra,
-      });
-    };
+    ) => Promise<Awaited<ReturnType<typeof completeLoginReservation>> | null> = async () => null;
 
-    let clientAborted = false;
     const onClose = () => {
       clientAborted = true;
     };
     request.raw.on('close', onClose);
 
     try {
+      const admission = await admitLoginAttempt({
+        normalizedEmail,
+        rawIp: request.ip,
+        installationId,
+      });
+
+      if (!admission.allowed) {
+        if (admission.retryAfterSeconds && admission.retryAfterSeconds > 0) {
+          reply.header('Retry-After', String(admission.retryAfterSeconds));
+        }
+        return reply.status(admission.statusCode ?? 429).send({
+          statusCode: admission.statusCode ?? 429,
+          code: admission.code,
+          error: admission.statusCode === 503 ? 'Service Unavailable' : 'Too Many Requests',
+          message: admission.message,
+          retryAfterSeconds: admission.retryAfterSeconds,
+          retryAt: admission.retryAt,
+          serverTime: admission.serverTime,
+          cooldownCategory: admission.cooldownCategory,
+          terminalLock: Boolean(admission.terminalLock),
+          remainingAttempts: admission.remainingBeforeNextCooldown ?? 0,
+        });
+      }
+
+      reservationFinalized = false;
+      finalizeReservation = async (outcome, parentId, extra) => {
+        if (reservationFinalized) return null;
+        reservationFinalized = true;
+        return completeLoginReservation({
+          reservationId: admission.reservationId,
+          normalizedEmail,
+          outcome,
+          rawIp: request.ip,
+          installationId,
+          parentId,
+          ...extra,
+        });
+      };
+
       // Risk-based authentication & Keystore ECDSA proof verification
       const hasAnyProofField = Boolean(challenge || challengeSignature);
       if (hasAnyProofField || admission.requiresChallenge || admission.riskLevel === 'high') {
-        const proofValid =
-          Boolean(installationId && installationPublicKeyPem && challenge && challengeSignature) &&
-          (await verifyInstallationEcdsaProof({
-            challenge: challenge!,
-            signatureBase64: challengeSignature!,
-            publicKeyPem: installationPublicKeyPem!,
-            installationId: installationId!,
-            operation: 'login',
-            rawIp: request.ip,
-          }));
+        let proofValid = false;
+        try {
+          proofValid =
+            Boolean(installationId && installationPublicKeyPem && challenge && challengeSignature) &&
+            (await verifyInstallationEcdsaProof({
+              challenge: challenge!,
+              signatureBase64: challengeSignature!,
+              publicKeyPem: installationPublicKeyPem!,
+              installationId: installationId!,
+              operation: 'login',
+              rawIp: request.ip,
+            }));
+        } catch (err) {
+          if (err instanceof InstallationCapacityExceededError) {
+            await finalizeReservation('overload');
+            reply.header('Retry-After', String(err.retryAfterSeconds));
+            return reply.status(503).send({
+              statusCode: 503,
+              code: 'INSTALLATION_BINDING_CAPACITY_EXCEEDED',
+              error: 'Service Unavailable',
+              message: 'Too many new device registrations from your network. Please try again shortly.',
+              retryAfterSeconds: err.retryAfterSeconds,
+            });
+          }
+          throw err;
+        }
 
         if (!proofValid) {
           await finalizeReservation(hasAnyProofField ? 'invalid_proof' : 'challenge_required');
@@ -953,6 +1002,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       if (!reservationFinalized) {
         await finalizeReservation(clientAborted ? 'cancelled' : 'aborted').catch(() => {});
       }
+      loginSlot.release();
     }
   });
 
@@ -1426,6 +1476,17 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       .where(eq(parentRefreshTokens.tokenHash, tokenHash))
       .limit(1);
     if (!candidate) {
+      const invalidCheck = await recordInvalidRefreshAttempt(request.ip);
+      if (!invalidCheck.allowed) {
+        reply.header('Retry-After', String(invalidCheck.retryAfterSeconds ?? 60));
+        return reply.status(429).send({
+          statusCode: 429,
+          code: 'INVALID_REFRESH_RATE_LIMITED',
+          error: 'Too Many Requests',
+          message: 'Too many invalid refresh attempts. Please try again shortly.',
+          retryAfterSeconds: invalidCheck.retryAfterSeconds ?? 60,
+        });
+      }
       return reply.status(401).send({ statusCode: 401, error: 'Unauthorized', code: 'INVALID_REFRESH_TOKEN', message: 'Invalid refresh token' });
     }
     if (candidate.sessionFamilyId) {

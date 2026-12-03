@@ -1820,4 +1820,200 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.ok(unauthorized.length <= 5, `At most 5 attempts may be verified before cooldown, got ${unauthorized.length}`);
     assert.ok(throttled.length >= 25, `Remaining concurrent attempts must be throttled, got ${throttled.length}`);
   });
+
+  it('26. Real PG concurrent installation binding, replay, expired replacement, rollback, and HMAC rotation', async () => {
+    const {
+      issueInstallationChallenge,
+      verifyInstallationEcdsaProof,
+    } = await import('../../../src/services/login-security.service');
+    const { hashRateLimitIdentifier } = await import('../../../src/middleware/parent-rate-limiter');
+
+    const kp1 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const kp2 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const pem1 = kp1.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pem2 = kp2.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pubHash1 = crypto.createHash('sha256').update(pem1.trim()).digest('hex');
+
+    // A. Conflicting concurrent first-time bindings
+    const instA = `pg-race-first-${Date.now()}`;
+    const cA1 = await issueInstallationChallenge({ installationId: instA, publicKeyPem: pem1, operation: 'login' });
+    const cA2 = await issueInstallationChallenge({ installationId: instA, publicKeyPem: pem2, operation: 'login' });
+    assert.ok(cA1 && cA2);
+    const sA1 = crypto.createSign('SHA256').update(`login|${instA}|${cA1.challenge}`).sign(kp1.privateKey, 'base64');
+    const sA2 = crypto.createSign('SHA256').update(`login|${instA}|${cA2.challenge}`).sign(kp2.privateKey, 'base64');
+
+    const [resA1, resA2] = await Promise.all([
+      verifyInstallationEcdsaProof({ challenge: cA1.challenge, signatureBase64: sA1, publicKeyPem: pem1, installationId: instA, operation: 'login' }),
+      verifyInstallationEcdsaProof({ challenge: cA2.challenge, signatureBase64: sA2, publicKeyPem: pem2, installationId: instA, operation: 'login' }),
+    ]);
+    assert.equal(Number(resA1) + Number(resA2), 1, 'Exactly one conflicting first-time binding may succeed');
+
+    // B & C. Same-key concurrent proofs (separate challenges) + concurrent replay of same challenge
+    const instB = `pg-race-same-${Date.now()}`;
+    const cB1 = await issueInstallationChallenge({ installationId: instB, publicKeyPem: pem1, operation: 'login' });
+    const cB2 = await issueInstallationChallenge({ installationId: instB, publicKeyPem: pem1, operation: 'login' });
+    assert.ok(cB1 && cB2);
+    const sB1 = crypto.createSign('SHA256').update(`login|${instB}|${cB1.challenge}`).sign(kp1.privateKey, 'base64');
+    const sB2 = crypto.createSign('SHA256').update(`login|${instB}|${cB2.challenge}`).sign(kp1.privateKey, 'base64');
+    const [okB1, okB2] = await Promise.all([
+      verifyInstallationEcdsaProof({ challenge: cB1.challenge, signatureBase64: sB1, publicKeyPem: pem1, installationId: instB, operation: 'login' }),
+      verifyInstallationEcdsaProof({ challenge: cB2.challenge, signatureBase64: sB2, publicKeyPem: pem1, installationId: instB, operation: 'login' }),
+    ]);
+    assert.equal(okB1, true);
+    assert.equal(okB2, true);
+
+    const cReplay = await issueInstallationChallenge({ installationId: instB, publicKeyPem: pem1, operation: 'login' });
+    assert.ok(cReplay);
+    const sReplay = crypto.createSign('SHA256').update(`login|${instB}|${cReplay.challenge}`).sign(kp1.privateKey, 'base64');
+    const [r1, r2] = await Promise.all([
+      verifyInstallationEcdsaProof({ challenge: cReplay.challenge, signatureBase64: sReplay, publicKeyPem: pem1, installationId: instB, operation: 'login' }),
+      verifyInstallationEcdsaProof({ challenge: cReplay.challenge, signatureBase64: sReplay, publicKeyPem: pem1, installationId: instB, operation: 'login' }),
+    ]);
+    assert.equal(Number(r1) + Number(r2), 1, 'Concurrent replay of same challenge must succeed at most once');
+
+    // D & E. Expired-binding replacement race & rejected proof rollback
+    const instD = `pg-race-exp-${Date.now()}`;
+    const pinKeyD = `rl:inst_pin:${hashRateLimitIdentifier('login_inst', instD)}`;
+    await db.execute(sql`
+      INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at", "blocked_until", "record_type", "binding_fingerprint")
+      VALUES (${pinKeyD}, 1, 1000, 2000, 0, 'installation_binding', ${pubHash1})
+      ON CONFLICT ("key") DO UPDATE SET expires_at = 2000, binding_fingerprint = ${pubHash1};
+    `);
+    const cD1 = await issueInstallationChallenge({ installationId: instD, publicKeyPem: pem1, operation: 'login' });
+    const cD2 = await issueInstallationChallenge({ installationId: instD, publicKeyPem: pem2, operation: 'login' });
+    assert.ok(cD1 && cD2);
+    const sD1 = crypto.createSign('SHA256').update(`login|${instD}|${cD1.challenge}`).sign(kp1.privateKey, 'base64');
+    const sD2 = crypto.createSign('SHA256').update(`login|${instD}|${cD2.challenge}`).sign(kp2.privateKey, 'base64');
+    const [d1, d2] = await Promise.all([
+      verifyInstallationEcdsaProof({ challenge: cD1.challenge, signatureBase64: sD1, publicKeyPem: pem1, installationId: instD, operation: 'login' }),
+      verifyInstallationEcdsaProof({ challenge: cD2.challenge, signatureBase64: sD2, publicKeyPem: pem2, installationId: instD, operation: 'login' }),
+    ]);
+    assert.equal(Number(d1) + Number(d2), 1, 'Expired replacement race must accept only one authoritative winner');
+
+    // F. HMAC rotation continuity on real PG
+    const origKey = process.env.IDENTIFIER_RATE_LIMIT_KEY;
+    const origPrev = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+    try {
+      process.env.IDENTIFIER_RATE_LIMIT_KEY = origPrev || '2222222222222222222222222222222222222222222222222222222222222222';
+      process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = origKey || 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      const rejectedAfterRotate = await issueInstallationChallenge({ installationId: instB, publicKeyPem: pem2, operation: 'login' });
+      assert.equal(rejectedAfterRotate, null, 'Conflicting public key must remain rejected after HMAC rotation');
+    } finally {
+      if (origKey !== undefined) process.env.IDENTIFIER_RATE_LIMIT_KEY = origKey;
+      if (origPrev !== undefined) process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = origPrev;
+    }
+  });
+
+  it('27. CGNAT shared-IP challenge (>60) & refresh (>120) succeed across distinct installations/sessions while isolating noisy entities', async () => {
+    const kp = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const pubPem = kp.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    // 70 challenge requests across 7 distinct installations on 1 IP (> old 60/60s IP limit)
+    for (let i = 0; i < 70; i++) {
+      const res = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: { installationId: `cgnat-chal-${i % 7}-${Date.now()}`, publicKeyPem: pubPem, operation: 'login' },
+      });
+      assert.equal(res.statusCode, 200, `CGNAT challenge ${i} across distinct installations must succeed`);
+    }
+
+    // 130 real refresh rotations across 5 distinct parent sessions on 1 IP (> old 120/60s IP limit)
+    const tokens: string[] = [];
+    for (let u = 0; u < 5; u++) {
+      const email = `cgnat-ref-${u}-${Date.now()}@example.test`;
+      const reg = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email, fullName: `RefUser ${u}`, password: validPassword },
+      });
+      assert.equal(reg.statusCode, 201);
+      await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, reg.json().user.id));
+      const login = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email, password: validPassword },
+      });
+      assert.equal(login.statusCode, 200);
+      tokens.push(login.json().refreshToken);
+    }
+
+    for (let r = 0; r < 130; r++) {
+      const idx = r % 5;
+      const res = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        payload: { refreshToken: tokens[idx] },
+      });
+      assert.equal(res.statusCode, 200, `CGNAT real rotation ${r} across 5 sessions must succeed`);
+      tokens[idx] = res.json().refreshToken;
+    }
+
+    // Invalid refresh token returns 401 without creating per-token DB rows
+    const badRef = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/refresh',
+      payload: { refreshToken: 'bad-token-' + Date.now() },
+    });
+    assert.equal(badRef.statusCode, 401);
+  });
+
+  it('28. Real PG 100-request concurrent same-account HTTP Login test enforces budget, cooldown, zero 500s, and zero slot leaks', async () => {
+    const { getActiveLifecycleCountsForTest } = await import('../../../src/services/login-security.service');
+    const testEmail = `http-100-conc-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: testEmail, fullName: 'Hundred Concurrent', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+    const { user } = regRes.json();
+    await db.update(parentUsers).set({ emailVerified: true }).where(eq(parentUsers.id, user.id));
+
+    const started = Date.now();
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, () =>
+        readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: testEmail, password: 'WrongPassword!123' },
+        }),
+      ),
+    );
+    const elapsedMs = Date.now() - started;
+
+    const c401 = responses.filter((r) => r.statusCode === 401).length;
+    const c429 = responses.filter((r) => r.statusCode === 429).length;
+    const c503 = responses.filter((r) => r.statusCode === 503).length;
+    const c500 = responses.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
+
+    assert.equal(c500, 0, 'Zero unexpected 5xx errors permitted');
+    assert.ok(c401 <= 5, `At most 5 attempts may be verified before cooldown, got ${c401}`);
+    assert.equal(c401 + c429 + c503, 100);
+    assert.equal(getActiveLifecycleCountsForTest().login, 0, 'All Login processing slots must be released');
+
+    const sessions = await db.select().from(parentRefreshTokens).where(eq(parentRefreshTokens.parentId, user.id));
+    assert.equal(sessions.length, 0, 'Zero unauthorized sessions may be created');
+
+    const acctKey = `rl:login:acct:uid:${user.id}`;
+    const rlRes = await db.execute<{ count: number; blocked_until: string | number }>(sql`
+      SELECT "count", blocked_until FROM parent_rate_limits WHERE "key" = ${acctKey} LIMIT 1;
+    `);
+    const rlRow = ((rlRes as any).rows ?? rlRes)[0];
+    assert.ok(Number(rlRow?.count ?? 0) <= 5);
+    console.log(
+      JSON.stringify({
+        scenario: '100_concurrent_http_login_real_pg',
+        totalRequests: 100,
+        http401: c401,
+        http429: c429,
+        http503: c503,
+        http500: c500,
+        persistedFailCount: Number(rlRow?.count ?? 0),
+        blockedUntil: Number(rlRow?.blocked_until ?? 0),
+        activeSlotsRemaining: getActiveLifecycleCountsForTest().login,
+        elapsedMs,
+      }),
+    );
+  });
 });

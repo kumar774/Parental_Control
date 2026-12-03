@@ -10,6 +10,10 @@ import {
   verifyInstallationEcdsaProof,
   checkChallengeIssuanceAdmission,
   checkRefreshSessionLimit,
+  setLifecycleCapacityForTest,
+  getActiveLifecycleCountsForTest,
+  acquireLoginProcessingSlot,
+  acquireChallengeProcessingSlot,
   resetLoginSecurityMemoryForTest,
   setLoginSecurityClockForTest,
   normalizeIpForRateLimit,
@@ -638,5 +642,75 @@ describe('Parent Login Security Hardening (Unit & Concurrency)', () => {
     }
     assert.equal((await checkRefreshSessionLimit('sid-noisy')).allowed, false);
     assert.equal((await checkRefreshSessionLimit('sid-clean')).allowed, true);
+  });
+
+  it('19. full-lifecycle Login & Challenge capacity leases enforce 503 on exhaustion and release on all paths without leaks', async () => {
+    const app = await buildApp();
+    try {
+      setLifecycleCapacityForTest({ loginMax: 1, challengeMax: 1 });
+
+      // Hold the single Login slot -> incoming HTTP /login must return 503 AUTH_SERVICE_BUSY
+      const heldLogin = acquireLoginProcessingSlot();
+      assert.ok(heldLogin);
+      assert.equal(acquireLoginProcessingSlot(), null);
+
+      const busyLoginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'busy@example.test', password: 'SomePassword!123' },
+      });
+      assert.equal(busyLoginRes.statusCode, 503);
+      assert.equal(busyLoginRes.json().code, 'AUTH_SERVICE_BUSY');
+
+      // Double-release is idempotent and never goes negative
+      heldLogin.release();
+      heldLogin.release();
+      assert.equal(getActiveLifecycleCountsForTest().login, 0);
+
+      // Early-return paths (400 bad payload, 401/429 failed login) must release slots cleanly
+      const badRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'not-an-email', password: '' },
+      });
+      assert.equal(badRes.statusCode, 400);
+      assert.equal(getActiveLifecycleCountsForTest().login, 0);
+
+      // Hold the single Challenge slot -> incoming HTTP /challenge must return 503 AUTH_SERVICE_BUSY
+      const heldChal = acquireChallengeProcessingSlot();
+      assert.ok(heldChal);
+      const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const busyChalRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: {
+          installationId: 'inst-busy-test',
+          publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+          operation: 'login',
+        },
+      });
+      assert.equal(busyChalRes.statusCode, 503);
+      assert.equal(busyChalRes.json().code, 'AUTH_SERVICE_BUSY');
+
+      heldChal.release();
+      heldChal.release();
+      assert.equal(getActiveLifecycleCountsForTest().challenge, 0);
+
+      // Normal challenge succeeds and releases slot
+      const okChalRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: {
+          installationId: 'inst-ok-test',
+          publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+          operation: 'login',
+        },
+      });
+      assert.equal(okChalRes.statusCode, 200);
+      assert.equal(getActiveLifecycleCountsForTest().challenge, 0);
+    } finally {
+      setLifecycleCapacityForTest(null);
+      await app.close();
+    }
   });
 });

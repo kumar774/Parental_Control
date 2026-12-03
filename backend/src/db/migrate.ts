@@ -769,6 +769,58 @@ export async function runMigrations(customClient?: any, options: { repairMissing
 
       await client.query('BEGIN');
       try {
+        if (file === '0027_consolidate_parent_login_security.sql') {
+          // Pre-migration compatibility: deduplicate multi-HMAC rows per parent_id so 0027 INSERT...ON CONFLICT never updates a target row twice
+          await client.query(`
+            DO $$
+            BEGIN
+              IF to_regclass('public.parent_login_security_states') IS NOT NULL THEN
+                WITH ranked AS (
+                  SELECT
+                    email_hmac,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY parent_id
+                      ORDER BY (terminal_locked_at IS NOT NULL) DESC, blocked_until DESC, failed_attempts DESC, reset_generation DESC, email_hmac ASC
+                    ) AS rn,
+                    MAX(failed_attempts) OVER (PARTITION BY parent_id) AS max_failed_attempts,
+                    MAX(last_failed_at) OVER (PARTITION BY parent_id) AS max_last_failed_at,
+                    MAX(blocked_until) OVER (PARTITION BY parent_id) AS max_blocked_until,
+                    MAX(retention_expires_at) OVER (PARTITION BY parent_id) AS max_retention_expires_at,
+                    MAX(terminal_locked_at) OVER (PARTITION BY parent_id) AS max_terminal_locked_at,
+                    MAX(terminal_lock_reason) OVER (PARTITION BY parent_id) AS any_lock_reason,
+                    MAX(reset_generation) OVER (PARTITION BY parent_id) AS max_reset_generation
+                  FROM parent_login_security_states
+                  WHERE parent_id IS NOT NULL
+                )
+                UPDATE parent_login_security_states s
+                SET
+                  failed_attempts = r.max_failed_attempts,
+                  last_failed_at = r.max_last_failed_at,
+                  blocked_until = r.max_blocked_until,
+                  retention_expires_at = r.max_retention_expires_at,
+                  terminal_locked_at = r.max_terminal_locked_at,
+                  terminal_lock_reason = COALESCE(s.terminal_lock_reason, r.any_lock_reason),
+                  reset_generation = r.max_reset_generation
+                FROM ranked r
+                WHERE s.email_hmac = r.email_hmac AND r.rn = 1;
+
+                WITH ranked_del AS (
+                  SELECT
+                    email_hmac,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY parent_id
+                      ORDER BY (terminal_locked_at IS NOT NULL) DESC, blocked_until DESC, failed_attempts DESC, reset_generation DESC, email_hmac ASC
+                    ) AS rn
+                  FROM parent_login_security_states
+                  WHERE parent_id IS NOT NULL
+                )
+                DELETE FROM parent_login_security_states s
+                USING ranked_del r
+                WHERE s.email_hmac = r.email_hmac AND r.rn > 1;
+              END IF;
+            END $$;
+          `);
+        }
         await client.query(sql);
         await client.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [file]);
         await client.query('COMMIT');
