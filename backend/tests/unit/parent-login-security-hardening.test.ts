@@ -334,4 +334,115 @@ describe('Parent Login Security Hardening (Unit & Concurrency)', () => {
   it('10. keeps Google Auth and Refresh rate limiters independent', async () => {
     assert.notEqual(parentGoogleAuthRateLimiter, parentRefreshRateLimiter);
   });
+
+  it('11. rejects stale or expired successful reservations with authorized: false', async () => {
+    const email = 'stale-success@example.com';
+    const ip = '198.51.100.19';
+
+    const adm1 = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    const adm2 = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    assert.equal(adm1.allowed, true);
+    assert.equal(adm2.allowed, true);
+
+    // adm2 succeeds first, bumping resetGeneration and aborting pending reservations
+    const out2 = await completeLoginReservation({
+      reservationId: adm2.reservationId,
+      normalizedEmail: email,
+      outcome: 'succeeded',
+      rawIp: ip,
+    });
+    assert.equal(out2.authorized, true);
+
+    // adm1 completes later -> must NOT authorize session issuance
+    const out1 = await completeLoginReservation({
+      reservationId: adm1.reservationId,
+      normalizedEmail: email,
+      outcome: 'succeeded',
+      rawIp: ip,
+    });
+    assert.equal(out1.authorized, false);
+
+    // Expired reservation must NOT authorize session issuance
+    const adm3 = await admitLoginAttempt({ normalizedEmail: email, rawIp: ip });
+    assert.equal(adm3.allowed, true);
+    fakeNowMs += 31_000;
+    const out3 = await completeLoginReservation({
+      reservationId: adm3.reservationId,
+      normalizedEmail: email,
+      outcome: 'succeeded',
+      rawIp: ip,
+    });
+    assert.equal(out3.authorized, false);
+  });
+
+  it('12. invalid ECDSA signature neither binds installationId nor consumes challenge nonce', async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const { publicKey: secondPub, privateKey: secondPriv } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const secondPubPem = secondPub.export({ type: 'spki', format: 'pem' }).toString();
+    const installationId = 'inst-order-test-1';
+
+    const issued = await issueInstallationChallenge({
+      installationId,
+      publicKeyPem,
+      operation: 'login',
+    });
+    assert.ok(issued);
+
+    // Attempt with invalid signature first -> must fail without pinning key or consuming nonce
+    const badVerify = await verifyInstallationEcdsaProof({
+      challenge: issued.challenge,
+      signatureBase64: Buffer.from('invalid-sig').toString('base64'),
+      publicKeyPem,
+      installationId,
+      operation: 'login',
+    });
+    assert.equal(badVerify, false);
+
+    // Now the real signature for the same challenge must still succeed
+    const signer = crypto.createSign('SHA256');
+    signer.update(`login|${installationId}|${issued.challenge}`);
+    signer.end();
+    const goodSig = signer.sign(privateKey).toString('base64');
+
+    const goodVerify = await verifyInstallationEcdsaProof({
+      challenge: issued.challenge,
+      signatureBase64: goodSig,
+      publicKeyPem,
+      installationId,
+      operation: 'login',
+    });
+    assert.equal(goodVerify, true);
+
+    // Also verify second installation wasn't poisoned by a failed bad-signature probe using secondPubPem
+    const inst2 = 'inst-order-test-2';
+    const issued2 = await issueInstallationChallenge({ installationId: inst2, publicKeyPem: secondPubPem, operation: 'login' });
+    assert.ok(issued2);
+    const bad2 = await verifyInstallationEcdsaProof({
+      challenge: issued2.challenge,
+      signatureBase64: Buffer.from('forged').toString('base64'),
+      publicKeyPem: secondPubPem,
+      installationId: inst2,
+      operation: 'login',
+    });
+    assert.equal(bad2, false);
+    const s2 = crypto.createSign('SHA256');
+    s2.update(`login|${inst2}|${issued2.challenge}`);
+    s2.end();
+    assert.equal(
+      await verifyInstallationEcdsaProof({
+        challenge: issued2.challenge,
+        signatureBase64: s2.sign(secondPriv).toString('base64'),
+        publicKeyPem: secondPubPem,
+        installationId: inst2,
+        operation: 'login',
+      }),
+      true,
+    );
+  });
+
+  it('13. normalizes IPv4-mapped IPv6 hex form uniformly', () => {
+    assert.equal(normalizeIpForRateLimit('::ffff:c000:020a'), '192.0.2.10');
+    assert.equal(normalizeIpForRateLimit('0:0:0:0:0:ffff:192.0.2.10'), '192.0.2.10');
+  });
 });

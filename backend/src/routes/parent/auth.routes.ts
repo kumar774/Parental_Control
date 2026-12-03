@@ -708,6 +708,16 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     const finalizeReservation = async (
       outcome: Parameters<typeof completeLoginReservation>[0]['outcome'],
       parentId?: string,
+      extra?: {
+        verifiedPasswordHash?: string;
+        sessionInsert?: {
+          sessionFamilyId: string;
+          tokenHash: string;
+          deviceInfo: string;
+          ipAddress: string;
+          expiresAt: Date;
+        };
+      },
     ) => {
       if (reservationFinalized) return null;
       reservationFinalized = true;
@@ -718,6 +728,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         rawIp: request.ip,
         installationId,
         parentId,
+        ...extra,
       });
     };
 
@@ -854,7 +865,38 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         });
       }
 
-      await finalizeReservation('succeeded', user.id);
+      const sessionFamilyId = crypto.randomUUID();
+      const rawRefreshToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+
+      const finalization = await finalizeReservation('succeeded', user.id, {
+        verifiedPasswordHash: user.passwordHash,
+        sessionInsert: {
+          sessionFamilyId,
+          tokenHash,
+          deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
+          ipAddress: request.ip,
+          expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
+        },
+      });
+
+      if (!finalization?.authorized) {
+        const status = finalization?.statusCode ?? 401;
+        if (finalization?.cooldownSeconds && finalization.cooldownSeconds > 0) {
+          reply.header('Retry-After', String(finalization.cooldownSeconds));
+        }
+        return reply.status(status).send({
+          statusCode: status,
+          code: finalization?.code ?? 'LOGIN_SESSION_EXPIRED',
+          error: status === 429 ? 'Too Many Requests' : status === 403 ? 'Forbidden' : 'Unauthorized',
+          message: finalization?.message ?? 'Sign-in attempt expired or could not be completed. Please try again.',
+          ...(finalization?.cooldownSeconds ? { retryAfterSeconds: finalization.cooldownSeconds } : {}),
+          ...(finalization?.retryAt ? { retryAt: finalization.retryAt } : {}),
+          terminalLock: Boolean(finalization?.terminalLock),
+          remainingAttempts: finalization?.remainingBeforeNextCooldown ?? 0,
+        });
+      }
+
       logAuthSecurityEvent({
         event: 'login_success',
         emailHash: hashRateLimitIdentifier('acct', normalizedEmail).slice(0, 12),
@@ -863,22 +905,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
 
       const isVerified = await isParentEmailVerified(user.id);
-      const sessionFamilyId = crypto.randomUUID();
       const token = signParentAccessToken(user, isVerified, sessionFamilyId);
-      const rawRefreshToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = hashRefreshToken(rawRefreshToken);
-
       const resolvedFullName = user.fullName || user.email.split('@')[0] || 'Parent';
-
-      // Persist hashed refresh token for real session lifecycle
-      await db.insert(parentRefreshTokens).values({
-        parentId: user.id,
-        tokenHash,
-        sessionFamilyId,
-        deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
-        ipAddress: request.ip,
-        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
-      });
 
       return reply.send({
         user: {

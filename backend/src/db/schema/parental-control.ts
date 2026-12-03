@@ -284,7 +284,28 @@ export const parentRateLimits = pgTable(
     count: integer('count').notNull().default(1),
     windowStartedAt: bigint('window_started_at', { mode: 'number' }).notNull(),
     expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-  }
+    blockedUntil: bigint('blocked_until', { mode: 'number' }).notNull().default(0),
+    lastFailedAt: bigint('last_failed_at', { mode: 'number' }),
+    stateGeneration: bigint('state_generation', { mode: 'number' }),
+    recordType: varchar('record_type', { length: 32 }).notNull().default('counter'),
+    reservationOwnerKey: varchar('reservation_owner_key', { length: 255 }),
+    bindingFingerprint: varchar('binding_fingerprint', { length: 128 }),
+  },
+  (table) => [
+    index('idx_parent_rate_limits_type_expires').on(table.recordType, table.expiresAt),
+    index('idx_parent_rate_limits_res_owner_exp')
+      .on(table.reservationOwnerKey, table.expiresAt)
+      .where(sql`${table.recordType} = 'login_reservation'`),
+    check(
+      'parent_rate_limits_record_type_check',
+      sql`${table.recordType} IN ('counter', 'login_account', 'login_reservation', 'installation_binding', 'challenge_replay')`
+    ),
+    check('parent_rate_limits_count_nonneg_check', sql`${table.count} >= 0`),
+    check(
+      'parent_rate_limits_reservation_owner_check',
+      sql`${table.recordType} <> 'login_reservation' OR ${table.reservationOwnerKey} IS NOT NULL`
+    ),
+  ]
 );
 
 export type ParentRateLimit = typeof parentRateLimits.$inferSelect;
@@ -342,49 +363,4 @@ export const pairingSessions = pgTable(
 
 export type PairingSession = typeof pairingSessions.$inferSelect;
 export type NewPairingSession = typeof pairingSessions.$inferInsert;
-
-/**
- * Authoritative per-account parent login security state machine.
- * Separates confirmed failed-password count, active cooldown (blocked_until),
- * 24-hour retention (retention_expires_at), durable terminal lock, and reset_generation.
- */
-export const parentLoginSecurityStates = pgTable(
-  'parent_login_security_states',
-  {
-    emailHmac: varchar('email_hmac', { length: 128 }).primaryKey(),
-    parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
-    failedAttempts: integer('failed_attempts').notNull().default(0),
-    lastFailedAt: bigint('last_failed_at', { mode: 'number' }),
-    blockedUntil: bigint('blocked_until', { mode: 'number' }).notNull().default(0),
-    retentionExpiresAt: bigint('retention_expires_at', { mode: 'number' }).notNull().default(0),
-    terminalLockedAt: bigint('terminal_locked_at', { mode: 'number' }),
-    terminalLockReason: varchar('terminal_lock_reason', { length: 128 }),
-    stateVersion: bigint('state_version', { mode: 'number' }).notNull().default(1),
-    resetGeneration: bigint('reset_generation', { mode: 'number' }).notNull().default(1),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index('idx_plss_retention_expires_at').on(table.retentionExpiresAt),
-  ]
-);
-
-/**
- * Ephemeral in-flight login password verification reservations.
- * Never counted as failed attempts unless explicitly finalized with 'failed_password'.
- */
-export const parentLoginReservations = pgTable(
-  'parent_login_reservations',
-  {
-    id: uuid('id').primaryKey(),
-    emailHmac: varchar('email_hmac', { length: 128 }).notNull(),
-    resetGeneration: bigint('reset_generation', { mode: 'number' }).notNull().default(1),
-    status: varchar('status', { length: 24 }).notNull().default('pending'),
-    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
-  },
-  (table) => [
-    index('idx_plr_email_status_exp').on(table.emailHmac, table.status, table.expiresAt),
-    index('idx_plr_expires_at').on(table.expiresAt),
-  ]
-);
 

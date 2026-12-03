@@ -1709,4 +1709,25 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.ok(challengeRes.json().challenge);
     assert.ok(challengeRes.json().expiresAt);
   });
+
+  it('22. Consolidated schema drops redundant login tables and uses parent_rate_limits + users', async () => {
+    const retiredRes = await db.execute<{ table_name: string }>(sql`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+        AND table_name IN ('parent_login_security_states', 'parent_login_reservations');
+    `);
+    const retiredRows = (retiredRes as any).rows ?? retiredRes;
+    assert.equal(retiredRows.length, 0, 'Retired login tables must not exist after 0027 consolidation');
+
+    const colsRes = await db.execute<{ column_name: string }>(sql`
+      SELECT column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'parent_rate_limits'
+        AND column_name IN ('blocked_until', 'last_failed_at', 'state_generation', 'record_type', 'reservation_owner_key', 'binding_fingerprint');
+    `);
+    const colRows = (colsRes as any).rows ?? colsRes;
+    assert.equal(colRows.length, 6, 'parent_rate_limits must contain all 6 consolidated columns');
+  });
 });

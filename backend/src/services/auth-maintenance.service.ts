@@ -389,7 +389,9 @@ export async function pruneExpiredRateLimits(
     table: 'parent_rate_limits',
     sql: `WITH batch AS MATERIALIZED (
            SELECT "key" FROM parent_rate_limits
-           WHERE expires_at < $1
+           WHERE record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay')
+             AND (record_type <> 'login_account' OR blocked_until <= $3)
+             AND expires_at < $1
              AND expires_at <= $3
            ORDER BY expires_at ASC
            LIMIT $2
@@ -398,60 +400,12 @@ export async function pruneExpiredRateLimits(
          DELETE FROM parent_rate_limits
          USING batch
          WHERE parent_rate_limits."key" = batch."key"
+           AND record_type IN ('counter', 'login_account', 'login_reservation', 'challenge_replay')
+           AND (record_type <> 'login_account' OR blocked_until <= $3)
            AND expires_at < $1
            AND expires_at <= $3
          RETURNING parent_rate_limits."key";`,
     buildValues: (batchSize) => [cutoff, batchSize, now],
-    options,
-  });
-}
-
-export async function pruneExpiredLoginReservations(
-  options?: BoundedMaintenanceOptions
-): Promise<number> {
-  const now = Date.now();
-  return runBoundedPruneBatches({
-    table: 'parent_rate_limits',
-    sql: `WITH batch AS MATERIALIZED (
-           SELECT id FROM parent_login_reservations
-           WHERE expires_at <= $1
-           ORDER BY expires_at ASC
-           LIMIT $2
-           FOR UPDATE SKIP LOCKED
-         )
-         DELETE FROM parent_login_reservations
-         USING batch
-         WHERE parent_login_reservations.id = batch.id
-           AND expires_at <= $1
-         RETURNING parent_login_reservations.id;`,
-    buildValues: (batchSize) => [now, batchSize],
-    options,
-  });
-}
-
-export async function pruneExpiredLoginSecurityStates(
-  options?: BoundedMaintenanceOptions
-): Promise<number> {
-  const now = Date.now();
-  return runBoundedPruneBatches({
-    table: 'parent_rate_limits',
-    sql: `WITH batch AS MATERIALIZED (
-           SELECT email_hmac FROM parent_login_security_states
-           WHERE terminal_locked_at IS NULL
-             AND retention_expires_at > 0
-             AND retention_expires_at <= $1
-           ORDER BY retention_expires_at ASC
-           LIMIT $2
-           FOR UPDATE SKIP LOCKED
-         )
-         DELETE FROM parent_login_security_states
-         USING batch
-         WHERE parent_login_security_states.email_hmac = batch.email_hmac
-           AND terminal_locked_at IS NULL
-           AND retention_expires_at > 0
-           AND retention_expires_at <= $1
-         RETURNING parent_login_security_states.email_hmac;`,
-    buildValues: (batchSize) => [now, batchSize],
     options,
   });
 }
@@ -844,20 +798,6 @@ export async function runAllAuthMaintenance(
           // Preserve unmasked propagation for unexpected/non-step exceptions (e.g., Task 01 hook tests)
           throw err;
         }
-      }
-
-      // Bounded cleanup of expired login reservations and decayed non-terminal login states (never touches terminal locks)
-      if (!aborted && !isRunShuttingDown()) {
-        await pruneExpiredLoginReservations(scopedOptions).catch((err) => {
-          if (err?.code !== '42P01') {
-            console.warn('[AuthMaintenance] Login reservation cleanup skipped/failed:', err?.message || err);
-          }
-        });
-        await pruneExpiredLoginSecurityStates(scopedOptions).catch((err) => {
-          if (err?.code !== '42P01') {
-            console.warn('[AuthMaintenance] Login security state cleanup skipped/failed:', err?.message || err);
-          }
-        });
       }
     }
   } finally {

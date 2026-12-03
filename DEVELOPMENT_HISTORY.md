@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-03 — Parent Login Security Consolidation & Concurrency Hardening
+
+- **Schema Consolidation (`0027_consolidate_parent_login_security.sql`)**: Eliminated `parent_login_security_states` and `parent_login_reservations` by extending `parent_rate_limits` (`blocked_until`, `last_failed_at`, `state_generation`, `record_type`, `reservation_owner_key`, `binding_fingerprint`), keeping terminal lock state authoritative in `users`, and updating `migrate.ts`, `dashboard.routes.ts`, `auth-maintenance.service.ts`, and CI migration checks.
+- **Atomic Final Authorization & Consistent Locking**: Updated `login-security.service.ts` and `auth.routes.ts` so `completeLoginReservation` (`succeeded`) returns `LoginFinalizationResult` and inserts `parent_refresh_tokens` inside the same transaction after revalidating reservation, `state_generation`, account status, lock status, and `verifiedPasswordHash` under consistent lock ordering (`users` -> account `parent_rate_limits` -> reservation `parent_rate_limits` -> `parent_refresh_tokens`).
+- **CGNAT, Keying & ECDSA Ordering**: Switched real accounts to `rl:login:acct:uid:<parentId>` keys (immune to HMAC rotation), removed blanket IP blocking at `throttle5MinThreshold` (escalating to `riskLevel = 'high'` + `requiresChallenge`), normalized IPv4-mapped IPv6 hex/dotted addresses uniformly, and verified ECDSA P-256 signatures before mutating installation pinning or replay state.
+
 ## 2026-12-03 — Parent Login Security Hardening Master Correction Task
 
 - **Reservation-Based Login State Machine (`0026_parent_login_security_state_machine.sql`)**: Added `parent_login_security_states`, `parent_login_reservations`, and `parent_refresh_tokens.session_family_id`. Only confirmed `failed_password` outcomes increment `failed_attempts`; non-password errors (`invalid_proof`, `overload`, `db_error`, `cancelled`, `aborted`) never consume password attempts.

@@ -2,13 +2,12 @@ import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions, parentLoginSecurityStates } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions, parentRateLimits } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
 import { sha256, constantTimeCompare } from '../../utils/crypto-vault';
 import { clearTerminalPasswordLockInTx } from '../../services/login-security.service';
-import { hashRateLimitIdentifier } from '../../middleware/parent-rate-limiter';
 import { emailService } from '../../services/email/index';
 
 // Custom Error for Audit Persistence Failures
@@ -393,6 +392,8 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         id: parentUsers.id,
         email: parentUsers.email,
         status: parentUsers.status,
+        passwordLoginLockedAt: parentUsers.passwordLoginLockedAt,
+        passwordLoginLockReason: parentUsers.passwordLoginLockReason,
         createdAt: parentUsers.createdAt,
       })
       .from(parentUsers)
@@ -465,30 +466,22 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         Date.now() - new Date(device.lastSeenAt).getTime() <= 5 * 60 * 1000,
     }));
 
-    const emailHmac = hashRateLimitIdentifier('acct', parent.email.toLowerCase().trim());
-    const [securityState] = await db
+    const [rateLimitState] = await db
       .select({
-        terminalLockedAt: parentLoginSecurityStates.terminalLockedAt,
-        terminalLockReason: parentLoginSecurityStates.terminalLockReason,
-        failedAttempts: parentLoginSecurityStates.failedAttempts,
+        count: parentRateLimits.count,
       })
-      .from(parentLoginSecurityStates)
-      .where(
-        or(
-          eq(parentLoginSecurityStates.parentId, parent.id),
-          eq(parentLoginSecurityStates.emailHmac, emailHmac),
-        )
-      )
+      .from(parentRateLimits)
+      .where(eq(parentRateLimits.key, `rl:login:acct:uid:${parent.id}`))
       .limit(1);
 
     return reply.send({
       ...parent,
-      passwordLoginLocked: Boolean(securityState?.terminalLockedAt),
-      passwordLoginLockedAt: securityState?.terminalLockedAt
-        ? new Date(Number(securityState.terminalLockedAt)).toISOString()
+      passwordLoginLocked: Boolean(parent.passwordLoginLockedAt),
+      passwordLoginLockedAt: parent.passwordLoginLockedAt
+        ? new Date(parent.passwordLoginLockedAt).toISOString()
         : null,
-      passwordLoginLockReason: securityState?.terminalLockReason ?? null,
-      failedPasswordAttempts: securityState?.failedAttempts ?? 0,
+      passwordLoginLockReason: parent.passwordLoginLockReason ?? null,
+      failedPasswordAttempts: rateLimitState?.count ?? 0,
       childDevices: enrichedDevices,
       deviceCount: totalDevices,
       totalDevices,

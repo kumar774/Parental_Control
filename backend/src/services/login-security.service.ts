@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import { sql } from 'drizzle-orm';
 import { db } from '../db';
-import { parentUsers } from '../db/schema/parental-control';
+import { parentRefreshTokens, parentUsers } from '../db/schema/parental-control';
 import {
   getPreviousRateLimitHmacKey,
   getRateLimitHmacKey,
@@ -53,6 +53,27 @@ export type ReservationOutcome =
   | 'db_error'
   | 'cancelled'
   | 'internal_error';
+
+export interface LoginFinalizationResult {
+  authorized: boolean;
+  reason?:
+    | 'terminal_lock'
+    | 'account_suspended'
+    | 'stale_generation'
+    | 'password_changed'
+    | 'reservation_missing_or_expired'
+    | 'cooldown_active'
+    | 'failed_password'
+    | 'aborted';
+  sessionFamilyId?: string;
+  statusCode?: 401 | 403 | 429;
+  code?: string;
+  message?: string;
+  cooldownSeconds: number;
+  terminalLock: boolean;
+  retryAt?: string;
+  remainingBeforeNextCooldown: number;
+}
 
 export interface LoginAdmissionResult {
   allowed: boolean;
@@ -153,15 +174,7 @@ export function normalizeIpForRateLimit(rawIp: string): string {
   }
 
   if (net.isIPv6(trimmed)) {
-    const lower = trimmed.toLowerCase();
-    // Handle IPv4-mapped IPv6 ::ffff:a.b.c.d or ::ffff:xxxx:yyyy
-    if (lower.startsWith('::ffff:')) {
-      const rest = lower.slice(7);
-      if (net.isIPv4(rest)) return rest;
-    }
-
-    // Expand :: and embedded IPv4 suffix if present
-    let ipv6Str = lower;
+    let ipv6Str = trimmed.toLowerCase();
     const lastColon = ipv6Str.lastIndexOf(':');
     const tail = ipv6Str.slice(lastColon + 1);
     if (net.isIPv4(tail)) {
@@ -175,9 +188,23 @@ export function normalizeIpForRateLimit(rawIp: string): string {
     const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
     const right = halves.length > 1 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
     const missing = Math.max(0, 8 - (left.length + right.length));
-    const full = [...left, ...Array(missing).fill('0'), ...right].map((g) => g.padStart(4, '0'));
+    const full = [...left, ...Array(missing).fill('0'), ...right];
     if (full.length === 8) {
-      return `${full.slice(0, 4).join(':')}::/64`;
+      const nums = full.map((g) => parseInt(g, 16));
+      if (
+        nums[0] === 0 &&
+        nums[1] === 0 &&
+        nums[2] === 0 &&
+        nums[3] === 0 &&
+        nums[4] === 0 &&
+        nums[5] === 0xffff
+      ) {
+        return `${nums[6]! >> 8}.${nums[6]! & 0xff}.${nums[7]! >> 8}.${nums[7]! & 0xff}`;
+      }
+      return `${nums
+        .slice(0, 4)
+        .map((n) => n.toString(16).padStart(4, '0'))
+        .join(':')}::/64`;
     }
   }
 
@@ -245,18 +272,26 @@ export function resetLoginSecurityMemoryForTest(): void {
   memInstPinStore.clear();
 }
 
-export function getAccountKeys(normalizedEmail: string): string[] {
+export function getAccountKeys(normalizedEmail: string, parentId?: string | null): string[] {
   const currentKey = getRateLimitHmacKey();
-  const keys = [hashRateLimitIdentifier('login_acct_v2', normalizedEmail, currentKey)];
+  const keys: string[] = [];
+  if (parentId) {
+    keys.push(`rl:login:acct:uid:${parentId}`);
+  }
+  keys.push(`rl:login:acct:hmac:${hashRateLimitIdentifier('login_acct_v2', normalizedEmail, currentKey)}`);
   const prevKey = getPreviousRateLimitHmacKey();
   if (prevKey && !prevKey.equals(currentKey)) {
-    keys.push(hashRateLimitIdentifier('login_acct_v2', normalizedEmail, prevKey));
+    keys.push(`rl:login:acct:hmac:${hashRateLimitIdentifier('login_acct_v2', normalizedEmail, prevKey)}`);
   }
   return Array.from(new Set(keys));
 }
 
-function emailHmacInSql(keys: string[]) {
-  return sql`email_hmac IN (${sql.join(keys.map((k) => sql`${k}`), sql`, `)})`;
+function keyInSql(keys: string[]) {
+  return sql`"key" IN (${sql.join(keys.map((k) => sql`${k}`), sql`, `)})`;
+}
+
+function ownerKeyInSql(keys: string[]) {
+  return sql`reservation_owner_key IN (${sql.join(keys.map((k) => sql`${k}`), sql`, `)})`;
 }
 
 function hasUsableDb(): boolean {
@@ -388,29 +423,19 @@ export async function admitLoginAttempt(params: {
   const instHash = params.installationId ? hashRateLimitIdentifier('login_inst', params.installationId) : undefined;
 
   try {
-    // A. Network CGNAT-safe read-only risk & adaptive throttling check
+    // A. Network CGNAT-safe read-only risk check (never blanket-rejects shared public IPs)
     let riskLevel: 'low' | 'elevated' | 'high' = 'low';
     let requiresChallenge = false;
 
     const net5Min = await readWindowCounter(`rl:login:net5m:${ipHash}`, now);
     if (net5Min.count >= NETWORK_CGNAT_POLICY.throttle5MinThreshold) {
-      const retryAfter = Math.max(1, Math.ceil((net5Min.expiresAt - now) / 1000));
       logAuthSecurityEvent({ event: 'network_abuse', ipHash, cooldownCategory: 'network' });
-      return {
-        allowed: false,
-        statusCode: 429,
-        code: 'NETWORK_RATE_LIMITED',
-        message: `Too many login requests from your network. Please try again in ${retryAfter}s.`,
-        cooldownCategory: 'network',
-        retryAfterSeconds: retryAfter,
-        retryAt: new Date(net5Min.expiresAt).toISOString(),
-        serverTime,
-        riskLevel: 'high',
-      };
+      riskLevel = 'high';
+      requiresChallenge = true;
     }
 
     const net1Min = await readWindowCounter(`rl:login:net1m:${ipHash}`, now);
-    if (net1Min.count >= NETWORK_CGNAT_POLICY.perMinRiskThreshold) {
+    if (net1Min.count >= NETWORK_CGNAT_POLICY.perMinRiskThreshold && riskLevel === 'low') {
       riskLevel = 'elevated';
     }
     const netDistinct = await readDistinctAccountCount(`rl:login:net_accts:${ipHash}`, now);
@@ -469,80 +494,83 @@ export async function admitLoginAttempt(params: {
 
     if (hasUsableDb()) {
       const result = await db.transaction(async (tx) => {
-        // Check durable users.password_login_locked_at
-        const [lockedUser] = await tx
-          .select({
-            id: parentUsers.id,
-            passwordLoginLockedAt: parentUsers.passwordLoginLockedAt,
-          })
-          .from(parentUsers)
-          .where(sql`LOWER(${parentUsers.email}) = ${params.normalizedEmail}`)
-          .limit(1);
+        // Lock Order 1: users
+        const userRes = await tx.execute<{
+          id: string;
+          password_login_locked_at: Date | string | null;
+        }>(sql`
+          SELECT id, password_login_locked_at
+          FROM users
+          WHERE LOWER(email) = ${params.normalizedEmail}
+          LIMIT 1
+          FOR UPDATE;
+        `);
+        const lockedUser = ((userRes as any).rows ?? userRes)[0];
 
-        if (lockedUser?.passwordLoginLockedAt) {
+        if (lockedUser?.password_login_locked_at) {
           return { kind: 'terminal_lock' as const };
         }
 
-        // Ensure primary state row exists; migrate any previous-key state seamlessly (Task 17)
+        const resolvedKeys = getAccountKeys(params.normalizedEmail, lockedUser?.id);
+        const ownerKey = resolvedKeys[0]!;
+        const sortedKeys = [...resolvedKeys].sort();
+
+        // Ensure canonical account row exists in parent_rate_limits
         await tx.execute(sql`
-          INSERT INTO parent_login_security_states (
-            email_hmac, parent_id, failed_attempts, blocked_until, retention_expires_at, state_version, reset_generation
+          INSERT INTO parent_rate_limits (
+            "key", "count", "window_started_at", "expires_at", "blocked_until",
+            "last_failed_at", "state_generation", "record_type"
           )
-          VALUES (${primaryKey}, ${lockedUser?.id ?? null}, 0, 0, 0, 1, 1)
-          ON CONFLICT (email_hmac) DO NOTHING;
+          VALUES (${ownerKey}, 0, ${now}, ${now + FAILURE_DECAY_MS}, 0, NULL, 1, 'login_account')
+          ON CONFLICT ("key") DO NOTHING;
         `);
 
-        // Lock all key variants (current + previous) in consistent order to prevent key-rotation bypass
-        const sortedKeys = [...acctKeys].sort();
+        // Lock Order 2: account rows in parent_rate_limits
         const stateRes = await tx.execute<{
-          email_hmac: string;
-          failed_attempts: number;
+          key: string;
+          count: number;
           last_failed_at: string | number | null;
           blocked_until: string | number;
-          retention_expires_at: string | number;
-          terminal_locked_at: string | number | null;
-          reset_generation: string | number;
+          expires_at: string | number;
+          state_generation: string | number | null;
         }>(sql`
-          SELECT email_hmac, failed_attempts, last_failed_at, blocked_until, retention_expires_at,
-                 terminal_locked_at, reset_generation
-          FROM parent_login_security_states
-          WHERE ${emailHmacInSql(sortedKeys)}
-          ORDER BY email_hmac ASC
+          SELECT "key", "count", last_failed_at, blocked_until, expires_at, state_generation
+          FROM parent_rate_limits
+          WHERE ${keyInSql(sortedKeys)} AND record_type = 'login_account'
+          ORDER BY "key" ASC
           FOR UPDATE;
         `);
         const rows = (stateRes as any).rows ?? stateRes;
         let failedAttempts = 0;
         let blockedUntil = 0;
-        let terminalLockedAt: number | null = null;
         let resetGeneration = 1;
 
         for (const r of rows) {
-          const rTerm = r.terminal_locked_at != null ? Number(r.terminal_locked_at) : null;
-          if (rTerm != null) terminalLockedAt = Math.max(terminalLockedAt ?? 0, rTerm);
           const rBlocked = Number(r.blocked_until || 0);
           if (rBlocked > blockedUntil) blockedUntil = rBlocked;
           const rLast = r.last_failed_at != null ? Number(r.last_failed_at) : null;
-          const rRet = Number(r.retention_expires_at || 0);
-          const isDecayed = rTerm == null && rRet > 0 && rRet <= now && (rLast == null || now - rLast >= FAILURE_DECAY_MS);
+          const rExp = Number(r.expires_at || 0);
+          const isDecayed =
+            rBlocked <= now && rExp > 0 && rExp <= now && (rLast == null || now - rLast >= FAILURE_DECAY_MS);
           if (!isDecayed) {
-            failedAttempts = Math.max(failedAttempts, Number(r.failed_attempts || 0));
+            failedAttempts = Math.max(failedAttempts, Number(r.count || 0));
           }
-          resetGeneration = Math.max(resetGeneration, Number(r.reset_generation || 1));
+          resetGeneration = Math.max(resetGeneration, Number(r.state_generation || 1));
         }
 
-        if (terminalLockedAt != null) {
+        if (!lockedUser && failedAttempts >= TERMINAL_LOCK_THRESHOLD && blockedUntil > now) {
           return { kind: 'terminal_lock' as const };
         }
         if (blockedUntil > now) {
           return { kind: 'cooldown' as const, blockedUntil };
         }
 
-        // Count active pending non-expired reservations across keys
+        // Lock Order 3: reservation rows in parent_rate_limits
         const pendingRes = await tx.execute<{ cnt: number }>(sql`
           SELECT count(*)::int AS cnt
-          FROM parent_login_reservations
-          WHERE ${emailHmacInSql(sortedKeys)}
-            AND status = 'pending'
+          FROM parent_rate_limits
+          WHERE record_type = 'login_reservation'
+            AND ${ownerKeyInSql(sortedKeys)}
             AND expires_at > ${now};
         `);
         const pendingRow = (pendingRes as any).rows ? (pendingRes as any).rows[0] : (pendingRes as any)[0];
@@ -553,9 +581,16 @@ export async function admitLoginAttempt(params: {
           return { kind: 'budget_exceeded' as const };
         }
 
+        const resKey = `rl:login:res:${reservationId}`;
         await tx.execute(sql`
-          INSERT INTO parent_login_reservations (id, email_hmac, reset_generation, status, expires_at, created_at)
-          VALUES (${reservationId}, ${primaryKey}, ${resetGeneration}, 'pending', ${resExpiresAt}, ${now});
+          INSERT INTO parent_rate_limits (
+            "key", "count", "window_started_at", "expires_at", "blocked_until",
+            "state_generation", "record_type", "reservation_owner_key"
+          )
+          VALUES (
+            ${resKey}, 1, ${now}, ${resExpiresAt}, 0,
+            ${resetGeneration}, 'login_reservation', ${ownerKey}
+          );
         `);
 
         return {
@@ -780,14 +815,17 @@ export async function completeLoginReservation(params: {
   rawIp: string;
   installationId?: string;
   parentId?: string | null;
-}): Promise<{
-  cooldownSeconds: number;
-  terminalLock: boolean;
-  retryAt?: string;
-  remainingBeforeNextCooldown: number;
-}> {
+  verifiedPasswordHash?: string;
+  sessionInsert?: {
+    sessionFamilyId: string;
+    tokenHash: string;
+    deviceInfo: string;
+    ipAddress: string;
+    expiresAt: Date;
+  };
+}): Promise<LoginFinalizationResult> {
   const now = getSecurityNowMs();
-  const acctKeys = getAccountKeys(params.normalizedEmail);
+  const acctKeys = getAccountKeys(params.normalizedEmail, params.parentId);
   const primaryKey = acctKeys[0]!;
   const emailLogHash = hashRateLimitIdentifier('login_email', params.normalizedEmail);
   const ipHash = hashRateLimitIdentifier('login_ip', normalizeIpForRateLimit(params.rawIp));
@@ -795,9 +833,8 @@ export async function completeLoginReservation(params: {
 
   const isConfirmedFailure = params.outcome === 'failed_password';
   const isSuccess = params.outcome === 'succeeded';
-  const finalStatus = isConfirmedFailure ? 'failed_password' : isSuccess ? 'succeeded' : 'aborted';
 
-  // Record network/installation abuse metrics ONLY on confirmed failed password or invalid proof
+  // Record network/installation abuse metrics ONLY on confirmed failed password
   if (isConfirmedFailure) {
     await incrementWindowCounter(`rl:login:net1m:${ipHash}`, 60 * 1000, now);
     await incrementWindowCounter(`rl:login:net5m:${ipHash}`, 5 * 60 * 1000, now);
@@ -813,135 +850,252 @@ export async function completeLoginReservation(params: {
     // Non-password outcomes (overload, invalid proof, db error, cancelled, etc.) NEVER touch account failure state
     if (params.reservationId) {
       if (hasUsableDb()) {
+        const resKey = `rl:login:res:${params.reservationId}`;
         await db.execute(sql`
-          UPDATE parent_login_reservations
-          SET status = ${finalStatus}
-          WHERE id = ${params.reservationId} AND status = 'pending';
+          DELETE FROM parent_rate_limits
+          WHERE "key" = ${resKey} AND record_type = 'login_reservation';
         `);
       } else {
         const res = memReservations.get(params.reservationId);
         if (res && res.status === 'pending') res.status = 'aborted';
       }
     }
-    return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 0 };
+    return { authorized: false, reason: 'aborted', cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 0 };
   }
 
   if (hasUsableDb()) {
-    return db.transaction(async (tx) => {
-      let reservationResetGen: number | null = null;
-      if (params.reservationId) {
-        const resUpdate = await tx.execute<{ email_hmac: string; reset_generation: string | number }>(sql`
-          UPDATE parent_login_reservations
-          SET status = ${finalStatus}
-          WHERE id = ${params.reservationId} AND status = 'pending'
-          RETURNING email_hmac, reset_generation;
-        `);
-        const row = (resUpdate as any).rows ? (resUpdate as any).rows[0] : (resUpdate as any)[0];
-        if (!row) {
-          // Already finalized (idempotent)
-          return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 0 };
-        }
-        reservationResetGen = Number(row.reset_generation);
-      }
+    return db.transaction(async (tx): Promise<LoginFinalizationResult> => {
+      // Lock Order 1: users
+      const userRes = await tx.execute<{
+        id: string;
+        password_hash: string | null;
+        status: string;
+        password_login_locked_at: Date | string | null;
+      }>(sql`
+        SELECT id, password_hash, status, password_login_locked_at
+        FROM users
+        WHERE LOWER(email) = ${params.normalizedEmail}
+        LIMIT 1
+        FOR UPDATE;
+      `);
+      const lockedUser = ((userRes as any).rows ?? userRes)[0];
 
-      const sortedKeys = [...acctKeys].sort();
+      const resolvedKeys = getAccountKeys(params.normalizedEmail, lockedUser?.id ?? params.parentId);
+      const ownerKey = resolvedKeys[0]!;
+      const sortedKeys = [...resolvedKeys].sort();
+
+      // Lock Order 2: account rows in parent_rate_limits
       const stateRes = await tx.execute<{
-        email_hmac: string;
-        parent_id: string | null;
-        failed_attempts: number;
+        key: string;
+        count: number;
         last_failed_at: string | number | null;
         blocked_until: string | number;
-        retention_expires_at: string | number;
-        terminal_locked_at: string | number | null;
-        state_version: string | number;
-        reset_generation: string | number;
+        expires_at: string | number;
+        state_generation: string | number | null;
       }>(sql`
-        SELECT email_hmac, parent_id, failed_attempts, last_failed_at, blocked_until,
-               retention_expires_at, terminal_locked_at, state_version, reset_generation
-        FROM parent_login_security_states
-        WHERE ${emailHmacInSql(sortedKeys)}
-        ORDER BY email_hmac ASC
+        SELECT "key", "count", last_failed_at, blocked_until, expires_at, state_generation
+        FROM parent_rate_limits
+        WHERE ${keyInSql(sortedKeys)} AND record_type = 'login_account'
+        ORDER BY "key" ASC
         FOR UPDATE;
       `);
       const rows = (stateRes as any).rows ?? stateRes;
-      const primaryRow = rows.find((r: any) => r.email_hmac === primaryKey) ?? rows[0];
-      const currentResetGen = primaryRow ? Number(primaryRow.reset_generation) : 1;
+      const primaryRow = rows.find((r: any) => r.key === ownerKey) ?? rows[0];
+      let currentResetGen = 1;
+      let maxBlockedUntil = 0;
+      for (const r of rows) {
+        currentResetGen = Math.max(currentResetGen, Number(r.state_generation || 1));
+        maxBlockedUntil = Math.max(maxBlockedUntil, Number(r.blocked_until || 0));
+      }
+
+      // Lock Order 3: consume reservation atomically
+      if (params.reservationId) {
+        const resKey = `rl:login:res:${params.reservationId}`;
+        const resDel = await tx.execute<{ state_generation: string | number | null; expires_at: string | number }>(sql`
+          DELETE FROM parent_rate_limits
+          WHERE "key" = ${resKey} AND record_type = 'login_reservation'
+          RETURNING state_generation, expires_at;
+        `);
+        const resRow = (resDel as any).rows ? (resDel as any).rows[0] : (resDel as any)[0];
+        if (!resRow || Number(resRow.expires_at) <= now) {
+          return {
+            authorized: false,
+            reason: 'reservation_missing_or_expired',
+            statusCode: 401,
+            code: 'LOGIN_SESSION_EXPIRED',
+            message: 'Sign-in attempt expired or already completed. Please try again.',
+            cooldownSeconds: 0,
+            terminalLock: false,
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+        if (Number(resRow.state_generation || 1) !== currentResetGen) {
+          return {
+            authorized: false,
+            reason: 'stale_generation',
+            statusCode: 401,
+            code: 'LOGIN_SESSION_EXPIRED',
+            message: 'Sign-in attempt superseded. Please try again.',
+            cooldownSeconds: 0,
+            terminalLock: false,
+            remainingBeforeNextCooldown: 5,
+          };
+        }
+      }
 
       if (isSuccess) {
+        if (!lockedUser) {
+          return {
+            authorized: false,
+            reason: 'reservation_missing_or_expired',
+            statusCode: 401,
+            code: 'UNAUTHORIZED',
+            message: 'Incorrect email or password.',
+            cooldownSeconds: 0,
+            terminalLock: false,
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+        if (lockedUser.password_login_locked_at != null) {
+          return {
+            authorized: false,
+            reason: 'terminal_lock',
+            statusCode: 429,
+            code: 'PASSWORD_LOGIN_LOCKED',
+            message: 'Password sign-in is locked after too many incorrect attempts. Reset your password or contact support to unlock.',
+            cooldownSeconds: 0,
+            terminalLock: true,
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+        if (lockedUser.status !== 'active') {
+          return {
+            authorized: false,
+            reason: 'account_suspended',
+            statusCode: 403,
+            code: 'ACCOUNT_SUSPENDED',
+            message: 'Account suspended. Please contact support.',
+            cooldownSeconds: 0,
+            terminalLock: false,
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+        if (params.verifiedPasswordHash !== undefined && lockedUser.password_hash !== params.verifiedPasswordHash) {
+          return {
+            authorized: false,
+            reason: 'password_changed',
+            statusCode: 401,
+            code: 'PASSWORD_CHANGED',
+            message: 'Credentials changed during sign-in. Please try again.',
+            cooldownSeconds: 0,
+            terminalLock: false,
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+        if (maxBlockedUntil > now) {
+          const retryAfter = Math.max(1, Math.ceil((maxBlockedUntil - now) / 1000));
+          return {
+            authorized: false,
+            reason: 'cooldown_active',
+            statusCode: 429,
+            code: 'LOGIN_COOLDOWN_ACTIVE',
+            message: `Too many incorrect attempts. Please try again in ${retryAfter} seconds.`,
+            cooldownSeconds: retryAfter,
+            terminalLock: false,
+            retryAt: new Date(maxBlockedUntil).toISOString(),
+            remainingBeforeNextCooldown: 0,
+          };
+        }
+
+        const nextGen = currentResetGen + 1;
         await tx.execute(sql`
-          UPDATE parent_login_security_states
-          SET failed_attempts = 0,
-              last_failed_at = NULL,
-              blocked_until = 0,
-              retention_expires_at = 0,
-              terminal_locked_at = NULL,
-              terminal_lock_reason = NULL,
-              state_version = state_version + 1,
-              reset_generation = reset_generation + 1,
-              updated_at = NOW()
-          WHERE ${emailHmacInSql(sortedKeys)};
+          INSERT INTO parent_rate_limits (
+            "key", "count", "window_started_at", "expires_at", "blocked_until",
+            "last_failed_at", "state_generation", "record_type"
+          )
+          VALUES (${ownerKey}, 0, ${now}, ${now + FAILURE_DECAY_MS}, 0, NULL, ${nextGen}, 'login_account')
+          ON CONFLICT ("key") DO UPDATE
+          SET "count" = 0,
+              "last_failed_at" = NULL,
+              "blocked_until" = 0,
+              "expires_at" = ${now + FAILURE_DECAY_MS},
+              "state_generation" = ${nextGen};
         `);
-        // Invalidate any other in-flight reservations
         await tx.execute(sql`
-          UPDATE parent_login_reservations
-          SET status = 'aborted'
-          WHERE ${emailHmacInSql(sortedKeys)} AND status = 'pending';
+          UPDATE parent_rate_limits
+          SET "count" = 0,
+              "last_failed_at" = NULL,
+              "blocked_until" = 0,
+              "expires_at" = ${now + FAILURE_DECAY_MS},
+              "state_generation" = ${nextGen}
+          WHERE ${keyInSql(sortedKeys)} AND record_type = 'login_account';
         `);
-        return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
+        await tx.execute(sql`
+          DELETE FROM parent_rate_limits
+          WHERE record_type = 'login_reservation'
+            AND ${ownerKeyInSql(sortedKeys)};
+        `);
+
+        // Lock Order 4: create session atomically inside finalization TX
+        if (params.sessionInsert) {
+          await tx.insert(parentRefreshTokens).values({
+            parentId: lockedUser.id,
+            tokenHash: params.sessionInsert.tokenHash,
+            sessionFamilyId: params.sessionInsert.sessionFamilyId,
+            deviceInfo: params.sessionInsert.deviceInfo,
+            ipAddress: params.sessionInsert.ipAddress,
+            expiresAt: params.sessionInsert.expiresAt,
+          });
+        }
+
+        return {
+          authorized: true,
+          sessionFamilyId: params.sessionInsert?.sessionFamilyId,
+          cooldownSeconds: 0,
+          terminalLock: false,
+          remainingBeforeNextCooldown: 5,
+        };
       }
 
       // Confirmed incorrect password:
-      // 1. Stale generation check: if login succeeded or unlocked since reservation started, ignore stale failure
-      if (reservationResetGen !== null && reservationResetGen !== currentResetGen) {
-        return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
-      }
-
-      const existingTerm = primaryRow?.terminal_locked_at != null ? Number(primaryRow.terminal_locked_at) : null;
-      if (existingTerm != null) {
-        // Never overwrite an existing terminal lock
-        return { cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
+      if (lockedUser?.password_login_locked_at != null) {
+        return { authorized: false, reason: 'terminal_lock', cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
       }
 
       const lastFailed = primaryRow?.last_failed_at != null ? Number(primaryRow.last_failed_at) : null;
-      const retExp = Number(primaryRow?.retention_expires_at || 0);
-      const decayed = retExp > 0 && retExp <= now && (lastFailed == null || now - lastFailed >= FAILURE_DECAY_MS);
-      const baseAttempts = decayed ? 0 : Number(primaryRow?.failed_attempts || 0);
+      const retExp = Number(primaryRow?.expires_at || 0);
+      const decayed =
+        maxBlockedUntil <= now && retExp > 0 && retExp <= now && (lastFailed == null || now - lastFailed >= FAILURE_DECAY_MS);
+      const baseAttempts = decayed ? 0 : Number(primaryRow?.count || 0);
       const nextAttempts = baseAttempts + 1;
       const cooldownSec = cooldownSecondsForAttempts(nextAttempts);
       const terminalLock = nextAttempts >= TERMINAL_LOCK_THRESHOLD;
       const candidateBlockedUntil = cooldownSec > 0 ? now + cooldownSec * 1000 : 0;
-      const existingBlocked = Number(primaryRow?.blocked_until || 0);
-      // Never allow an older concurrent request to shorten a newer active cooldown
-      const nextBlockedUntil = Math.max(existingBlocked, candidateBlockedUntil);
+      const nextBlockedUntil = Math.max(maxBlockedUntil, candidateBlockedUntil);
       const nextRetention = terminalLock
-        ? params.parentId
-          ? 0
+        ? lockedUser
+          ? now + FAILURE_DECAY_MS
           : now + NONEXISTENT_TERMINAL_RETENTION_MS
         : now + FAILURE_DECAY_MS;
 
       await tx.execute(sql`
-        INSERT INTO parent_login_security_states (
-          email_hmac, parent_id, failed_attempts, last_failed_at, blocked_until,
-          retention_expires_at, terminal_locked_at, terminal_lock_reason, state_version, reset_generation, updated_at
+        INSERT INTO parent_rate_limits (
+          "key", "count", "window_started_at", "expires_at", "blocked_until",
+          "last_failed_at", "state_generation", "record_type"
         )
         VALUES (
-          ${primaryKey}, ${params.parentId ?? null}, ${nextAttempts}, ${now}, ${nextBlockedUntil},
-          ${nextRetention}, ${terminalLock ? now : null}, ${terminalLock ? 'CONSECUTIVE_FAILED_LOGINS' : null},
-          1, ${currentResetGen}, NOW()
+          ${ownerKey}, ${nextAttempts}, ${now}, ${nextRetention}, ${nextBlockedUntil},
+          ${now}, ${currentResetGen}, 'login_account'
         )
-        ON CONFLICT (email_hmac) DO UPDATE
-        SET parent_id = COALESCE(parent_login_security_states.parent_id, EXCLUDED.parent_id),
-            failed_attempts = ${nextAttempts},
-            last_failed_at = ${now},
-            blocked_until = GREATEST(parent_login_security_states.blocked_until, ${nextBlockedUntil}),
-            retention_expires_at = ${nextRetention},
-            terminal_locked_at = COALESCE(parent_login_security_states.terminal_locked_at, ${terminalLock ? now : null}),
-            terminal_lock_reason = COALESCE(parent_login_security_states.terminal_lock_reason, ${terminalLock ? 'CONSECUTIVE_FAILED_LOGINS' : null}),
-            state_version = parent_login_security_states.state_version + 1,
-            updated_at = NOW();
+        ON CONFLICT ("key") DO UPDATE
+        SET "count" = ${nextAttempts},
+            "last_failed_at" = ${now},
+            "blocked_until" = GREATEST(parent_rate_limits.blocked_until, ${nextBlockedUntil}),
+            "expires_at" = ${nextRetention},
+            "state_generation" = ${currentResetGen};
       `);
 
-      if (terminalLock && params.parentId) {
+      if (terminalLock && lockedUser) {
         await tx
           .update(parentUsers)
           .set({
@@ -962,6 +1116,8 @@ export async function completeLoginReservation(params: {
 
       const effectiveCooldown = nextBlockedUntil > now ? Math.ceil((nextBlockedUntil - now) / 1000) : 0;
       return {
+        authorized: false,
+        reason: 'failed_password',
         cooldownSeconds: effectiveCooldown,
         terminalLock,
         ...(effectiveCooldown > 0 ? { retryAt: new Date(nextBlockedUntil).toISOString() } : {}),
@@ -973,12 +1129,44 @@ export async function completeLoginReservation(params: {
   // In-memory path
   if (params.reservationId) {
     const res = memReservations.get(params.reservationId);
-    if (!res || res.status !== 'pending') {
-      return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 0 };
+    if (!res || res.status !== 'pending' || res.expiresAt <= now) {
+      return {
+        authorized: false,
+        reason: 'reservation_missing_or_expired',
+        statusCode: 401,
+        code: 'LOGIN_SESSION_EXPIRED',
+        message: 'Sign-in attempt expired or already completed. Please try again.',
+        cooldownSeconds: 0,
+        terminalLock: false,
+        remainingBeforeNextCooldown: 0,
+      };
     }
     res.status = isSuccess ? 'succeeded' : 'failed_password';
     const state = memStates.get(primaryKey);
     if (isSuccess) {
+      if (state && res.resetGeneration !== state.resetGeneration) {
+        return {
+          authorized: false,
+          reason: 'stale_generation',
+          statusCode: 401,
+          code: 'LOGIN_SESSION_EXPIRED',
+          message: 'Sign-in attempt superseded. Please try again.',
+          cooldownSeconds: 0,
+          terminalLock: false,
+          remainingBeforeNextCooldown: 5,
+        };
+      }
+      if (state?.terminalLockedAt != null) {
+        return {
+          authorized: false,
+          reason: 'terminal_lock',
+          statusCode: 429,
+          code: 'PASSWORD_LOGIN_LOCKED',
+          cooldownSeconds: 0,
+          terminalLock: true,
+          remainingBeforeNextCooldown: 0,
+        };
+      }
       if (state) {
         state.failedAttempts = 0;
         state.lastFailedAt = null;
@@ -992,10 +1180,16 @@ export async function completeLoginReservation(params: {
       for (const r of memReservations.values()) {
         if (acctKeys.includes(r.emailHmac) && r.status === 'pending') r.status = 'aborted';
       }
-      return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
+      return {
+        authorized: true,
+        sessionFamilyId: params.sessionInsert?.sessionFamilyId,
+        cooldownSeconds: 0,
+        terminalLock: false,
+        remainingBeforeNextCooldown: 5,
+      };
     }
     if (state && res.resetGeneration !== state.resetGeneration) {
-      return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
+      return { authorized: false, reason: 'stale_generation', cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
     }
   }
 
@@ -1017,6 +1211,9 @@ export async function completeLoginReservation(params: {
   }
 
   if (isSuccess) {
+    if (state.terminalLockedAt != null) {
+      return { authorized: false, reason: 'terminal_lock', statusCode: 429, cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
+    }
     state.failedAttempts = 0;
     state.lastFailedAt = null;
     state.blockedUntil = 0;
@@ -1025,11 +1222,17 @@ export async function completeLoginReservation(params: {
     state.terminalLockReason = null;
     state.stateVersion += 1;
     state.resetGeneration += 1;
-    return { cooldownSeconds: 0, terminalLock: false, remainingBeforeNextCooldown: 5 };
+    return {
+      authorized: true,
+      sessionFamilyId: params.sessionInsert?.sessionFamilyId,
+      cooldownSeconds: 0,
+      terminalLock: false,
+      remainingBeforeNextCooldown: 5,
+    };
   }
 
   if (state.terminalLockedAt != null) {
-    return { cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
+    return { authorized: false, reason: 'terminal_lock', cooldownSeconds: 0, terminalLock: true, remainingBeforeNextCooldown: 0 };
   }
 
   const decayed =
@@ -1066,6 +1269,8 @@ export async function completeLoginReservation(params: {
 
   const effectiveCooldown = state.blockedUntil > now ? Math.ceil((state.blockedUntil - now) / 1000) : 0;
   return {
+    authorized: false,
+    reason: 'failed_password',
     cooldownSeconds: effectiveCooldown,
     terminalLock,
     ...(effectiveCooldown > 0 ? { retryAt: new Date(state.blockedUntil).toISOString() } : {}),
@@ -1087,10 +1292,10 @@ export async function clearTerminalPasswordLockInTx(
   },
 ): Promise<void> {
   const now = getSecurityNowMs();
-  const acctKeys = getAccountKeys(params.normalizedEmail);
   const emailLogHash = hashRateLimitIdentifier('login_email', params.normalizedEmail);
 
-  await tx
+  // Lock Order 1: users
+  const updatedUsers = await tx
     .update(parentUsers)
     .set({
       passwordLoginLockedAt: null,
@@ -1098,26 +1303,28 @@ export async function clearTerminalPasswordLockInTx(
       passwordLoginUnlockedAt: new Date(now),
       updatedAt: new Date(now),
     })
-    .where(sql`LOWER(${parentUsers.email}) = ${params.normalizedEmail}`);
+    .where(sql`LOWER(${parentUsers.email}) = ${params.normalizedEmail}`)
+    .returning({ id: parentUsers.id });
+  const unlockedUserId = updatedUsers?.[0]?.id ?? null;
 
+  const sortedKeys = getAccountKeys(params.normalizedEmail, unlockedUserId).sort();
+
+  // Lock Order 2: account rows in parent_rate_limits
   await tx.execute(sql`
-    UPDATE parent_login_security_states
-    SET failed_attempts = 0,
-        last_failed_at = NULL,
-        blocked_until = 0,
-        retention_expires_at = 0,
-        terminal_locked_at = NULL,
-        terminal_lock_reason = NULL,
-        state_version = state_version + 1,
-        reset_generation = reset_generation + 1,
-        updated_at = NOW()
-    WHERE ${emailHmacInSql(acctKeys)};
+    UPDATE parent_rate_limits
+    SET "count" = 0,
+        "last_failed_at" = NULL,
+        "blocked_until" = 0,
+        "expires_at" = ${now + FAILURE_DECAY_MS},
+        "state_generation" = COALESCE(state_generation, 1) + 1
+    WHERE ${keyInSql(sortedKeys)} AND record_type = 'login_account';
   `);
 
+  // Lock Order 3: delete pending reservations in parent_rate_limits
   await tx.execute(sql`
-    UPDATE parent_login_reservations
-    SET status = 'aborted'
-    WHERE ${emailHmacInSql(acctKeys)} AND status = 'pending';
+    DELETE FROM parent_rate_limits
+    WHERE record_type = 'login_reservation'
+      AND ${ownerKeyInSql(sortedKeys)};
   `);
 
   logAuthSecurityEvent({
@@ -1207,12 +1414,13 @@ export async function issueInstallationChallenge(params: {
   const pinKey = `rl:inst_pin:${instHash}`;
   if (hasUsableDb()) {
     try {
-      const existingPin = await db.execute<{ window_started_at: string | number }>(sql`
-        SELECT window_started_at FROM parent_rate_limits WHERE "key" = ${pinKey} LIMIT 1;
+      const existingPin = await db.execute<{ binding_fingerprint: string | null }>(sql`
+        SELECT binding_fingerprint FROM parent_rate_limits
+        WHERE "key" = ${pinKey} AND record_type = 'installation_binding'
+        LIMIT 1;
       `);
       const pinRow = (existingPin as any).rows ? (existingPin as any).rows[0] : (existingPin as any)[0];
-      const expectedPinTag = parseInt(pubHash.slice(0, 12), 16);
-      if (pinRow && Number(pinRow.window_started_at) !== expectedPinTag) {
+      if (pinRow?.binding_fingerprint && pinRow.binding_fingerprint !== pubHash) {
         logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
         return null;
       }
@@ -1278,73 +1486,81 @@ export async function verifyInstallationEcdsaProof(params: {
     return false;
   }
 
-  // Prevent arbitrary public key substitution for an already-pinned installationId
-  const instHash = hashRateLimitIdentifier('login_inst', params.installationId);
-  const pinKey = `rl:inst_pin:${instHash}`;
-  if (hasUsableDb()) {
-    try {
-      const existingPin = await db.execute<{ count: number; window_started_at: string | number }>(sql`
-        SELECT count, window_started_at FROM parent_rate_limits WHERE "key" = ${pinKey} LIMIT 1;
-      `);
-      const pinRow = (existingPin as any).rows ? (existingPin as any).rows[0] : (existingPin as any)[0];
-      const expectedPinTag = parseInt(pubHash.slice(0, 12), 16);
-      if (pinRow) {
-        if (Number(pinRow.window_started_at) !== expectedPinTag) {
-          logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-          return false;
-        }
-      } else {
-        await db.execute(sql`
-          INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at")
-          VALUES (${pinKey}, 1, ${expectedPinTag}, ${now + 365 * 24 * 60 * 60 * 1000})
-          ON CONFLICT ("key") DO NOTHING;
-        `);
-      }
-    } catch {
-      if (isProductionRateLimiting()) return false;
-    }
-  } else {
-    const pinned = memInstPinStore.get(instHash);
-    if (pinned && pinned !== pubHash) {
-      logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
-      return false;
-    }
-    memInstPinStore.set(instHash, pubHash);
-  }
-
-  // Single-use atomic replay consumption
-  const replayKey = `rl:challenge_used:${hashRateLimitIdentifier('challenge', parsed.n)}`;
-  if (hasUsableDb()) {
-    try {
-      const inserted = await db.execute(sql`
-        INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at")
-        VALUES (${replayKey}, 1, ${now}, ${parsed.e})
-        ON CONFLICT ("key") DO NOTHING
-        RETURNING "key";
-      `);
-      const rows = (inserted as any).rows ?? (Array.isArray(inserted) ? inserted : []);
-      if (rows.length === 0) {
-        logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
-        return false;
-      }
-    } catch {
-      if (isProductionRateLimiting()) return false;
-    }
-  } else {
-    if (memChallengeStore.has(parsed.n)) {
-      logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
-      return false;
-    }
-    memChallengeStore.set(parsed.n, parsed.e);
-  }
-
+  // 1. Verify ECDSA P-256 signature BEFORE mutating any DB binding or replay state
   try {
     const canonical = `${params.operation}|${params.installationId}|${params.challenge}`;
     const verifier = crypto.createVerify('SHA256');
     verifier.update(canonical);
     verifier.end();
-    return verifier.verify(keyObj, Buffer.from(params.signatureBase64, 'base64'));
+    if (!verifier.verify(keyObj, Buffer.from(params.signatureBase64, 'base64'))) {
+      return false;
+    }
   } catch {
     return false;
   }
+
+  // 2. Atomically bind full 64-char SHA-256 fingerprint and consume single-use challenge nonce
+  const instHash = hashRateLimitIdentifier('login_inst', params.installationId);
+  const pinKey = `rl:inst_pin:${instHash}`;
+  const replayKey = `rl:challenge_used:${hashRateLimitIdentifier('challenge', parsed.n)}`;
+
+  if (hasUsableDb()) {
+    try {
+      return await db.transaction(async (tx) => {
+        await tx.execute(sql`
+          INSERT INTO parent_rate_limits (
+            "key", "count", "window_started_at", "expires_at", "blocked_until",
+            "record_type", "binding_fingerprint"
+          )
+          VALUES (
+            ${pinKey}, 1, ${now}, ${now + 365 * 24 * 60 * 60 * 1000}, 0,
+            'installation_binding', ${pubHash}
+          )
+          ON CONFLICT ("key") DO NOTHING;
+        `);
+
+        const pinRes = await tx.execute<{ binding_fingerprint: string | null }>(sql`
+          SELECT binding_fingerprint FROM parent_rate_limits
+          WHERE "key" = ${pinKey} AND record_type = 'installation_binding'
+          FOR UPDATE;
+        `);
+        const pinRow = (pinRes as any).rows ? (pinRes as any).rows[0] : (pinRes as any)[0];
+        if (!pinRow || pinRow.binding_fingerprint !== pubHash) {
+          logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+          return false;
+        }
+
+        const inserted = await tx.execute(sql`
+          INSERT INTO parent_rate_limits (
+            "key", "count", "window_started_at", "expires_at", "blocked_until", "record_type"
+          )
+          VALUES (${replayKey}, 1, ${now}, ${parsed.e}, 0, 'challenge_replay')
+          ON CONFLICT ("key") DO NOTHING
+          RETURNING "key";
+        `);
+        const rows = (inserted as any).rows ?? (Array.isArray(inserted) ? inserted : []);
+        if (rows.length === 0) {
+          logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
+          return false;
+        }
+
+        return true;
+      });
+    } catch {
+      return !isProductionRateLimiting();
+    }
+  }
+
+  const pinned = memInstPinStore.get(instHash);
+  if (pinned && pinned !== pubHash) {
+    logAuthSecurityEvent({ event: 'invalid_installation_proof', installationHash: instHash, reason: 'pub_key_mismatch' });
+    return false;
+  }
+  if (memChallengeStore.has(parsed.n)) {
+    logAuthSecurityEvent({ event: 'replayed_installation_proof', installationHash: instHash });
+    return false;
+  }
+  memInstPinStore.set(instHash, pubHash);
+  memChallengeStore.set(parsed.n, parsed.e);
+  return true;
 }

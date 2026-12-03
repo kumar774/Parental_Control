@@ -275,11 +275,24 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_expires_at' },
   ],
   '0026_parent_login_security_state_machine.sql': [
-    { type: 'table', name: 'parent_login_security_states' },
-    { type: 'table', name: 'parent_login_reservations' },
+    { type: 'table', name: 'parent_login_security_states', retiredIn: '0027_consolidate_parent_login_security.sql' },
+    { type: 'table', name: 'parent_login_reservations', retiredIn: '0027_consolidate_parent_login_security.sql' },
     { type: 'column', table: 'parent_refresh_tokens', name: 'session_family_id', isNullable: 'YES' },
-    { type: 'index', table: 'parent_login_security_states', name: 'idx_plss_retention_expires_at' },
-    { type: 'index', table: 'parent_login_reservations', name: 'idx_plr_expires_at' },
+    { type: 'index', table: 'parent_login_security_states', name: 'idx_plss_retention_expires_at', retiredIn: '0027_consolidate_parent_login_security.sql' },
+    { type: 'index', table: 'parent_login_reservations', name: 'idx_plr_expires_at', retiredIn: '0027_consolidate_parent_login_security.sql' },
+  ],
+  '0027_consolidate_parent_login_security.sql': [
+    { type: 'column', table: 'parent_rate_limits', name: 'blocked_until', isNullable: 'NO' },
+    { type: 'column', table: 'parent_rate_limits', name: 'last_failed_at', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'state_generation', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'record_type', isNullable: 'NO' },
+    { type: 'column', table: 'parent_rate_limits', name: 'reservation_owner_key', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'binding_fingerprint', isNullable: 'YES' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_type_expires' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_res_owner_exp' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_record_type_check' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_count_nonneg_check' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_reservation_owner_check' },
   ],
 };
 
@@ -685,6 +698,19 @@ export async function runMigrations(customClient?: any, options: { repairMissing
       }
 
       if (passedCount === guarantees.length && guarantees.length > 0) {
+        if (scriptName === '0027_consolidate_parent_login_security.sql') {
+          const leftover = await client.query(
+            `SELECT table_name FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('parent_login_security_states', 'parent_login_reservations');`
+          );
+          if (leftover.rows.length > 0) {
+            const names = leftover.rows.map((r: any) => r.table_name).join(', ');
+            throw new Error(
+              `[Migration Runner FATAL] Retired tables still present after ${scriptName}: ${names}.`
+            );
+          }
+        }
         if (recordedApplied) continue;
         // All guaranteed schema objects are present in the database.
         // Record as legitimately baselined in schema_migrations.
