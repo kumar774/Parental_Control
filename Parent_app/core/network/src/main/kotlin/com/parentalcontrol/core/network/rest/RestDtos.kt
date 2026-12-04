@@ -468,3 +468,14 @@ data class VerifyResetOtpResultDto(
     val serverTime: String? = null,
     val message: String
 )
+
+class RecoveryHttpException(
+    val statusCode: Int,
+    val code: String? = null,
+    val cooldownCategory: String? = null,
+    val retryAfterSeconds: Long? = null,
+    val retryAtEpochMs: Long? = null,
+    val serverTimeEpochMs: Long? = null,
+    val challenge: String? = null,
+    override val message: String
+) : Exception(message)

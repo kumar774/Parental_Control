@@ -11,8 +11,12 @@ import {
 } from '../../src/routes/parent/auth.routes';
 import {
   admitPasswordResetSend,
+  evaluateRecoveryNetworkRisk,
   checkResetOtpVerifyAdmission,
   recordResetOtpFailure,
+  reserveResetGrantInFlight,
+  validateResetGrantInFlight,
+  releaseResetGrantInFlight,
   acquireRecoveryProcessingSlot,
   acquireSmtpDispatchSlot,
   setLifecycleCapacityForTest,
@@ -32,12 +36,13 @@ describe('Verification OTP key separation and legacy retirement', () => {
     assert.equal(isVerificationOtpMatch(code, 'email_verification', 'other@example.test', hash), false);
   });
 
-  it('accepts legacy SHA-256 only for records created before the fixed cutoff and before retirement', () => {
+  it('accepts legacy SHA-256 only for email_verification before cutoff and rejects it for password_reset', () => {
     const legacyHash = crypto.createHash('sha256').update(code).digest('hex');
-    assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), true);
-    assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash), false);
-    assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash, new Date(cutoff), cutoff - 1), false);
-    assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff + 1), false);
+    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), true);
+    assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), false);
+    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash), false);
+    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date(cutoff), cutoff - 1), false);
+    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff + 1), false);
   });
 
   it('verifies OTP generated under VERIFICATION_OTP_PREVIOUS_KEY during key rotation', () => {
@@ -83,18 +88,21 @@ describe('Verification OTP key separation and legacy retirement', () => {
     }
   });
 
-  it('accepts pre-migration HMAC hashes (ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET) during server rollout', () => {
+  it('accepts pre-migration HMAC hashes for email_verification during rollout and rejects them for password_reset', () => {
     const legacySecret = 'transitional_legacy_encryption_master_key_for_testing_purposes_12345';
     const originalKey = process.env.ENCRYPTION_MASTER_KEY;
     try {
       process.env.ENCRYPTION_MASTER_KEY = legacySecret;
-      const legacyHmac = crypto.createHmac('sha256', Buffer.from(legacySecret, 'utf8'))
+      const legacyEmailHmac = crypto.createHmac('sha256', Buffer.from(legacySecret, 'utf8'))
+        .update(`email_verification:${email}:${code}`)
+        .digest('hex');
+      const legacyResetHmac = crypto.createHmac('sha256', Buffer.from(legacySecret, 'utf8'))
         .update(`password_reset:${email}:${code}`)
         .digest('hex');
 
-      assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHmac), true);
-      assert.equal(isVerificationOtpMatch('123456', 'password_reset', email, legacyHmac), false);
-      assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHmac), false);
+      assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac), true);
+      assert.equal(isVerificationOtpMatch('123456', 'email_verification', email, legacyEmailHmac), false);
+      assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyResetHmac), false);
     } finally {
       if (originalKey !== undefined) {
         process.env.ENCRYPTION_MASTER_KEY = originalKey;
@@ -177,25 +185,99 @@ describe('Verification OTP key separation and legacy retirement', () => {
       assert.equal(instBlocked.code, 'INSTALLATION_RECOVERY_RATE_LIMITED');
       assert.equal(instBlocked.cooldownCategory, 'installation');
 
-      // CGNAT 30/5m elevates risk & requiresChallenge without blanket IP blocking
+      // CGNAT 30/5m elevates risk & requiresChallenge even when installationId is omitted
       const sharedIp = '203.0.113.99';
       for (let i = 0; i < 30; i++) {
-        const res = await admitPasswordResetSend({
-          normalizedEmail: `cgnat-${i}@example.test`,
-          rawIp: sharedIp,
-          installationId: `cgnat-inst-${i}`,
-        });
-        assert.equal(res.allowed, true);
+        const traffic = await evaluateRecoveryNetworkRisk({ rawIp: sharedIp, recordTraffic: true });
+        assert.equal(traffic.allowed, true);
       }
-      const cgnat31 = await admitPasswordResetSend({
-        normalizedEmail: 'cgnat-31@example.test',
+      const riskNoInst = await evaluateRecoveryNetworkRisk({ rawIp: sharedIp, recordTraffic: false });
+      assert.equal(riskNoInst.allowed, true);
+      assert.equal(riskNoInst.riskLevel, 'high');
+      assert.equal(riskNoInst.requiresChallenge, true);
+
+      // Blocked/unchallenged admitPasswordResetSend with proofVerified=false must not consume account quota
+      const unverified = await admitPasswordResetSend({
+        normalizedEmail: 'cgnat-quota@example.test',
+        rawIp: sharedIp,
+        proofVerified: false,
+      });
+      assert.equal(unverified.allowed, false);
+      assert.equal(unverified.code, 'CHALLENGE_REQUIRED');
+
+      const verified = await admitPasswordResetSend({
+        normalizedEmail: 'cgnat-quota@example.test',
         rawIp: sharedIp,
         installationId: 'cgnat-inst-31',
+        proofVerified: true,
       });
-      assert.equal(cgnat31.allowed, true);
-      assert.equal(cgnat31.riskLevel, 'high');
-      assert.equal(cgnat31.requiresChallenge, true);
+      assert.equal(verified.allowed, true);
     } finally {
+      setLoginSecurityClockForTest(null);
+    }
+  });
+
+  it('enforces rolling 24h cumulative OTP failure expiry (20/24h) and HMAC rotation continuity', async () => {
+    resetLoginSecurityMemoryForTest();
+    let fakeNow = Date.parse('2026-06-02T10:00:00Z');
+    setLoginSecurityClockForTest(() => fakeNow);
+    const origKey = process.env.IDENTIFIER_RATE_LIMIT_KEY;
+    const origPrev = process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+    try {
+      const keyA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const keyB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      process.env.IDENTIFIER_RATE_LIMIT_KEY = keyA;
+      delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
+
+      const rotEmail = 'hmac-rotation@example.test';
+      // 2 sends under keyA
+      assert.equal((await admitPasswordResetSend({ normalizedEmail: rotEmail, rawIp: '198.51.100.10' })).allowed, true);
+      fakeNow += 61_000;
+      assert.equal((await admitPasswordResetSend({ normalizedEmail: rotEmail, rawIp: '198.51.100.10' })).allowed, true);
+
+      // Rotate to keyB with keyA as previous
+      process.env.IDENTIFIER_RATE_LIMIT_KEY = keyB;
+      process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = keyA;
+      fakeNow += 61_000;
+      assert.equal((await admitPasswordResetSend({ normalizedEmail: rotEmail, rawIp: '198.51.100.10' })).allowed, true);
+
+      // 4th send within 15m across keyA + keyB must be blocked by combined 3/15m history
+      fakeNow += 61_000;
+      const blockedRot = await admitPasswordResetSend({ normalizedEmail: rotEmail, rawIp: '198.51.100.10' });
+      assert.equal(blockedRot.allowed, false);
+      assert.equal(blockedRot.code, 'ACCOUNT_RECOVERY_RATE_LIMITED');
+
+      // Rolling 20/24h daily OTP failure policy: expires when oldest event leaves 24h window
+      const dailyEmail = 'daily-rolling-otp@example.test';
+      const firstBatchTs = fakeNow;
+      for (let i = 0; i < 8; i++) {
+        await recordResetOtpFailure(dailyEmail);
+      }
+      // Advance 12h so 30m window clears, then record 12 more failures (total 20 in 24h)
+      fakeNow += 12 * 60 * 60 * 1000;
+      for (let i = 0; i < 12; i++) {
+        await recordResetOtpFailure(dailyEmail);
+      }
+      const dailyBlocked = await checkResetOtpVerifyAdmission(dailyEmail);
+      assert.equal(dailyBlocked.allowed, false);
+      assert.equal(dailyBlocked.code, 'OTP_VERIFY_DAILY_LIMITED');
+      // Advance past firstBatchTs + 24h -> oldest 8 events expire -> allowed again!
+      fakeNow = firstBatchTs + 24 * 60 * 60 * 1000 + 1000;
+      assert.equal((await checkResetOtpVerifyAdmission(dailyEmail)).allowed, true);
+
+      // In-flight reset reservation: exclusive per grantId and stale-token-safe release
+      assert.equal(await reserveResetGrantInFlight('grant-1', 'tok-a', 30_000), true);
+      assert.equal(await reserveResetGrantInFlight('grant-1', 'tok-b', 30_000), false);
+      assert.equal(await validateResetGrantInFlight('grant-1', 'tok-a'), true);
+      await releaseResetGrantInFlight('grant-1', 'tok-wrong');
+      assert.equal(await validateResetGrantInFlight('grant-1', 'tok-a'), true);
+      await releaseResetGrantInFlight('grant-1', 'tok-a');
+      assert.equal(await reserveResetGrantInFlight('grant-1', 'tok-c', 30_000), true);
+    } finally {
+      if (origKey !== undefined) process.env.IDENTIFIER_RATE_LIMIT_KEY = origKey;
+      else delete process.env.IDENTIFIER_RATE_LIMIT_KEY;
+      if (origPrev !== undefined) process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY = origPrev;
+      else delete process.env.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY;
       setLoginSecurityClockForTest(null);
     }
   });

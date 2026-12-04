@@ -14,6 +14,7 @@ import com.parentalcontrol.core.model.usecase.GeneratePairingCodeUseCase
 import com.parentalcontrol.core.model.usecase.VerifyEmailOtpUseCase
 import com.parentalcontrol.core.network.rest.FastifyRestClient
 import com.parentalcontrol.core.network.rest.RateLimitExceededException
+import com.parentalcontrol.core.network.rest.RecoveryHttpException
 import com.parentalcontrol.core.network.rest.UnverifiedEmailException
 import com.parentalcontrol.core.network.rest.AccountSuspendedException
 import com.parentalcontrol.parent.ui.base.BaseMviViewModel
@@ -128,11 +129,13 @@ class AuthViewModel(
     private var activeResetGrant: String? = null
     private var activeResetGrantEmail: String? = null
     private var activeResetGrantDeadlineMonoMs: Long = 0L
+    private var recoveryRequestSeq: Long = 0L
 
     private fun clearResetGrant() {
         activeResetGrant = null
         activeResetGrantEmail = null
         activeResetGrantDeadlineMonoMs = 0L
+        recoveryRequestSeq += 1L
     }
 
     private data class CooldownEntry(
@@ -254,6 +257,9 @@ class AuthViewModel(
             return
         }
         val normalized = email.trim().lowercase()
+        if (lastOtpEmail != null && lastOtpEmail != normalized) {
+            clearResetGrant()
+        }
         val acctEntry = if (normalized.isNotEmpty()) cooldownEntries["acct:$normalized"] else null
         if (acctEntry != null && acctEntry.terminalLock) {
             rateLimitTimerJob?.cancel()
@@ -561,6 +567,7 @@ class AuthViewModel(
             return
         }
 
+        val reqSeq = ++recoveryRequestSeq
         updateState {
             copy(
                 isLoading = true,
@@ -574,8 +581,8 @@ class AuthViewModel(
         viewModelScope.launch {
             if (authRepository != null) {
                 val result = authRepository.sendPasswordReset(normalizedEmail)
+                if (reqSeq != recoveryRequestSeq) return@launch
                 result.onSuccess {
-                    clearResetGrant()
                     ForgotPasswordSession.markSent(trimmedEmail)
                     startResendCooldown(60)
                     updateState {
@@ -583,18 +590,18 @@ class AuthViewModel(
                             isLoading = false,
                             isOtpSent = true,
                             isResetOtpVerified = false,
-                            statusMessage = "If an eligible guardian account exists for this email address, a 6-digit verification code has been sent."
+                            statusMessage = "If an eligible guardian account exists for this email address, a verification code will be sent."
                         )
                     }
                     syncRateLimitFromClient()
-                    sendEffect(AuthUiEffect.ShowToast("Verification code requested for $normalizedEmail"))
+                    sendEffect(AuthUiEffect.ShowToast("If an eligible guardian account exists for this email address, a verification code will be sent."))
                 }.onFailure { err ->
                     handleForgotPasswordFailure(err, normalizedEmail)
                 }
             } else {
                 val result = FastifyRestClient.shared.requestPasswordResetDetailed(normalizedEmail)
+                if (reqSeq != recoveryRequestSeq) return@launch
                 result.onSuccess { dto ->
-                    clearResetGrant()
                     ForgotPasswordSession.markSent(trimmedEmail)
                     startResendCooldown(dto.resendCooldownSeconds)
                     updateState {
@@ -606,7 +613,7 @@ class AuthViewModel(
                         )
                     }
                     syncRateLimitFromClient()
-                    sendEffect(AuthUiEffect.ShowToast("Verification code requested for $normalizedEmail"))
+                    sendEffect(AuthUiEffect.ShowToast(dto.message))
                 }.onFailure { err ->
                     handleForgotPasswordFailure(err, normalizedEmail)
                 }
@@ -617,8 +624,7 @@ class AuthViewModel(
     private fun handleForgotPasswordFailure(err: Throwable, normalizedEmail: String) {
         if (err is RateLimitExceededException) {
             val secs = err.retryAfterSeconds.toInt().coerceAtLeast(1)
-            val isResendOnly = err.code == "RESEND_COOLDOWN_ACTIVE" ||
-                ((err.cooldownCategory == null || err.cooldownCategory == "account") && secs <= 60)
+            val isResendOnly = err.code == "RESEND_COOLDOWN_ACTIVE"
             if (isResendOnly) {
                 startResendCooldown(secs)
                 updateState {
@@ -643,6 +649,24 @@ class AuthViewModel(
                 updateState { copy(isLoading = false, errorMessage = err.message) }
             }
             return
+        }
+        if (err is RecoveryHttpException) {
+            if (err.statusCode == 503) {
+                val secs = (err.retryAfterSeconds ?: 5L).toInt().coerceAtLeast(1)
+                startRateLimitCooldown(
+                    seconds = secs,
+                    cooldownCategory = err.cooldownCategory ?: "capacity",
+                    email = normalizedEmail,
+                    errorMessage = err.message
+                )
+                updateState { copy(isLoading = false, errorMessage = err.message, isEmailServiceUnavailable = false) }
+                return
+            }
+            if (err.statusCode == 403) {
+                updateState { copy(isLoading = false, errorMessage = err.message, isEmailServiceUnavailable = false) }
+                sendEffect(AuthUiEffect.ShowToast(err.message, isSuccess = false))
+                return
+            }
         }
         if (err.message?.contains("Unable to connect to guardian servers", ignoreCase = true) != true) {
             syncRateLimitFromClient()
@@ -680,15 +704,36 @@ class AuthViewModel(
             return
         }
         val normalizedEmail = email.trim().lowercase()
+        val reqSeq = ++recoveryRequestSeq
         updateState { copy(isLoading = true, errorMessage = null) }
         viewModelScope.launch {
             val result = FastifyRestClient.shared.verifyResetOtp(normalizedEmail, trimmedCode)
+            if (reqSeq != recoveryRequestSeq) return@launch
             result.onSuccess { dto ->
-                if (!dto.resetToken.isNullOrBlank()) {
-                    activeResetGrant = dto.resetToken
-                    activeResetGrantEmail = normalizedEmail
-                    activeResetGrantDeadlineMonoMs = monotonicNowMs() + 10 * 60 * 1000L
+                val grant = dto.resetToken?.takeIf { Regex("^[0-9a-fA-F]{64}$").matches(it) }
+                if (grant == null) {
+                    clearResetGrant()
+                    updateState {
+                        copy(
+                            isLoading = false,
+                            isResetOtpVerified = false,
+                            errorMessage = "Invalid reset authorization received from server."
+                        )
+                    }
+                    return@launch
                 }
+                val grantDurationMs = run {
+                    val expMs = dto.resetTokenExpiresAt?.let {
+                        try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                    }
+                    val srvMs = dto.serverTime?.let {
+                        try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                    } ?: System.currentTimeMillis()
+                    if (expMs != null && expMs > srvMs) expMs - srvMs else 10 * 60 * 1000L
+                }
+                activeResetGrant = grant
+                activeResetGrantEmail = normalizedEmail
+                activeResetGrantDeadlineMonoMs = monotonicNowMs() + grantDurationMs
                 updateState {
                     copy(
                         isLoading = false,
@@ -720,7 +765,11 @@ class AuthViewModel(
         val grant = activeResetGrant?.takeIf {
             activeResetGrantEmail == normalizedEmail && monotonicNowMs() < activeResetGrantDeadlineMonoMs
         }
-        if (grant == null && trimmedCode.length != 6) {
+        if (authRepository == null && grant == null) {
+            updateState { copy(isResetOtpVerified = false, errorMessage = "Please verify your 6-digit verification code first") }
+            return
+        }
+        if (authRepository != null && grant == null && trimmedCode.length != 6) {
             updateState { copy(errorMessage = "Please verify your 6-digit verification code first") }
             return
         }
@@ -730,6 +779,7 @@ class AuthViewModel(
             return
         }
 
+        val reqSeq = recoveryRequestSeq
         updateState { copy(isLoading = true, errorMessage = null) }
         viewModelScope.launch {
             val result = if (authRepository != null) {
@@ -737,11 +787,12 @@ class AuthViewModel(
             } else {
                 FastifyRestClient.shared.resetPassword(
                     email = normalizedEmail,
-                    otpCode = trimmedCode,
+                    otpCode = "",
                     newPassword = newPassword,
                     resetToken = grant
                 )
             }
+            if (reqSeq != recoveryRequestSeq) return@launch
             result.onSuccess { msg ->
                 clearResetGrant()
                 ForgotPasswordSession.clear()
@@ -774,13 +825,15 @@ class AuthViewModel(
                     updateState { copy(isLoading = false, errorMessage = err.message) }
                     return@launch
                 }
-                val msg = err.message ?: ""
-                if (msg.contains("reset authorization", ignoreCase = true) ||
-                    msg.contains("expired", ignoreCase = true)
-                ) {
+                val isGrantInvalid = (err is RecoveryHttpException && (err.statusCode == 401 || err.code == "INVALID_RESET_GRANT")) ||
+                    (err.message ?: "").let {
+                        it.contains("reset authorization", ignoreCase = true) || it.contains("expired", ignoreCase = true)
+                    }
+                if (isGrantInvalid) {
                     clearResetGrant()
                     updateState { copy(isResetOtpVerified = false) }
                 }
+                val msg = err.message ?: ""
                 val isUnavailable = msg.contains("501") ||
                     msg.contains("not implemented", ignoreCase = true) ||
                     msg.contains("not configured", ignoreCase = true) ||

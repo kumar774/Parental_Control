@@ -57,20 +57,29 @@ describe('Adversarial Security, Pairing & Migration Regression Suite', () => {
       process.env.ENCRYPTION_MASTER_KEY = legacySecret;
       const email = 'cutoff-check@example.test';
       const code = '123456';
-      const legacyHmac = crypto
+      const legacyEmailHmac = crypto
+        .createHmac('sha256', Buffer.from(legacySecret, 'utf8'))
+        .update(`email_verification:${email}:${code}`)
+        .digest('hex');
+      const legacyResetHmac = crypto
         .createHmac('sha256', Buffer.from(legacySecret, 'utf8'))
         .update(`password_reset:${email}:${code}`)
         .digest('hex');
 
       const cutoff = Date.parse('2026-12-31T23:59:59.999Z');
       assert.equal(
-        isVerificationOtpMatch(code, 'password_reset', email, legacyHmac, new Date('2026-06-01T00:00:00Z'), cutoff - 1),
+        isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac, new Date('2026-06-01T00:00:00Z'), cutoff - 1),
         true
       );
       assert.equal(
-        isVerificationOtpMatch(code, 'password_reset', email, legacyHmac, new Date('2026-06-01T00:00:00Z'), cutoff + 1),
+        isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac, new Date('2026-06-01T00:00:00Z'), cutoff + 1),
         false,
         'Legacy application-secret HMAC fallback must stop working after retirement cutoff'
+      );
+      assert.equal(
+        isVerificationOtpMatch(code, 'password_reset', email, legacyResetHmac, new Date('2026-06-01T00:00:00Z'), cutoff - 1),
+        false,
+        'Legacy application-secret HMAC fallback is retired for password_reset'
       );
     } finally {
       if (originalPrev !== undefined) process.env.VERIFICATION_OTP_PREVIOUS_KEY = originalPrev;

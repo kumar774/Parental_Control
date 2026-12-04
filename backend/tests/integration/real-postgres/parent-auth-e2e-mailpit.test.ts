@@ -313,24 +313,35 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.strictEqual(emailData.otp.length, 6);
   });
 
-  it('6. Brute force attempt limits on password reset (max 3 attempts -> HTTP 429)', async () => {
-    // 3 invalid attempts
+  it('6. Brute force attempt limits on password reset OTP verification (max 3 attempts -> HTTP 429)', async () => {
+    // Raw otpCode on /reset-password is rejected (grant-only contract)
+    const rawOtpReset = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/reset-password',
+      payload: {
+        email: testEmail,
+        otpCode: '111111',
+        newPassword: updatedPassword,
+      },
+    });
+    assert.strictEqual(rawOtpReset.statusCode, 400);
+
+    // 3 invalid OTP attempts on /verify-reset-otp -> 400, 400, 429
     for (let i = 0; i < 3; i++) {
       const wrongOtpRes = await app.inject({
         method: 'POST',
-        url: '/api/v1/auth/reset-password',
+        url: '/api/v1/auth/verify-reset-otp',
         payload: {
           email: testEmail,
           otpCode: '111111',
-          newPassword: updatedPassword,
         },
       });
       if (i < 2) {
-        assert.strictEqual(wrongOtpRes.statusCode, 401);
+        assert.strictEqual(wrongOtpRes.statusCode, 400);
       } else {
-        // 3rd attempt triggers rate limit / token exhaustion lockout
+        // 3rd attempt triggers token exhaustion lockout
         assert.strictEqual(wrongOtpRes.statusCode, 429);
-        assert.match(wrongOtpRes.json().message, /Maximum verification attempts exceeded/);
+        assert.match(wrongOtpRes.json().message, /Too many incorrect code attempts/);
       }
     }
   });
@@ -362,18 +373,17 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
     const res = await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/reset-password',
+      url: '/api/v1/auth/verify-reset-otp',
       payload: {
         email: testEmail,
         otpCode: emailData.otp,
-        newPassword: updatedPassword,
       },
     });
     assert.strictEqual(res.statusCode, 400);
-    assert.match(res.json().message, /Invalid or expired verification code/);
+    assert.match(res.json().message, /Verification code has expired/);
   });
 
-  it('8. Password reset succeeds with valid OTP and rejects token reuse', async () => {
+  it('8. Password reset succeeds with valid OTP->grant exchange and rejects grant reuse', async () => {
     await clearMailpitMessages().catch(() => {});
     await resetParentRateLimitsForTest();
     await db
@@ -393,13 +403,26 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.ok(emailData.otp);
     const validResetOtp = emailData.otp;
 
-    // Reset password
+    // Exchange OTP for single-use resetToken
+    const verifyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/verify-reset-otp',
+      payload: {
+        email: testEmail,
+        otpCode: validResetOtp,
+      },
+    });
+    assert.strictEqual(verifyRes.statusCode, 200);
+    const { resetToken } = verifyRes.json();
+    assert.match(resetToken, /^[0-9a-f]{64}$/);
+
+    // Reset password using grant
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: validResetOtp,
+        resetToken,
         newPassword: updatedPassword,
       },
     });
@@ -412,7 +435,7 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: validResetOtp,
+        resetToken,
         newPassword: updatedPassword,
       },
     });

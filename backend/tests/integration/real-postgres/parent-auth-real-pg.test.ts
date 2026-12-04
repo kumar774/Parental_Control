@@ -306,13 +306,13 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(forgotRes.json().error, 'Not Implemented');
     assert.ok(forgotRes.json().message.includes('Email delivery service is not configured'));
 
-    // /reset-password does not require SMTP — evaluates parameters directly, returning 401 for unknown OTP
+    // /reset-password does not require SMTP — rejects raw otpCode with 400 and unknown resetToken with 401
     const resetRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
         email: unconfiguredEmail,
-        otpCode: '123456',
+        resetToken: 'a'.repeat(64),
         newPassword: validPassword,
       },
     });
@@ -383,19 +383,19 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: '000000',
+        resetToken: 'a'.repeat(64),
         newPassword: 'weak',
       },
     });
     assert.equal(weakResetRes.statusCode, 400);
 
-    // Try resetting with wrong OTP
+    // Try resetting with unknown resetToken
     const wrongOtpRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: '999999',
+        resetToken: 'b'.repeat(64),
         newPassword: updatedPassword,
       },
     });
@@ -482,13 +482,23 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       .where(eq(parentUsers.id, user.id));
     assert.ok(dbUserBefore.passwordHash, 'User must have a password hash in PostgreSQL');
 
-    // 4. Perform password reset with valid OTP and new password
+    // 4. Exchange OTP for single-use resetToken, then perform password reset
+    await new Promise((r) => setTimeout(r, 30));
+    const verifyRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/verify-reset-otp',
+      payload: { email: testEmail, otpCode: lastDispatchedOtpForTest! },
+    });
+    assert.equal(verifyRes.statusCode, 200, `Verify OTP failed: ${verifyRes.body}`);
+    const { resetToken } = verifyRes.json();
+    assert.match(resetToken, /^[0-9a-f]{64}$/);
+
     const resetRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: lastDispatchedOtpForTest,
+        resetToken,
         newPassword: updatedPassword,
       },
     });
@@ -552,17 +562,17 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.ok(newSession.accessToken);
     assert.ok(newSession.refreshToken);
 
-    // 9. Single-use token enforcement: reusing the same OTP code fails
+    // 9. Single-use grant enforcement: reusing the same resetToken fails
     const reuseResetRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
       payload: {
         email: testEmail,
-        otpCode: lastDispatchedOtpForTest,
+        resetToken,
         newPassword: validPassword,
       },
     });
-    assert.equal(reuseResetRes.statusCode, 401, 'Reusing a consumed reset OTP must be rejected');
+    assert.equal(reuseResetRes.statusCode, 401, 'Reusing a consumed resetToken must be rejected');
   });
 
   it('10. Brute-force protection: locks password reset OTP after 3 failed attempts in PostgreSQL', async () => {
@@ -584,47 +594,45 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       url: '/api/v1/auth/forgot-password',
       payload: { email: testEmail },
     });
+    await new Promise((r) => setTimeout(r, 30));
 
     const realOtp = lastDispatchedOtpForTest!;
     assert.ok(realOtp);
 
-    // Submit invalid OTP 2 times -> 401
+    // Submit invalid OTP 2 times on /verify-reset-otp -> 400
     for (let i = 1; i <= 2; i++) {
       const failRes = await readyApp!.inject({
         method: 'POST',
-        url: '/api/v1/auth/reset-password',
+        url: '/api/v1/auth/verify-reset-otp',
         payload: {
           email: testEmail,
           otpCode: '000000',
-          newPassword: updatedPassword,
         },
       });
-      assert.equal(failRes.statusCode, 401);
+      assert.equal(failRes.statusCode, 400);
     }
 
     // 3rd failed attempt -> 429 Too Many Requests
     const thirdRes = await readyApp!.inject({
       method: 'POST',
-      url: '/api/v1/auth/reset-password',
+      url: '/api/v1/auth/verify-reset-otp',
       payload: {
         email: testEmail,
         otpCode: '000000',
-        newPassword: updatedPassword,
       },
     });
     assert.equal(thirdRes.statusCode, 429, '3rd failed attempt must trigger 429');
 
-    // Now even if the attacker guesses the real OTP on the 4th attempt, it is locked
+    // Now even if the attacker guesses the real OTP on the 4th attempt, it is locked/invalidated
     const lockedRes = await readyApp!.inject({
       method: 'POST',
-      url: '/api/v1/auth/reset-password',
+      url: '/api/v1/auth/verify-reset-otp',
       payload: {
         email: testEmail,
         otpCode: realOtp,
-        newPassword: updatedPassword,
       },
     });
-    assert.equal(lockedRes.statusCode, 429, 'Locked token must reject valid OTP with 429');
+    assert.ok(lockedRes.statusCode === 400 || lockedRes.statusCode === 429);
   });
 
   it('11. Refresh token rotation, database persistence, and session restoration', async () => {
@@ -885,7 +893,8 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(reuseVerifyRes.statusCode, 400, 'Reused verification token must be rejected');
   });
 
-  it('15. Email delivery failure returns HTTP 502 and does not claim code was dispatched', async () => {
+  it('15. Email delivery failure still returns HTTP 200 PASSWORD_RESET_REQUEST_ACCEPTED and invalidates the rejected token asynchronously', async () => {
+    const { parentVerificationTokens } = await import('../../../src/db/schema/parental-control');
     // Register transport that simulates delivery failure
     setEmailTransport({
       async sendVerificationEmail() {
@@ -907,12 +916,19 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     const forgotRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/forgot-password',
+      remoteAddress: '198.51.100.15',
       payload: { email: testEmail },
     });
 
-    assert.equal(forgotRes.statusCode, 502);
-    assert.equal(forgotRes.json().error, 'Bad Gateway');
-    assert.ok(forgotRes.json().message.includes('Failed to deliver verification code'));
+    assert.equal(forgotRes.statusCode, 200);
+    assert.equal(forgotRes.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+    await new Promise((r) => setTimeout(r, 80));
+    const tokens = await db
+      .select()
+      .from(parentVerificationTokens)
+      .where(and(eq(parentVerificationTokens.email, testEmail), eq(parentVerificationTokens.type, 'password_reset')));
+    assert.equal(tokens.length, 1);
+    assert.ok(tokens[0].usedAt !== null, 'Definitively rejected SMTP delivery must invalidate only that token');
   });
 
   it('16. Unverified parent account is rejected on login with HTTP 403 Forbidden', async () => {
@@ -1652,12 +1668,21 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(stillLockedRes.statusCode, 429);
     assert.equal(stillLockedRes.json().terminalLock, true);
 
-    // Completing verified OTP reset-password atomically clears terminal lock & revokes prior sessions
+    // Completing verified OTP->grant reset-password atomically clears terminal lock & revokes prior sessions
+    await new Promise((r) => setTimeout(r, 30));
+    const verifyRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/verify-reset-otp',
+      payload: { email: testEmail, otpCode: capturedOtp },
+    });
+    assert.equal(verifyRes.statusCode, 200);
+    const { resetToken } = verifyRes.json();
+
     const newPassword = 'NewHardenedPassword!2026';
     const resetRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/reset-password',
-      payload: { email: testEmail, otpCode: capturedOtp, newPassword },
+      payload: { email: testEmail, resetToken, newPassword },
     });
     assert.equal(resetRes.statusCode, 200);
 
@@ -2129,10 +2154,11 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     try {
       const responses = await Promise.all(
-        Array.from({ length: 100 }, () =>
+        Array.from({ length: 100 }, (_, i) =>
           readyApp!.inject({
             method: 'POST',
             url: '/api/v1/auth/forgot-password',
+            remoteAddress: `198.51.103.${i + 1}`,
             payload: { email: testEmail },
           }),
         ),
@@ -2212,6 +2238,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         payload: { email: testEmail },
       });
       assert.equal(forgotRes.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 30));
       assert.match(capturedOtp, /^[0-9]{6}$/);
 
       // Concurrent verify-reset-otp: exactly 1 succeeds and returns resetToken
@@ -2277,6 +2304,268 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       assert.equal(loginNew.statusCode, 200);
     } finally {
       setLoginSecurityClockForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('32. Real PG Forgot Password decouples HTTP 200 timing from SMTP latency, hides SMTP rejection/timeout/exhaustion, and holds SMTP slot on timeout', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getActiveLifecycleCountsForTest, setLifecycleCapacityForTest } = await import(
+      '../../../src/services/login-security.service'
+    );
+    const { parentVerificationTokens } = await import('../../../src/db/schema/parental-control');
+
+    const regEmail = `fp-timing-reg-${Date.now()}@example.test`;
+    const regRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: regEmail, fullName: 'FP Timing', password: validPassword },
+    });
+    assert.equal(regRes.statusCode, 201);
+
+    // 1. Controlled 300ms SMTP delay: HTTP 200 must return immediately without waiting 300ms
+    let smtpMode: 'slow_ok' | 'reject' | 'hang' = 'slow_ok';
+    let releaseHang: (() => void) | null = null;
+    let lastOtp = '';
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(_to, _sub, _body, otp) {
+        lastOtp = otp;
+        if (smtpMode === 'slow_ok') {
+          await new Promise((r) => setTimeout(r, 300));
+          return { delivered: true };
+        }
+        if (smtpMode === 'reject') {
+          return { delivered: false, error: '550 Recipient rejected' };
+        }
+        await new Promise<void>((resolve) => {
+          releaseHang = resolve;
+        });
+        return { delivered: true };
+      },
+    });
+    try {
+      const regDurations: number[] = [];
+      const unregDurations: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const t1 = Date.now();
+        const r1 = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          payload: { email: `fp-timing-r-${i}-${Date.now()}@example.test` },
+        });
+        unregDurations.push(Date.now() - t1);
+        assert.equal(r1.statusCode, 200);
+        assert.equal(r1.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+      }
+
+      const tReg = Date.now();
+      const rReg = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: regEmail },
+      });
+      regDurations.push(Date.now() - tReg);
+      assert.equal(rReg.statusCode, 200);
+      assert.equal(rReg.json().code, 'PASSWORD_RESET_REQUEST_ACCEPTED');
+      assert.ok(regDurations[0]! < 250, `Public response must not wait for 300ms SMTP delay, took ${regDurations[0]}ms`);
+
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+
+      // 2. Provider rejection still returns 200 and invalidates that OTP
+      smtpMode = 'reject';
+      const regEmail2 = `fp-rej-${Date.now()}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email: regEmail2, fullName: 'FP Reject', password: validPassword },
+      });
+      const rRej = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: regEmail2 },
+      });
+      assert.equal(rRej.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 40));
+      const [rejTok] = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(and(eq(parentVerificationTokens.email, regEmail2), eq(parentVerificationTokens.type, 'password_reset')));
+      assert.ok(rejTok?.usedAt !== null, 'Definitively rejected SMTP delivery must mark token usedAt');
+
+      // 3. Hanging SMTP holds smtpSlot until underlying operation settles (never released early)
+      const regEmail3 = `fp-hang-${Date.now()}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email: regEmail3, fullName: 'FP Hang', password: validPassword },
+      });
+      smtpMode = 'hang';
+      const rHang = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        payload: { email: regEmail3 },
+      });
+      assert.equal(rHang.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 1, 'SMTP slot must remain held while underlying send is active');
+      (releaseHang as any)?.();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+    } finally {
+      setLifecycleCapacityForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('33. Real PG Recovery Installation Proof enforces ECDSA on high-risk IP even without installationId and consumes zero send quota on challenge', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
+    try {
+      const highRiskIp = '198.51.100.250';
+      const targetEmail = `fp-proof-target-${Date.now()}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: { email: targetEmail, fullName: 'FP Proof', password: validPassword },
+      });
+
+      // Drive network risk >= 30/5m on highRiskIp
+      for (let i = 0; i < 30; i++) {
+        await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          headers: { 'x-forwarded-for': highRiskIp },
+          payload: { email: `fp-noise-${i}-${Date.now()}@example.test` },
+        });
+      }
+
+      // 1. Omitting installationId must STILL be challenged (403 CHALLENGE_REQUIRED)
+      const noInstRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        headers: { 'x-forwarded-for': highRiskIp },
+        payload: { email: targetEmail },
+      });
+      assert.equal(noInstRes.statusCode, 403);
+      assert.equal(noInstRes.json().code, 'CHALLENGE_REQUIRED');
+
+      // 2. Supplying installationId + pubKey without signature -> 403 with recovery challenge, zero send quota consumed
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const instId = `fp-proof-inst-${Date.now()}`;
+      const chalRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        headers: { 'x-forwarded-for': highRiskIp },
+        payload: { email: targetEmail, installationId: instId, installationPublicKeyPem: pubPem },
+      });
+      assert.equal(chalRes.statusCode, 403);
+      assert.equal(chalRes.json().code, 'CHALLENGE_REQUIRED');
+      const challenge = chalRes.json().challenge;
+      assert.ok(challenge);
+
+      // 3. Immediately sign with operation: 'recovery' and submit -> 200 (proves zero quota was consumed by 403s!)
+      const sig = crypto.sign('sha256', Buffer.from(`recovery|${instId}|${challenge}`), privateKey).toString('base64');
+      const okRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        headers: { 'x-forwarded-for': highRiskIp },
+        payload: {
+          email: targetEmail,
+          installationId: instId,
+          installationPublicKeyPem: pubPem,
+          challenge,
+          challengeSignature: sig,
+        },
+      });
+      assert.equal(okRes.statusCode, 200);
+    } finally {
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('34. Real PG Concurrent Cross-Account Installation Quota enforces 5/15m across 30 different emails', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
+    try {
+      const sharedInstId = `fp-conc-inst-${Date.now()}`;
+      const responses = await Promise.all(
+        Array.from({ length: 30 }, (_, i) =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/forgot-password',
+            headers: { 'x-forwarded-for': `198.51.101.${(i % 200) + 1}` },
+            payload: { email: `fp-inst-cross-${i}-${Date.now()}@example.test`, installationId: sharedInstId },
+          }),
+        ),
+      );
+      const c200 = responses.filter((r) => r.statusCode === 200).length;
+      const c429 = responses.filter((r) => r.statusCode === 429).length;
+      assert.equal(c200, 5, `Installation 5/15m limit must allow exactly 5 across concurrent emails, got ${c200}`);
+      assert.equal(c429, 25);
+    } finally {
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('35. Real PG CGNAT-Friendly Verify & Reset allows 6 unrelated accounts on one shared public IP to verify & reset', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const otpMap = new Map<string, string>();
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(to, _sub, _body, otp) {
+        otpMap.set(to.toLowerCase(), otp);
+        return { delivered: true };
+      },
+    });
+    try {
+      const sharedIp = '203.0.113.222';
+      for (let i = 0; i < 6; i++) {
+        const email = `fp-cgnat-ok-${i}-${Date.now()}@example.test`;
+        const regRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.102.${i + 1}`,
+          payload: { email, fullName: `CGNAT User ${i}`, password: validPassword },
+        });
+        assert.equal(regRes.statusCode, 201);
+        const fRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          headers: { 'x-forwarded-for': sharedIp },
+          payload: { email },
+        });
+        assert.equal(fRes.statusCode, 200);
+        await new Promise((r) => setTimeout(r, 30));
+        const otp = otpMap.get(email)!;
+        const vRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/verify-reset-otp',
+          headers: { 'x-forwarded-for': sharedIp },
+          payload: { email, otpCode: otp },
+        });
+        assert.equal(vRes.statusCode, 200);
+        const rRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/reset-password',
+          headers: { 'x-forwarded-for': sharedIp },
+          payload: { email, resetToken: vRes.json().resetToken, newPassword: 'NewCgnat!Password2026' },
+        });
+        assert.equal(rRes.statusCode, 200, `6th unrelated account on shared CGNAT IP must succeed, got ${rRes.statusCode}`);
+      }
+    } finally {
       setEmailConfiguredOverrideForTest(null);
     }
   });

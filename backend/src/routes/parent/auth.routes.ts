@@ -46,9 +46,15 @@ import {
   acquireChallengeProcessingSlot,
   acquireRecoveryProcessingSlot,
   acquireSmtpDispatchSlot,
+  acquireRecoveryAdmissionLocksInTx,
+  evaluateRecoveryNetworkRisk,
   admitPasswordResetSend,
   checkResetOtpVerifyAdmission,
   recordResetOtpFailure,
+  checkAndConsumeResetGrantQuota,
+  reserveResetGrantInFlight,
+  validateResetGrantInFlight,
+  releaseResetGrantInFlight,
   InstallationCapacityExceededError,
   logAuthSecurityEvent,
   normalizeIpForRateLimit,
@@ -170,21 +176,24 @@ export function isVerificationOtpMatch(
           return true;
         }
       }
-      // Check legacy transition HMAC (using ENCRYPTION_MASTER_KEY or JWT_ACCESS_SECRET) only before retirement cutoff
-      if (now <= LEGACY_OTP_SHA256_CUTOFF && (!legacyCreatedAt || legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF)) {
-        const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
-        if (legacyHmacSecret) {
-          const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
-            .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
-            .digest('hex');
-          if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
-            return true;
+      // Legacy transition HMAC & plain SHA-256 fallback are retired for password_reset;
+      // retain only for unrelated legacy email_verification records before cutoff.
+      if (purpose !== 'password_reset') {
+        if (now <= LEGACY_OTP_SHA256_CUTOFF && (!legacyCreatedAt || legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF)) {
+          const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
+          if (legacyHmacSecret) {
+            const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
+              .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
+              .digest('hex');
+            if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
+              return true;
+            }
           }
         }
-      }
-      if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
-        const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
-        return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
+        if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
+          const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
+          return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
+        }
       }
       return false;
     }
@@ -231,37 +240,75 @@ export function isResetGrantMatch(rawToken: string, storedHash: string): boolean
 
 const SMTP_DISPATCH_TIMEOUT_MS = Math.max(1000, Number(process.env.SMTP_DISPATCH_TIMEOUT_MS || 12000));
 
-async function sendPasswordResetWithTimeout(
+function dispatchPasswordResetBounded(
   normalizedEmail: string,
   rawCode: string,
-): Promise<{ delivered: boolean; error?: string; overloaded?: boolean }> {
+  tokenId: string,
+  logger: { error: (obj: any, msg: string) => void },
+): void {
   const smtpSlot = acquireSmtpDispatchSlot();
+  const invalidateIfPending = async () => {
+    await db
+      .update(parentVerificationTokens)
+      .set({ isUsed: true, status: 'invalidated', usedAt: new Date() })
+      .where(
+        and(
+          eq(parentVerificationTokens.id, tokenId),
+          eq(parentVerificationTokens.status, 'pending'),
+          eq(parentVerificationTokens.isUsed, false),
+        ),
+      )
+      .catch(() => {});
+  };
+
   if (!smtpSlot) {
-    return { delivered: false, overloaded: true, error: 'Email dispatch capacity temporarily exceeded' };
+    logger.error({ code: 'SMTP_CAPACITY_EXCEEDED' }, 'SMTP dispatch capacity exhausted; invalidating pending OTP');
+    void invalidateIfPending();
+    return;
   }
-  let timer: NodeJS.Timeout | null = null;
-  try {
-    const transport = getActiveEmailTransport();
-    const sendPromise = transport
+
+  const transport = getActiveEmailTransport();
+  const sendPromise = (
+    transport
       ? transport.sendVerificationEmail(
           normalizedEmail,
           'Your Guardian Account Password Reset Code',
           `Your 6-digit verification code is: ${rawCode}. This code expires in 10 minutes.`,
           rawCode,
         )
-      : emailService.sendPasswordResetEmail(normalizedEmail, rawCode);
-
-    const timeoutPromise = new Promise<{ delivered: boolean; error?: string }>((resolve) => {
-      timer = setTimeout(() => {
-        resolve({ delivered: false, error: 'Email delivery timed out' });
-      }, SMTP_DISPATCH_TIMEOUT_MS);
+      : emailService.sendPasswordResetEmail(normalizedEmail, rawCode)
+  )
+    .then(async (res) => {
+      if (!res.delivered) {
+        logger.error({ err: res.error || 'SMTP_REJECTED' }, 'Password reset email transport delivery failed');
+        await invalidateIfPending();
+      }
+      return { outcome: res.delivered ? ('accepted' as const) : ('rejected' as const) };
+    })
+    .catch(async (err: any) => {
+      logger.error({ err: err?.message || 'SMTP_ERROR' }, 'Password reset email transport thrown exception');
+      await invalidateIfPending();
+      return { outcome: 'rejected' as const };
+    })
+    .finally(() => {
+      // Slot remains held until the actual underlying SMTP operation settles (never released early on timeout)
+      smtpSlot.release();
     });
 
-    return await Promise.race([sendPromise, timeoutPromise]);
-  } finally {
+  let timer: NodeJS.Timeout | null = null;
+  const timeoutPromise = new Promise<{ outcome: 'ambiguous_timeout' }>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ outcome: 'ambiguous_timeout' });
+    }, SMTP_DISPATCH_TIMEOUT_MS);
+  });
+
+  void Promise.race([sendPromise, timeoutPromise]).then((result) => {
     if (timer) clearTimeout(timer);
-    smtpSlot.release();
-  }
+    if (result.outcome === 'ambiguous_timeout') {
+      // Ambiguous timeout: do NOT invalidate tokenId (preserve normal 10m expiry in case delivery succeeded)
+      logger.error({ err: 'SMTP_AMBIGUOUS_TIMEOUT' }, 'Password reset email dispatch exceeded deadline; preserving token expiry');
+    }
+  });
 }
 
 async function replacePendingOtp(args: { parentId: string; email: string; purpose: OtpPurpose; tokenHash: string; expiresAt: Date }) {
@@ -332,39 +379,6 @@ async function verifyAndConsumeOtp(
     if (!consumed) return 'invalid';
     await afterConsume(tx, token);
     return 'consumed';
-  });
-}
-
-async function checkOtpWithoutConsuming(
-  email: string,
-  purpose: OtpPurpose,
-  code: string,
-): Promise<'valid' | 'invalid' | 'expired' | 'exhausted'> {
-  return db.transaction(async (tx) => {
-    const [token] = await tx.select().from(parentVerificationTokens)
-      .where(and(sql`LOWER(${parentVerificationTokens.email}) = ${email}`, eq(parentVerificationTokens.type, purpose)))
-      .orderBy(desc(parentVerificationTokens.createdAt)).for('update').limit(1);
-    if (!token) return 'invalid';
-    if (token.attempts >= token.maxAttempts) return 'exhausted';
-    if (token.status !== 'pending' || token.isUsed) return 'invalid';
-    const now = new Date();
-    if (token.expiresAt.getTime() <= now.getTime()) return 'expired';
-
-    if (!isVerificationOtpMatch(code, purpose, email, token.tokenHash, token.createdAt)) {
-      const nextAttempts = token.attempts + 1;
-      await tx.update(parentVerificationTokens).set({
-        attempts: nextAttempts,
-        ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
-      }).where(and(
-        eq(parentVerificationTokens.id, token.id),
-        eq(parentVerificationTokens.status, 'pending'),
-        eq(parentVerificationTokens.isUsed, false),
-        gt(parentVerificationTokens.expiresAt, now),
-        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
-      ));
-      return nextAttempts >= token.maxAttempts ? 'exhausted' : 'invalid';
-    }
-    return 'valid';
   });
 }
 
@@ -512,9 +526,7 @@ const forgotPasswordSchema = z.object({
 
 const resetPasswordSchema = z.object({
   email: z.string().email(),
-  resetToken: z.string().min(1).optional(),
-  otpCode: z.string().min(1).optional(),
-  token: z.string().min(1).optional(),
+  resetToken: z.string().regex(/^[0-9a-f]{64}$/i, 'Invalid reset authorization token'),
   newPassword: z.string().min(1),
 });
 
@@ -1800,7 +1812,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
   /**
    * POST /forgot-password
-   * Enumeration-safe, advisory-locked, multi-window rate-limited 6-digit OTP dispatch.
+   * Enumeration-safe, advisory-locked, rolling-window rate-limited 6-digit OTP dispatch.
+   * Decouples public HTTP 200 response from recipient-specific SMTP outcomes and latency.
    */
   app.post('/forgot-password', { preHandler: [parentForgotRateLimiter] }, async (request, reply) => {
     const parsed = forgotPasswordSchema.safeParse(request.body);
@@ -1827,6 +1840,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         statusCode: 503,
         error: 'Service Unavailable',
         code: 'RECOVERY_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
         retryAfterSeconds: 5,
         message: 'Password recovery service is temporarily busy. Please try again shortly.',
       });
@@ -1839,10 +1853,77 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       code: 'PASSWORD_RESET_REQUEST_ACCEPTED',
       resendCooldownSeconds: 60,
       serverTime,
-      message: 'If an eligible guardian account exists for this email address, a 6-digit verification code has been sent.',
+      message: 'If an eligible guardian account exists for this email address, a verification code will be sent.',
     });
 
+    const buildChallengeRequiredResponse = async (serverTime: string) => {
+      const challenge =
+        parsed.data.installationId && parsed.data.installationPublicKeyPem
+          ? await issueInstallationChallenge({
+              installationId: parsed.data.installationId,
+              publicKeyPem: parsed.data.installationPublicKeyPem,
+              operation: 'recovery',
+            })
+          : null;
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'CHALLENGE_REQUIRED',
+        ...(challenge ? { challenge: challenge.challenge, expiresAt: challenge.expiresAt } : {}),
+        serverTime,
+        message: 'Additional device verification is required due to elevated network activity.',
+      });
+    };
+
     try {
+      // Stage 2: Lightweight incoming traffic recording & network risk evaluation (never consumes OTP send quota)
+      const netRisk = await evaluateRecoveryNetworkRisk({ rawIp, recordTraffic: true });
+      if (!netRisk.allowed) {
+        const retryAfter = netRisk.retryAfterSeconds ?? 60;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+          cooldownCategory: 'network',
+          retryAfterSeconds: retryAfter,
+          retryAt: netRisk.retryAt,
+          serverTime: netRisk.serverTime,
+          message: `Too many password reset requests from your network. Please try again in ${retryAfter}s.`,
+        });
+      }
+
+      // Stage 3: Verify installation proof BEFORE acquiring the OTP admission transaction (never consumes send quota)
+      let proofVerified = false;
+      if (netRisk.requiresChallenge) {
+        if (
+          !parsed.data.installationId ||
+          !parsed.data.installationPublicKeyPem ||
+          !parsed.data.challenge ||
+          !parsed.data.challengeSignature
+        ) {
+          return buildChallengeRequiredResponse(netRisk.serverTime);
+        }
+        proofVerified = await verifyInstallationEcdsaProof({
+          challenge: parsed.data.challenge,
+          signatureBase64: parsed.data.challengeSignature,
+          publicKeyPem: parsed.data.installationPublicKeyPem,
+          installationId: parsed.data.installationId,
+          operation: 'recovery',
+          rawIp,
+        });
+        if (!proofVerified) {
+          return reply.status(403).send({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'INVALID_INSTALLATION_PROOF',
+            serverTime: netRisk.serverTime,
+            message: 'Device installation verification failed. Please retry recovery.',
+          });
+        }
+      }
+
+      // Stage 4 & 5: Authoritative sorted-lock transaction for rolling-window admission & OTP generation
       type TxOutcome =
         | { kind: 'rate_limited'; admission: Awaited<ReturnType<typeof admitPasswordResetSend>> }
         | { kind: 'challenge_required'; serverTime: string }
@@ -1850,35 +1931,23 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         | { kind: 'dispatch'; tokenId: string; rawCode: string; serverTime: string };
 
       const txOutcome: TxOutcome = await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`SELECT pg_advisory_xact_lock(hashtextextended(${'otp-replacement:password_reset:' + normalizedEmail}, 0))`,
-        );
+        await acquireRecoveryAdmissionLocksInTx(tx, {
+          normalizedEmail,
+          installationId: parsed.data.installationId,
+        });
 
         const admission = await admitPasswordResetSend({
           normalizedEmail,
           rawIp,
           installationId: parsed.data.installationId,
+          proofVerified,
           txExecutor: tx,
         });
         if (!admission.allowed) {
-          return { kind: 'rate_limited', admission };
-        }
-
-        if (admission.requiresChallenge && parsed.data.installationId && parsed.data.installationPublicKeyPem) {
-          const proofOk =
-            parsed.data.challenge && parsed.data.challengeSignature
-              ? await verifyInstallationEcdsaProof({
-                  challenge: parsed.data.challenge,
-                  signatureBase64: parsed.data.challengeSignature,
-                  publicKeyPem: parsed.data.installationPublicKeyPem,
-                  installationId: parsed.data.installationId,
-                  operation: 'recovery',
-                  rawIp,
-                })
-              : false;
-          if (!proofOk) {
+          if (admission.code === 'CHALLENGE_REQUIRED') {
             return { kind: 'challenge_required', serverTime: admission.serverTime };
           }
+          return { kind: 'rate_limited', admission };
         }
 
         const [user] = await tx
@@ -1974,71 +2043,12 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       }
 
       if (txOutcome.kind === 'challenge_required') {
-        const challenge =
-          parsed.data.installationId && parsed.data.installationPublicKeyPem
-            ? await issueInstallationChallenge({
-                installationId: parsed.data.installationId,
-                publicKeyPem: parsed.data.installationPublicKeyPem,
-                operation: 'recovery',
-              })
-            : null;
-        return reply.status(403).send({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'CHALLENGE_REQUIRED',
-          ...(challenge ? { challenge: challenge.challenge, expiresAt: challenge.expiresAt } : {}),
-          serverTime: txOutcome.serverTime,
-          message: 'Additional device verification is required due to elevated network activity.',
-        });
+        return buildChallengeRequiredResponse(txOutcome.serverTime);
       }
 
-      if (txOutcome.kind === 'accepted') {
-        return reply.send(acceptedPayload(txOutcome.serverTime));
-      }
-
-      const invalidateFailedDispatchToken = async (tokenId: string) => {
-        await db
-          .update(parentVerificationTokens)
-          .set({ isUsed: true, status: 'invalidated', usedAt: new Date() })
-          .where(
-            and(
-              eq(parentVerificationTokens.id, tokenId),
-              eq(parentVerificationTokens.status, 'pending'),
-              eq(parentVerificationTokens.isUsed, false),
-            ),
-          )
-          .catch(() => {});
-      };
-
-      try {
-        const dispatchResult = await sendPasswordResetWithTimeout(normalizedEmail, txOutcome.rawCode);
-        if (!dispatchResult.delivered) {
-          request.log.error({ err: dispatchResult.error }, 'Password reset email transport delivery failed');
-          await invalidateFailedDispatchToken(txOutcome.tokenId);
-          if (dispatchResult.overloaded) {
-            reply.header('Retry-After', '5');
-            return reply.status(503).send({
-              statusCode: 503,
-              error: 'Service Unavailable',
-              code: 'SMTP_CAPACITY_EXCEEDED',
-              retryAfterSeconds: 5,
-              message: 'Email delivery service is temporarily busy. Please try again shortly.',
-            });
-          }
-          return reply.status(502).send({
-            statusCode: 502,
-            error: 'Bad Gateway',
-            message: 'Failed to deliver verification code to your email address. Please try again later.',
-          });
-        }
-      } catch (err: any) {
-        request.log.error({ err: err?.message || 'SMTP_ERROR' }, 'Password reset email transport thrown exception');
-        await invalidateFailedDispatchToken(txOutcome.tokenId);
-        return reply.status(502).send({
-          statusCode: 502,
-          error: 'Bad Gateway',
-          message: 'Email delivery service encountered an unexpected error. Please try again later.',
-        });
+      if (txOutcome.kind === 'dispatch') {
+        // Stage 6: Hand off bounded SMTP dispatch without blocking or leaking recipient-specific SMTP outcomes
+        dispatchPasswordResetBounded(normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log);
       }
 
       return reply.send(acceptedPayload(txOutcome.serverTime));
@@ -2050,6 +2060,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
   /**
    * POST /verify-reset-otp
    * Atomically verifies and consumes the 6-digit OTP and issues a single-use 256-bit password_reset_grant.
+   * Holds recovery capacity slot and rechecks cumulative OTP failure restrictions inside the transaction.
    */
   app.post('/verify-reset-otp', { preHandler: [parentVerifyResetOtpRateLimiter] }, async (request, reply) => {
     const schema = z.object({
@@ -2065,52 +2076,95 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
-    const normalizedEmail = parsed.data.email.toLowerCase().trim();
-    const admission = await checkResetOtpVerifyAdmission(normalizedEmail);
-    if (!admission.allowed) {
-      const retryAfter = admission.retryAfterSeconds ?? 60;
-      reply.header('Retry-After', String(retryAfter));
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        code: admission.code,
-        cooldownCategory: admission.cooldownCategory,
-        retryAfterSeconds: retryAfter,
-        retryAt: admission.retryAt,
-        serverTime: admission.serverTime,
-        message: admission.message,
+    const recoverySlot = acquireRecoveryProcessingSlot();
+    if (!recoverySlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'RECOVERY_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
+        retryAfterSeconds: 5,
+        message: 'Password recovery service is temporarily busy. Please try again shortly.',
       });
     }
 
-    const outcome = await db.transaction(async (tx) => {
-      const [token] = await tx
-        .select()
-        .from(parentVerificationTokens)
-        .where(
-          and(
-            sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-            eq(parentVerificationTokens.type, 'password_reset'),
-          ),
-        )
-        .orderBy(desc(parentVerificationTokens.createdAt))
-        .for('update')
-        .limit(1);
+    const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    try {
+      const outcome = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, { normalizedEmail });
 
-      if (!token) return { status: 'invalid' as const };
-      if (token.attempts >= token.maxAttempts) return { status: 'exhausted' as const };
-      if (token.status !== 'pending' || token.isUsed) return { status: 'invalid' as const };
+        const admission = await checkResetOtpVerifyAdmission(normalizedEmail, tx);
+        if (!admission.allowed) {
+          return {
+            status: 'cumulative_cooldown' as const,
+            retryAfterSeconds: admission.retryAfterSeconds ?? 60,
+            retryAt: admission.retryAt,
+            code: admission.code,
+            serverTime: admission.serverTime,
+            message: admission.message,
+          };
+        }
 
-      const now = new Date();
-      if (token.expiresAt.getTime() <= now.getTime()) return { status: 'expired' as const };
+        const [token] = await tx
+          .select()
+          .from(parentVerificationTokens)
+          .where(
+            and(
+              sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
+              eq(parentVerificationTokens.type, 'password_reset'),
+            ),
+          )
+          .orderBy(desc(parentVerificationTokens.createdAt))
+          .for('update')
+          .limit(1);
 
-      if (!isVerificationOtpMatch(parsed.data.otpCode.trim(), 'password_reset', normalizedEmail, token.tokenHash, token.createdAt)) {
-        const nextAttempts = token.attempts + 1;
-        await tx
+        if (!token) return { status: 'invalid' as const };
+        if (token.attempts >= token.maxAttempts) return { status: 'exhausted' as const };
+        if (token.status !== 'pending' || token.isUsed) return { status: 'invalid' as const };
+
+        const now = new Date();
+        if (token.expiresAt.getTime() <= now.getTime()) return { status: 'expired' as const };
+
+        if (!isVerificationOtpMatch(parsed.data.otpCode.trim(), 'password_reset', normalizedEmail, token.tokenHash, token.createdAt)) {
+          const nextAttempts = token.attempts + 1;
+          const [updated] = await tx
+            .update(parentVerificationTokens)
+            .set({
+              attempts: nextAttempts,
+              ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
+            })
+            .where(
+              and(
+                eq(parentVerificationTokens.id, token.id),
+                eq(parentVerificationTokens.status, 'pending'),
+                eq(parentVerificationTokens.isUsed, false),
+                gt(parentVerificationTokens.expiresAt, now),
+                sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
+              ),
+            )
+            .returning({ id: parentVerificationTokens.id });
+
+          if (!updated) {
+            return { status: 'invalid' as const };
+          }
+
+          const failureBlock = await recordResetOtpFailure(normalizedEmail, tx);
+          if (failureBlock.blockedUntil > now.getTime()) {
+            return {
+              status: 'cumulative_cooldown' as const,
+              retryAfterSeconds: failureBlock.retryAfterSeconds,
+              retryAt: new Date(failureBlock.blockedUntil).toISOString(),
+              code: failureBlock.code,
+              serverTime: now.toISOString(),
+            };
+          }
+          return { status: nextAttempts >= token.maxAttempts ? ('exhausted' as const) : ('invalid' as const) };
+        }
+
+        const [consumed] = await tx
           .update(parentVerificationTokens)
-          .set({
-            attempts: nextAttempts,
-            ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
-          })
+          .set({ isUsed: true, status: 'consumed', usedAt: now })
           .where(
             and(
               eq(parentVerificationTokens.id, token.id),
@@ -2119,123 +2173,104 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
               gt(parentVerificationTokens.expiresAt, now),
               sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
             ),
+          )
+          .returning({ id: parentVerificationTokens.id, parentId: parentVerificationTokens.parentId });
+
+        if (!consumed) return { status: 'invalid' as const };
+
+        await tx
+          .update(parentVerificationTokens)
+          .set({ isUsed: true, status: 'invalidated', usedAt: now })
+          .where(
+            and(
+              sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
+              eq(parentVerificationTokens.type, 'password_reset_grant'),
+              eq(parentVerificationTokens.status, 'pending'),
+              eq(parentVerificationTokens.isUsed, false),
+            ),
           );
-        const failureBlock = await recordResetOtpFailure(normalizedEmail, tx);
-        if (failureBlock.blockedUntil > now.getTime()) {
-          return {
-            status: 'cumulative_cooldown' as const,
-            retryAfterSeconds: failureBlock.retryAfterSeconds,
-            retryAt: new Date(failureBlock.blockedUntil).toISOString(),
-            code: failureBlock.code,
-            serverTime: now.toISOString(),
-          };
-        }
-        return { status: nextAttempts >= token.maxAttempts ? ('exhausted' as const) : ('invalid' as const) };
+
+        const rawResetToken = crypto.randomBytes(32).toString('hex');
+        const grantExpiresAt = new Date(now.getTime() + 10 * 60 * 1000);
+        await tx.insert(parentVerificationTokens).values({
+          parentId: consumed.parentId,
+          email: normalizedEmail,
+          tokenHash: hashResetGrantToken(rawResetToken),
+          type: 'password_reset_grant',
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: 1,
+          isUsed: false,
+          expiresAt: grantExpiresAt,
+        });
+
+        return {
+          status: 'verified' as const,
+          resetToken: rawResetToken,
+          resetTokenExpiresAt: grantExpiresAt.toISOString(),
+          serverTime: now.toISOString(),
+        };
+      });
+
+      if (outcome.status === 'verified') {
+        return reply.send({
+          statusCode: 200,
+          verified: true,
+          resetToken: outcome.resetToken,
+          resetTokenExpiresAt: outcome.resetTokenExpiresAt,
+          serverTime: outcome.serverTime,
+          message: 'Verification code confirmed.',
+        });
       }
-
-      const [consumed] = await tx
-        .update(parentVerificationTokens)
-        .set({ isUsed: true, status: 'consumed', usedAt: now })
-        .where(
-          and(
-            eq(parentVerificationTokens.id, token.id),
-            eq(parentVerificationTokens.status, 'pending'),
-            eq(parentVerificationTokens.isUsed, false),
-            gt(parentVerificationTokens.expiresAt, now),
-            sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
-          ),
-        )
-        .returning({ id: parentVerificationTokens.id, parentId: parentVerificationTokens.parentId });
-
-      if (!consumed) return { status: 'invalid' as const };
-
-      await tx
-        .update(parentVerificationTokens)
-        .set({ isUsed: true, status: 'invalidated', usedAt: now })
-        .where(
-          and(
-            sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
-            eq(parentVerificationTokens.type, 'password_reset_grant'),
-            eq(parentVerificationTokens.status, 'pending'),
-            eq(parentVerificationTokens.isUsed, false),
-          ),
-        );
-
-      const rawResetToken = crypto.randomBytes(32).toString('hex');
-      const grantExpiresAt = new Date(now.getTime() + 10 * 60 * 1000);
-      await tx.insert(parentVerificationTokens).values({
-        parentId: consumed.parentId,
-        email: normalizedEmail,
-        tokenHash: hashResetGrantToken(rawResetToken),
-        type: 'password_reset_grant',
-        status: 'pending',
-        attempts: 0,
-        maxAttempts: 1,
-        isUsed: false,
-        expiresAt: grantExpiresAt,
-      });
-
-      return {
-        status: 'verified' as const,
-        resetToken: rawResetToken,
-        resetTokenExpiresAt: grantExpiresAt.toISOString(),
-        serverTime: now.toISOString(),
-      };
-    });
-
-    if (outcome.status === 'verified') {
-      return reply.send({
-        statusCode: 200,
-        verified: true,
-        resetToken: outcome.resetToken,
-        resetTokenExpiresAt: outcome.resetTokenExpiresAt,
-        serverTime: outcome.serverTime,
-        message: 'Verification code confirmed.',
-      });
-    }
-    if (outcome.status === 'cumulative_cooldown') {
-      reply.header('Retry-After', String(outcome.retryAfterSeconds));
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        code: outcome.code,
-        cooldownCategory: 'account',
-        retryAfterSeconds: outcome.retryAfterSeconds,
-        retryAt: outcome.retryAt,
-        serverTime: outcome.serverTime,
-        message: 'Too many incorrect code attempts. Please try again later.',
-      });
-    }
-    if (outcome.status === 'expired') {
+      if (outcome.status === 'cumulative_cooldown') {
+        reply.header('Retry-After', String(outcome.retryAfterSeconds));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: outcome.code,
+          cooldownCategory: 'account',
+          retryAfterSeconds: outcome.retryAfterSeconds,
+          retryAt: outcome.retryAt,
+          serverTime: outcome.serverTime,
+          message: outcome.message || 'Too many incorrect code attempts. Please try again later.',
+        });
+      }
+      if (outcome.status === 'expired') {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'OTP_EXPIRED',
+          message: 'Verification code has expired (10-minute limit). Please request a new code.',
+        });
+      }
+      if (outcome.status === 'exhausted') {
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: 'OTP_ATTEMPTS_EXHAUSTED',
+          cooldownCategory: 'account',
+          retryAfterSeconds: 600,
+          message: 'Too many incorrect code attempts. Please request a new verification code.',
+        });
+      }
       return reply.status(400).send({
         statusCode: 400,
         error: 'Bad Request',
-        code: 'OTP_EXPIRED',
-        message: 'Verification code has expired (10-minute limit). Please request a new code.',
+        code: 'INVALID_OTP',
+        message: 'Invalid verification code. Please check your email and try again.',
       });
+    } finally {
+      recoverySlot.release();
     }
-    if (outcome.status === 'exhausted') {
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        code: 'OTP_ATTEMPTS_EXHAUSTED',
-        retryAfterSeconds: 600,
-        message: 'Too many incorrect code attempts. Please request a new verification code.',
-      });
-    }
-    return reply.status(400).send({
-      statusCode: 400,
-      error: 'Bad Request',
-      code: 'INVALID_OTP',
-      message: 'Invalid verification code. Please check your email and try again.',
-    });
   });
 
   /**
    * POST /reset-password
-   * Resets account password using a verified single-use password_reset_grant (resetToken).
-   * Pre-validates grant BEFORE bounded Argon2id hashing, then atomically consumes grant,
-   * updates password, revokes all refresh session families, and clears terminal password lock.
+   * Grant-only final password reset with two-stage authorization:
+   *   Stage 1: Validate grant, lock user-first, enforce 5/5m per-grant quota, reserve in-flight slot.
+   *   Stage 2: Bounded Argon2id hashing outside DB transaction (zero hashing for invalid/concurrent grants).
+   *   Stage 3: User-first atomic transaction revalidating grant & reservation, updating password,
+   *            clearing terminal password lock, revoking sessions, and invalidating pending recovery tokens.
    */
   app.post('/reset-password', { preHandler: [parentResetPasswordRateLimiter] }, async (request, reply) => {
     const parsed = resetPasswordSchema.safeParse(request.body);
@@ -2243,20 +2278,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       return reply.status(400).send({
         statusCode: 400,
         error: 'Bad Request',
-        message: 'Invalid password reset parameters',
-      });
-    }
-
-    const rawGrantCandidate =
-      parsed.data.resetToken?.trim() ||
-      (parsed.data.token && /^[0-9a-f]{64}$/i.test(parsed.data.token.trim()) ? parsed.data.token.trim() : undefined);
-    const rawOtpCandidate = !rawGrantCandidate ? (parsed.data.otpCode?.trim() || parsed.data.token?.trim()) : undefined;
-
-    if (!rawGrantCandidate && !rawOtpCandidate) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Reset authorization token or verification code is required',
+        code: 'INVALID_RESET_GRANT',
+        message: 'Valid email, 64-character resetToken, and newPassword are required',
       });
     }
 
@@ -2276,35 +2299,49 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         statusCode: 503,
         error: 'Service Unavailable',
         code: 'RECOVERY_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
         retryAfterSeconds: 5,
         message: 'Password recovery service is temporarily busy. Please try again shortly.',
       });
     }
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const rawGrant = parsed.data.resetToken.trim();
+    const reservationToken = crypto.randomBytes(16).toString('hex');
+    let reservedGrantId: string | null = null;
 
     try {
-      // Pre-validate grant/OTP BEFORE acquiring Argon2id hash capacity
-      let matchedGrantId: string | null = null;
-      if (rawGrantCandidate) {
-        if (!/^[0-9a-f]{64}$/i.test(rawGrantCandidate)) {
-          return reply.status(401).send({
-            statusCode: 401,
-            error: 'Unauthorized',
-            code: 'INVALID_RESET_GRANT',
-            message: 'Invalid or expired reset authorization',
-          });
+      // Stage 1: Preliminary authorization, user-first lock ordering, grant quota & in-flight reservation
+      const stage1 = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, { normalizedEmail });
+
+        const [currentUser] = await tx
+          .select({ id: parentUsers.id, status: parentUsers.status })
+          .from(parentUsers)
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+          .for('update')
+          .limit(1);
+
+        if (!currentUser) {
+          return { kind: 'invalid_grant' as const };
         }
+        if (currentUser.status === 'suspended') {
+          return { kind: 'suspended' as const };
+        }
+        if (currentUser.status !== 'active') {
+          return { kind: 'invalid_grant' as const };
+        }
+
         const now = new Date();
-        const activeGrants = await db
+        const activeGrants = await tx
           .select({
             id: parentVerificationTokens.id,
-            parentId: parentVerificationTokens.parentId,
             tokenHash: parentVerificationTokens.tokenHash,
           })
           .from(parentVerificationTokens)
           .where(
             and(
+              eq(parentVerificationTokens.parentId, currentUser.id),
               sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
               eq(parentVerificationTokens.type, 'password_reset_grant'),
               eq(parentVerificationTokens.status, 'pending'),
@@ -2313,64 +2350,73 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             ),
           )
           .orderBy(desc(parentVerificationTokens.createdAt))
+          .for('update')
           .limit(5);
 
-        const matched = activeGrants.find((g) => isResetGrantMatch(rawGrantCandidate, g.tokenHash));
+        const matched = activeGrants.find((g) => isResetGrantMatch(rawGrant, g.tokenHash));
         if (!matched) {
-          return reply.status(401).send({
-            statusCode: 401,
-            error: 'Unauthorized',
-            code: 'INVALID_RESET_GRANT',
-            message: 'Invalid or expired reset authorization',
-          });
+          return { kind: 'invalid_grant' as const };
         }
-        const [u] = await db
-          .select({ id: parentUsers.id, status: parentUsers.status })
-          .from(parentUsers)
-          .where(eq(parentUsers.id, matched.parentId))
-          .limit(1);
-        if (!u) {
-          return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid or expired reset authorization' });
+
+        const quota = await checkAndConsumeResetGrantQuota(matched.id, tx);
+        if (!quota.allowed) {
+          return {
+            kind: 'grant_quota' as const,
+            retryAfterSeconds: quota.retryAfterSeconds ?? 300,
+            retryAt: quota.retryAt,
+            serverTime: quota.serverTime,
+          };
         }
-        if (u.status === 'suspended') {
-          return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
+
+        const reserved = await reserveResetGrantInFlight(matched.id, reservationToken, 30_000, tx);
+        if (!reserved) {
+          return { kind: 'in_flight' as const };
         }
-        matchedGrantId = matched.id;
-      } else if (rawOtpCandidate) {
-        const otpAdmission = await checkResetOtpVerifyAdmission(normalizedEmail);
-        if (!otpAdmission.allowed) {
-          reply.header('Retry-After', String(otpAdmission.retryAfterSeconds ?? 60));
-          return reply.status(429).send({
-            statusCode: 429,
-            error: 'Too Many Requests',
-            code: otpAdmission.code,
-            cooldownCategory: otpAdmission.cooldownCategory,
-            retryAfterSeconds: otpAdmission.retryAfterSeconds,
-            retryAt: otpAdmission.retryAt,
-            serverTime: otpAdmission.serverTime,
-            message: otpAdmission.message,
-          });
-        }
-        const preCheck = await checkOtpWithoutConsuming(normalizedEmail, 'password_reset', rawOtpCandidate);
-        if (preCheck !== 'valid') {
-          if (preCheck === 'invalid') {
-            await recordResetOtpFailure(normalizedEmail);
-          }
-          if (preCheck === 'exhausted') {
-            return reply.status(429).send({
-              statusCode: 429,
-              error: 'Too Many Requests',
-              message: 'Maximum verification attempts exceeded. Please request a new code.',
-            });
-          }
-          return reply.status(preCheck === 'expired' ? 400 : 401).send({
-            statusCode: preCheck === 'expired' ? 400 : 401,
-            error: preCheck === 'expired' ? 'Bad Request' : 'Unauthorized',
-            message: 'Invalid or expired verification code',
-          });
-        }
+
+        return { kind: 'reserved' as const, grantId: matched.id };
+      });
+
+      if (stage1.kind === 'suspended') {
+        return reply.status(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Account suspended. Please contact support.',
+        });
+      }
+      if (stage1.kind === 'invalid_grant') {
+        return reply.status(401).send({
+          statusCode: 401,
+          error: 'Unauthorized',
+          code: 'INVALID_RESET_GRANT',
+          message: 'Invalid or expired reset authorization',
+        });
+      }
+      if (stage1.kind === 'grant_quota') {
+        reply.header('Retry-After', String(stage1.retryAfterSeconds));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: 'RESET_GRANT_RATE_LIMITED',
+          cooldownCategory: 'reset_grant',
+          retryAfterSeconds: stage1.retryAfterSeconds,
+          retryAt: stage1.retryAt,
+          serverTime: stage1.serverTime,
+          message: `Too many password reset attempts for this authorization. Please try again in ${stage1.retryAfterSeconds}s.`,
+        });
+      }
+      if (stage1.kind === 'in_flight') {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'RESET_IN_PROGRESS',
+          cooldownCategory: 'reset_grant',
+          message: 'A password reset is already in progress for this authorization.',
+        });
       }
 
+      reservedGrantId = stage1.grantId;
+
+      // Stage 2: Bounded Argon2id hashing outside DB transaction
       let newPasswordHash: string;
       try {
         newPasswordHash = await hashPasswordBounded(parsed.data.newPassword);
@@ -2381,6 +2427,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             statusCode: 503,
             error: 'Service Unavailable',
             code: 'PASSWORD_HASH_OVERLOAD',
+            cooldownCategory: 'capacity',
             retryAfterSeconds: 5,
             message: 'Authentication service is temporarily busy. Please try again shortly.',
           });
@@ -2388,21 +2435,78 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         throw err;
       }
 
-      const applyResetInTx = async (tx: any, parentId: string) => {
+      // Stage 3: Final atomic authorization (user-first lock ordering)
+      const stage3 = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, { normalizedEmail });
+
         const now = new Date();
         const [currentUser] = await tx
           .select({ id: parentUsers.id, status: parentUsers.status })
           .from(parentUsers)
-          .where(eq(parentUsers.id, parentId))
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
           .for('update')
           .limit(1);
-        if (!currentUser || currentUser.status !== 'active') {
-          throw new Error(currentUser?.status === 'suspended' ? 'OTP_ACCOUNT_SUSPENDED' : 'OTP_ACCOUNT_UNAVAILABLE');
+
+        if (!currentUser) return { kind: 'invalid_grant' as const };
+        if (currentUser.status === 'suspended') return { kind: 'suspended' as const };
+        if (currentUser.status !== 'active') return { kind: 'invalid_grant' as const };
+
+        const [grantRow] = await tx
+          .select()
+          .from(parentVerificationTokens)
+          .where(
+            and(
+              eq(parentVerificationTokens.id, reservedGrantId!),
+              eq(parentVerificationTokens.parentId, currentUser.id),
+              eq(parentVerificationTokens.type, 'password_reset_grant'),
+            ),
+          )
+          .for('update')
+          .limit(1);
+
+        if (
+          !grantRow ||
+          grantRow.status !== 'pending' ||
+          grantRow.isUsed ||
+          grantRow.expiresAt.getTime() <= now.getTime() ||
+          !isResetGrantMatch(rawGrant, grantRow.tokenHash)
+        ) {
+          return { kind: 'invalid_grant' as const };
         }
+
+        const stillReserved = await validateResetGrantInFlight(grantRow.id, reservationToken, tx);
+        if (!stillReserved) {
+          return { kind: 'invalid_grant' as const };
+        }
+
+        const [consumed] = await tx
+          .update(parentVerificationTokens)
+          .set({ isUsed: true, status: 'consumed', usedAt: now })
+          .where(
+            and(
+              eq(parentVerificationTokens.id, grantRow.id),
+              eq(parentVerificationTokens.status, 'pending'),
+              eq(parentVerificationTokens.isUsed, false),
+              gt(parentVerificationTokens.expiresAt, now),
+            ),
+          )
+          .returning({ id: parentVerificationTokens.id });
+
+        if (!consumed) {
+          return { kind: 'invalid_grant' as const };
+        }
+
         await tx
           .update(parentUsers)
           .set({ passwordHash: newPasswordHash, updatedAt: now })
           .where(eq(parentUsers.id, currentUser.id));
+
+        await clearTerminalPasswordLockInTx(tx, {
+          normalizedEmail,
+          actor: 'verified_recovery',
+          reason: 'Verified password reset',
+        });
+
         await tx
           .update(parentRefreshTokens)
           .set({ isRevoked: true, revokedAt: now, updatedAt: now })
@@ -2412,11 +2516,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
               or(eq(parentRefreshTokens.isRevoked, false), isNull(parentRefreshTokens.revokedAt)),
             ),
           );
-        await clearTerminalPasswordLockInTx(tx, {
-          normalizedEmail,
-          actor: 'verified_recovery',
-          reason: 'Verified password reset',
-        });
+
         await tx
           .update(parentVerificationTokens)
           .set({ isUsed: true, status: 'invalidated', usedAt: now })
@@ -2431,94 +2531,32 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
               eq(parentVerificationTokens.isUsed, false),
             ),
           );
-      };
 
-      if (matchedGrantId) {
-        try {
-          const consumedGrant = await db.transaction(async (tx) => {
-            const now = new Date();
-            const [grantRow] = await tx
-              .select()
-              .from(parentVerificationTokens)
-              .where(
-                and(
-                  eq(parentVerificationTokens.id, matchedGrantId!),
-                  eq(parentVerificationTokens.type, 'password_reset_grant'),
-                ),
-              )
-              .for('update')
-              .limit(1);
-            if (
-              !grantRow ||
-              grantRow.status !== 'pending' ||
-              grantRow.isUsed ||
-              grantRow.expiresAt.getTime() <= now.getTime() ||
-              !isResetGrantMatch(rawGrantCandidate!, grantRow.tokenHash)
-            ) {
-              return false;
-            }
-            const [consumed] = await tx
-              .update(parentVerificationTokens)
-              .set({ isUsed: true, status: 'consumed', usedAt: now })
-              .where(
-                and(
-                  eq(parentVerificationTokens.id, grantRow.id),
-                  eq(parentVerificationTokens.status, 'pending'),
-                  eq(parentVerificationTokens.isUsed, false),
-                  gt(parentVerificationTokens.expiresAt, now),
-                ),
-              )
-              .returning({ id: parentVerificationTokens.id, parentId: parentVerificationTokens.parentId });
-            if (!consumed) return false;
-            await applyResetInTx(tx, consumed.parentId);
-            return true;
-          });
-          if (!consumedGrant) {
-            return reply.status(401).send({
-              statusCode: 401,
-              error: 'Unauthorized',
-              code: 'INVALID_RESET_GRANT',
-              message: 'Invalid or expired reset authorization',
-            });
-          }
-          return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
-        } catch (error: any) {
-          if (error.message === 'OTP_ACCOUNT_SUSPENDED') {
-            return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
-          }
-          if (error.message === 'OTP_ACCOUNT_UNAVAILABLE') {
-            return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid or expired reset authorization' });
-          }
-          throw error;
-        }
-      }
-
-      let verification: OtpVerifyResult;
-      try {
-        verification = await verifyAndConsumeOtp(normalizedEmail, 'password_reset', rawOtpCandidate!, async (tx, token) => {
-          await applyResetInTx(tx, token.parentId);
-        });
-      } catch (error: any) {
-        if (error.message === 'OTP_ACCOUNT_SUSPENDED') {
-          return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
-        }
-        if (error.message === 'OTP_ACCOUNT_UNAVAILABLE') {
-          return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid or expired verification code' });
-        }
-        throw error;
-      }
-      if (verification === 'consumed') {
-        return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
-      }
-      if (verification === 'exhausted') {
-        return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Maximum verification attempts exceeded. Please request a new code.' });
-      }
-      return reply.status(verification === 'expired' ? 400 : 401).send({
-        statusCode: verification === 'expired' ? 400 : 401,
-        error: verification === 'expired' ? 'Bad Request' : 'Unauthorized',
-        message: 'Invalid or expired verification code',
+        await releaseResetGrantInFlight(grantRow.id, reservationToken, tx);
+        return { kind: 'success' as const };
       });
+
+      if (stage3.kind === 'suspended') {
+        return reply.status(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Account suspended. Please contact support.',
+        });
+      }
+      if (stage3.kind !== 'success') {
+        return reply.status(401).send({
+          statusCode: 401,
+          error: 'Unauthorized',
+          code: 'INVALID_RESET_GRANT',
+          message: 'Invalid or expired reset authorization',
+        });
+      }
+
+      return reply.send({ statusCode: 200, message: 'Your guardian account password has been reset successfully.' });
     } finally {
+      if (reservedGrantId) {
+        await releaseResetGrantInFlight(reservedGrantId, reservationToken);
+      }
       recoverySlot.release();
     }
   });

@@ -143,7 +143,7 @@ class LocalAuthRepository(
     }
 
     override suspend fun resetPassword(email: String, otpCode: String, newPassword: String): Result<String> {
-        return restClient.resetPassword(email.trim().lowercase(), otpCode.trim(), newPassword)
+        return restClient.resetPassword(email.trim().lowercase(), "", newPassword, resetToken = otpCode.trim())
     }
 
     override suspend fun logout(): Result<Unit> {

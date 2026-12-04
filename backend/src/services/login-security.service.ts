@@ -608,12 +608,16 @@ async function recordInstallationFailure(
   return { count: existing.count, blockedUntil: existing.blockedUntil ?? 0 };
 }
 
-async function readInstallationBlock(keys: string[], now: number): Promise<number> {
+async function readInstallationBlock(
+  keys: string[],
+  now: number,
+  executor: { execute: typeof db.execute } = db,
+): Promise<number> {
   if (hasUsableDb()) {
-    const res = await db.execute<{ max_blocked: string | number | null }>(sql`
+    const res = await executor.execute<{ max_blocked: string | number | null }>(sql`
       SELECT MAX(blocked_until) AS max_blocked
       FROM parent_rate_limits
-      WHERE ${keyInSql(keys)} AND blocked_until > ${now};
+      WHERE ${keyInSql(keys)} AND blocked_until > ${now}::bigint;
     `);
     const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
     return Number(row?.max_blocked || 0);
@@ -2147,11 +2151,13 @@ export async function recordInvalidRefreshAttempt(rawIp: string): Promise<{
 // Forgot Password & OTP Verification Rate Limits / Risk Admission
 // ---------------------------------------------------------------------------
 
+export type RecoveryCooldownCategory = CooldownCategory | 'reset_grant' | 'capacity';
+
 export interface RecoveryAdmissionResult {
   allowed: boolean;
   statusCode?: 429;
   code?: string;
-  cooldownCategory?: CooldownCategory;
+  cooldownCategory?: RecoveryCooldownCategory;
   retryAfterSeconds?: number;
   retryAt?: string;
   serverTime: string;
@@ -2161,170 +2167,358 @@ export interface RecoveryAdmissionResult {
 }
 
 const FORGOT_ACCOUNT_WINDOWS = [
-  { suffix: '60s', windowMs: 60 * 1000, max: 1, code: 'RESEND_COOLDOWN_ACTIVE', label: '60s resend interval' },
-  { suffix: '15m', windowMs: 15 * 60 * 1000, max: 3, code: 'ACCOUNT_RECOVERY_RATE_LIMITED', label: '15-minute account limit' },
-  { suffix: '60m', windowMs: 60 * 60 * 1000, max: 5, code: 'ACCOUNT_RECOVERY_RATE_LIMITED', label: 'hourly account limit' },
-  { suffix: '24h', windowMs: 24 * 60 * 60 * 1000, max: 10, code: 'ACCOUNT_RECOVERY_DAILY_LIMITED', label: 'daily account limit' },
+  { windowMs: 60 * 1000, max: 1, code: 'RESEND_COOLDOWN_ACTIVE', label: '60s resend interval' },
+  { windowMs: 15 * 60 * 1000, max: 3, code: 'ACCOUNT_RECOVERY_RATE_LIMITED', label: '15-minute account limit' },
+  { windowMs: 60 * 60 * 1000, max: 5, code: 'ACCOUNT_RECOVERY_RATE_LIMITED', label: 'hourly account limit' },
+  { windowMs: 24 * 60 * 60 * 1000, max: 10, code: 'ACCOUNT_RECOVERY_DAILY_LIMITED', label: 'daily account limit' },
 ] as const;
 
 const FORGOT_INSTALL_WINDOWS = [
-  { suffix: '15m', windowMs: 15 * 60 * 1000, max: 5, code: 'INSTALLATION_RECOVERY_RATE_LIMITED', label: '15-minute installation limit' },
-  { suffix: '24h', windowMs: 24 * 60 * 60 * 1000, max: 20, code: 'INSTALLATION_RECOVERY_DAILY_LIMITED', label: 'daily installation limit' },
+  { windowMs: 15 * 60 * 1000, max: 5, code: 'INSTALLATION_RECOVERY_RATE_LIMITED', label: '15-minute installation limit' },
+  { windowMs: 24 * 60 * 60 * 1000, max: 20, code: 'INSTALLATION_RECOVERY_DAILY_LIMITED', label: 'daily installation limit' },
 ] as const;
 
+const ROLLING_24H_MS = 24 * 60 * 60 * 1000;
 const FORGOT_NET_5M_RISK = parseBoundedPositiveInt(process.env.FORGOT_NET_5M_RISK, 30);
 const FORGOT_NET_1H_RISK = parseBoundedPositiveInt(process.env.FORGOT_NET_1H_RISK, 100);
 const FORGOT_NET_EMERGENCY_MAX = parseBoundedPositiveInt(process.env.FORGOT_NET_EMERGENCY_MAX, 300);
 
-async function checkScopedWindowsLimit(params: {
-  prefixes: string[];
-  max: number;
-  now: number;
-  code: string;
-  cooldownCategory: CooldownCategory;
-  messageForRetry: (retryAfter: number) => string;
-  executor?: { execute: typeof db.execute };
-}): Promise<Omit<RecoveryAdmissionResult, 'riskLevel' | 'requiresChallenge'> | null> {
-  const serverTime = new Date(params.now).toISOString();
-  let maxExpiresAt = 0;
-  let exceeded = false;
-  for (const key of params.prefixes) {
-    const slot = await readWindowCounter(key, params.now, params.executor ?? db);
-    if (slot.count >= params.max) {
-      exceeded = true;
-      if (slot.expiresAt > maxExpiresAt) maxExpiresAt = slot.expiresAt;
+function canonicalRecoveryLockKey(kind: 'acct' | 'inst' | 'net', normalizedId: string): string {
+  const digest = crypto.createHash('sha256').update(`recovery-lock:${kind}:${normalizedId}`).digest('hex').slice(0, 32);
+  return `recovery-lock:${kind}:${digest}`;
+}
+
+/**
+ * Acquires PostgreSQL transaction-scoped advisory locks in deterministic lexicographical order
+ * across all participating recovery identities (account, installation, optional network).
+ * Lock Hierarchy for Recovery Transactions:
+ *   1. Sorted recovery advisory locks (this helper)
+ *   2. Authoritative users row (FOR UPDATE)
+ *   3. parent_rate_limits account/grant rows
+ *   4. parent_verification_tokens rows (FOR UPDATE)
+ *   5. parent_refresh_tokens updates
+ */
+export async function acquireRecoveryAdmissionLocksInTx(
+  tx: { execute: typeof db.execute },
+  params: { normalizedEmail?: string; installationId?: string; emergencyNetIp?: string },
+): Promise<void> {
+  if (!hasUsableDb()) return;
+  const lockKeys: string[] = [];
+  if (params.normalizedEmail) {
+    lockKeys.push(canonicalRecoveryLockKey('acct', params.normalizedEmail.trim().toLowerCase()));
+  }
+  if (params.installationId) {
+    lockKeys.push(canonicalRecoveryLockKey('inst', params.installationId.trim()));
+  }
+  if (params.emergencyNetIp) {
+    lockKeys.push(canonicalRecoveryLockKey('net', normalizeIpForRateLimit(params.emergencyNetIp)));
+  }
+  lockKeys.sort();
+  for (const lk of lockKeys) {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lk}, 0))`);
+  }
+}
+
+async function readRollingEventTimestamps(
+  eventPrefix: string,
+  tags: string[],
+  maxRetentionMs: number,
+  now: number,
+  maxScanLimit: number,
+  executor: { execute: typeof db.execute } = db,
+): Promise<number[]> {
+  const cutoff = now - maxRetentionMs;
+  const byEventId = new Map<string, number>();
+
+  if (hasUsableDb()) {
+    const patterns = tags.map((tag) => `${eventPrefix}:${tag}:%`);
+    const likeConditions = patterns.map((pat) => sql`"key" LIKE ${pat}`);
+    const res = await executor.execute<{ key: string; window_started_at: string | number }>(sql`
+      SELECT "key", "window_started_at"
+      FROM parent_rate_limits
+      WHERE (${sql.join(likeConditions, sql` OR `)})
+        AND "expires_at" > ${now}::bigint
+        AND "window_started_at" > ${cutoff}::bigint
+      ORDER BY "window_started_at" DESC
+      LIMIT ${maxScanLimit};
+    `);
+    const rows = ((res as any).rows ?? res) as Array<{ key: string; window_started_at: string | number }>;
+    for (const r of rows) {
+      const ts = Number(r.window_started_at);
+      const lastColon = r.key.lastIndexOf(':');
+      const eventId = lastColon >= 0 ? r.key.slice(lastColon + 1) : r.key;
+      if (!byEventId.has(eventId)) {
+        byEventId.set(eventId, ts);
+      }
+    }
+  } else {
+    if (isProductionRateLimiting()) {
+      throw new Error('Authoritative PostgreSQL rate-limit store unavailable');
+    }
+    for (const tag of tags) {
+      const prefix = `${eventPrefix}:${tag}:`;
+      for (const [k, slot] of memWindowStore.entries()) {
+        if (k.startsWith(prefix) && slot.expiresAt > now && slot.windowStartedAt > cutoff) {
+          const eventId = k.slice(prefix.length);
+          if (!byEventId.has(eventId)) {
+            byEventId.set(eventId, slot.windowStartedAt);
+          }
+        }
+      }
     }
   }
-  if (!exceeded) return null;
-  const retryAfterSeconds = Math.max(1, Math.ceil((maxExpiresAt - params.now) / 1000));
+
+  return Array.from(byEventId.values()).sort((a, b) => a - b);
+}
+
+async function insertRollingEvent(
+  eventPrefix: string,
+  tag: string,
+  retentionMs: number,
+  now: number,
+  executor: { execute: typeof db.execute } = db,
+): Promise<void> {
+  const eventId = crypto.randomBytes(8).toString('hex');
+  const key = `${eventPrefix}:${tag}:${eventId}`;
+  const expiresAt = now + retentionMs;
+  if (hasUsableDb()) {
+    await executor.execute(sql`
+      INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at", "blocked_until", "record_type")
+      VALUES (${key}, 1, ${now}::bigint, ${expiresAt}::bigint, 0::bigint, 'counter')
+      ON CONFLICT ("key") DO NOTHING;
+    `);
+    return;
+  }
+  if (isProductionRateLimiting()) {
+    throw new Error('Authoritative PostgreSQL rate-limit store unavailable');
+  }
+  memWindowStore.set(key, { count: 1, windowStartedAt: now, expiresAt, blockedUntil: 0 });
+}
+
+function evaluateRollingWindows(
+  sortedTimestamps: number[],
+  windows: ReadonlyArray<{ windowMs: number; max: number; code: string; label: string }>,
+  now: number,
+): { blocked: boolean; code?: string; label?: string; retryAtMs: number } {
+  let latestRetryAtMs = 0;
+  let blockingCode: string | undefined;
+  let blockingLabel: string | undefined;
+
+  for (const win of windows) {
+    const windowCutoff = now - win.windowMs;
+    const inWindow = sortedTimestamps.filter((ts) => ts > windowCutoff);
+    if (inWindow.length >= win.max) {
+      const oldestBlockingTs = inWindow[inWindow.length - win.max]!;
+      const retryAtMs = oldestBlockingTs + win.windowMs;
+      if (retryAtMs > latestRetryAtMs) {
+        latestRetryAtMs = retryAtMs;
+        blockingCode = win.code;
+        blockingLabel = win.label;
+      }
+    }
+  }
+
   return {
-    allowed: false,
-    statusCode: 429,
-    code: params.code,
-    cooldownCategory: params.cooldownCategory,
-    retryAfterSeconds,
-    retryAt: new Date(params.now + retryAfterSeconds * 1000).toISOString(),
-    serverTime,
-    message: params.messageForRetry(retryAfterSeconds),
+    blocked: latestRetryAtMs > now,
+    code: blockingCode,
+    label: blockingLabel,
+    retryAtMs: latestRetryAtMs,
   };
+}
+
+export async function evaluateRecoveryNetworkRisk(params: {
+  rawIp: string;
+  recordTraffic?: boolean;
+  executor?: { execute: typeof db.execute };
+}): Promise<{
+  allowed: boolean;
+  riskLevel: 'low' | 'elevated' | 'high';
+  requiresChallenge: boolean;
+  retryAfterSeconds?: number;
+  retryAt?: string;
+  serverTime: string;
+}> {
+  const now = getSecurityNowMs();
+  const serverTime = new Date(now).toISOString();
+  const executor = params.executor ?? db;
+  const netIp = normalizeIpForRateLimit(params.rawIp);
+  const net5mKeys = getScopedHmacKeys('rl:forgot:net5m:', 'forgot_net', netIp);
+  const net1hKeys = getScopedHmacKeys('rl:forgot:net1h:', 'forgot_net', netIp);
+
+  let emergencyMaxExp = 0;
+  let emergencyCount = 0;
+  for (const k of net5mKeys) {
+    const slot = await readWindowCounter(k, now, executor);
+    if (slot.count > emergencyCount) emergencyCount = slot.count;
+    if (slot.expiresAt > emergencyMaxExp) emergencyMaxExp = slot.expiresAt;
+  }
+
+  if (emergencyCount >= FORGOT_NET_EMERGENCY_MAX) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((emergencyMaxExp - now) / 1000));
+    return {
+      allowed: false,
+      riskLevel: 'high',
+      requiresChallenge: true,
+      retryAfterSeconds,
+      retryAt: new Date(now + retryAfterSeconds * 1000).toISOString(),
+      serverTime,
+    };
+  }
+
+  let riskLevel: 'low' | 'elevated' | 'high' = 'low';
+  let requiresChallenge = false;
+  if (emergencyCount >= FORGOT_NET_5M_RISK) {
+    riskLevel = 'high';
+    requiresChallenge = true;
+  } else {
+    for (const k of net1hKeys) {
+      const slot = await readWindowCounter(k, now, executor);
+      if (slot.count >= FORGOT_NET_1H_RISK) {
+        riskLevel = 'elevated';
+        requiresChallenge = true;
+      }
+    }
+  }
+
+  if (params.recordTraffic) {
+    const primaryNet5m = `rl:forgot:net5m:${hashRateLimitIdentifier('forgot_net', netIp)}`;
+    const primaryNet1h = `rl:forgot:net1h:${hashRateLimitIdentifier('forgot_net', netIp)}`;
+    await incrementWindowCounter(primaryNet5m, 5 * 60 * 1000, now, executor);
+    await incrementWindowCounter(primaryNet1h, 60 * 60 * 1000, now, executor);
+  }
+
+  return { allowed: true, riskLevel, requiresChallenge, serverTime };
 }
 
 export async function admitPasswordResetSend(params: {
   normalizedEmail: string;
   rawIp: string;
   installationId?: string;
+  proofVerified?: boolean;
   txExecutor?: { execute: typeof db.execute };
 }): Promise<RecoveryAdmissionResult> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
   const executor = params.txExecutor ?? db;
-  const netIp = normalizeIpForRateLimit(params.rawIp);
 
-  // 1. Account rolling windows (1/60s, 3/15m, 5/60m, 10/24h) across current & previous HMAC keys
-  for (const win of FORGOT_ACCOUNT_WINDOWS) {
-    const keys = getScopedHmacKeys(`rl:forgot:acct:${win.suffix}:`, 'forgot_acct', params.normalizedEmail);
-    const blocked = await checkScopedWindowsLimit({
-      prefixes: keys,
-      max: win.max,
-      now,
-      code: win.code,
-      cooldownCategory: 'account',
-      executor,
-      messageForRetry: (sec) =>
-        win.suffix === '60s'
-          ? `Please wait ${sec}s before requesting another verification code.`
-          : `Too many password reset requests for this account (${win.label}). Please try again in ${sec}s.`,
-    });
-    if (blocked) {
-      return { ...blocked, riskLevel: 'low', requiresChallenge: false };
-    }
-  }
-
-  // 2. Installation rolling windows (5/15m, 20/24h) when installationId is provided
-  if (params.installationId) {
-    for (const win of FORGOT_INSTALL_WINDOWS) {
-      const keys = getScopedHmacKeys(`rl:forgot:inst:${win.suffix}:`, 'forgot_inst', params.installationId);
-      const blocked = await checkScopedWindowsLimit({
-        prefixes: keys,
-        max: win.max,
-        now,
-        code: win.code,
-        cooldownCategory: 'installation',
-        executor,
-        messageForRetry: (sec) =>
-          `Too many password reset requests from this device (${win.label}). Please try again in ${sec}s.`,
-      });
-      if (blocked) {
-        return { ...blocked, riskLevel: 'elevated', requiresChallenge: false };
-      }
-    }
-  }
-
-  // 3. CGNAT-safe network risk check + emergency ceiling (30/5m, 100/1h risk elevation; 300/5m emergency cap)
-  const net5mKeys = getScopedHmacKeys('rl:forgot:net5m:', 'forgot_net', netIp);
-  const net1hKeys = getScopedHmacKeys('rl:forgot:net1h:', 'forgot_net', netIp);
-  const emergencyBlocked = await checkScopedWindowsLimit({
-    prefixes: net5mKeys,
-    max: FORGOT_NET_EMERGENCY_MAX,
-    now,
-    code: 'NETWORK_EMERGENCY_RATE_LIMITED',
-    cooldownCategory: 'network',
+  // 1. Re-evaluate network risk & emergency ceiling inside authoritative transaction
+  const netRisk = await evaluateRecoveryNetworkRisk({
+    rawIp: params.rawIp,
+    recordTraffic: false,
     executor,
-    messageForRetry: (sec) =>
-      `Too many password reset requests from your network. Please try again in ${sec}s.`,
   });
-  if (emergencyBlocked) {
-    return { ...emergencyBlocked, riskLevel: 'high', requiresChallenge: true };
+  if (!netRisk.allowed) {
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+      cooldownCategory: 'network',
+      retryAfterSeconds: netRisk.retryAfterSeconds,
+      retryAt: netRisk.retryAt,
+      serverTime,
+      message: `Too many password reset requests from your network. Please try again in ${netRisk.retryAfterSeconds}s.`,
+      riskLevel: 'high',
+      requiresChallenge: true,
+    };
+  }
+  if (netRisk.requiresChallenge && !params.proofVerified) {
+    return {
+      allowed: false,
+      code: 'CHALLENGE_REQUIRED',
+      serverTime,
+      riskLevel: netRisk.riskLevel,
+      requiresChallenge: true,
+    };
   }
 
-  let riskLevel: 'low' | 'elevated' | 'high' = 'low';
-  let requiresChallenge = false;
-  for (const k of net5mKeys) {
-    const slot = await readWindowCounter(k, now, executor);
-    if (slot.count >= FORGOT_NET_5M_RISK) {
-      riskLevel = 'high';
-      requiresChallenge = Boolean(params.installationId);
-    }
-  }
-  if (!requiresChallenge) {
-    for (const k of net1hKeys) {
-      const slot = await readWindowCounter(k, now, executor);
-      if (slot.count >= FORGOT_NET_1H_RISK) {
-        riskLevel = 'elevated';
-        requiresChallenge = Boolean(params.installationId);
+  // 2. Account rolling windows (1/60s, 3/15m, 5/60m, 10/24h) with HMAC rotation continuity
+  const acctTags = getScopedHmacKeys('', 'forgot_acct', params.normalizedEmail);
+  const acctEvents = await readRollingEventTimestamps('rl:forgot:event:acct', acctTags, ROLLING_24H_MS, now, 32, executor);
+  const acctEval = evaluateRollingWindows(acctEvents, FORGOT_ACCOUNT_WINDOWS, now);
+
+  // Also respect any pre-existing fixed-window account block during transition
+  let legacyAcctBlockedUntil = 0;
+  for (const suffix of ['60s', '15m', '60m', '24h'] as const) {
+    const legacyKeys = getScopedHmacKeys(`rl:forgot:acct:${suffix}:`, 'forgot_acct', params.normalizedEmail);
+    const maxForSuffix = suffix === '60s' ? 1 : suffix === '15m' ? 3 : suffix === '60m' ? 5 : 10;
+    for (const lk of legacyKeys) {
+      const slot = await readWindowCounter(lk, now, executor);
+      if (slot.count >= maxForSuffix && slot.expiresAt > legacyAcctBlockedUntil) {
+        legacyAcctBlockedUntil = slot.expiresAt;
       }
     }
   }
 
-  // 4. All checks passed -> atomically increment account, installation, and network counters
-  for (const win of FORGOT_ACCOUNT_WINDOWS) {
-    const primaryAcctKey = `rl:forgot:acct:${win.suffix}:${hashRateLimitIdentifier('forgot_acct', params.normalizedEmail)}`;
-    await incrementWindowCounter(primaryAcctKey, win.windowMs, now, executor);
-  }
+  // 3. Installation rolling windows (5/15m, 20/24h) with HMAC rotation continuity
+  let instEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
+  let instTags: string[] = [];
   if (params.installationId) {
-    for (const win of FORGOT_INSTALL_WINDOWS) {
-      const primaryInstKey = `rl:forgot:inst:${win.suffix}:${hashRateLimitIdentifier('forgot_inst', params.installationId)}`;
-      await incrementWindowCounter(primaryInstKey, win.windowMs, now, executor);
-    }
+    instTags = getScopedHmacKeys('', 'forgot_inst', params.installationId);
+    const instEvents = await readRollingEventTimestamps('rl:forgot:event:inst', instTags, ROLLING_24H_MS, now, 48, executor);
+    instEval = evaluateRollingWindows(instEvents, FORGOT_INSTALL_WINDOWS, now);
   }
-  const primaryNet5m = `rl:forgot:net5m:${hashRateLimitIdentifier('forgot_net', netIp)}`;
-  const primaryNet1h = `rl:forgot:net1h:${hashRateLimitIdentifier('forgot_net', netIp)}`;
-  await incrementWindowCounter(primaryNet5m, 5 * 60 * 1000, now, executor);
-  await incrementWindowCounter(primaryNet1h, 60 * 60 * 1000, now, executor);
+
+  const acctBlockedUntil = Math.max(acctEval.retryAtMs, legacyAcctBlockedUntil);
+  const instBlockedUntil = instEval.retryAtMs;
+  const maxBlockedUntil = Math.max(acctBlockedUntil, instBlockedUntil);
+
+  if (maxBlockedUntil > now) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((maxBlockedUntil - now) / 1000));
+    const retryAt = new Date(maxBlockedUntil).toISOString();
+    if (acctBlockedUntil >= instBlockedUntil) {
+      const code = acctEval.code || 'ACCOUNT_RECOVERY_RATE_LIMITED';
+      return {
+        allowed: false,
+        statusCode: 429,
+        code,
+        cooldownCategory: 'account',
+        retryAfterSeconds,
+        retryAt,
+        serverTime,
+        message:
+          code === 'RESEND_COOLDOWN_ACTIVE'
+            ? `Please wait ${retryAfterSeconds}s before requesting another verification code.`
+            : `Too many password reset requests for this account (${acctEval.label || 'account limit'}). Please try again in ${retryAfterSeconds}s.`,
+        riskLevel: netRisk.riskLevel,
+        requiresChallenge: false,
+      };
+    }
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: instEval.code || 'INSTALLATION_RECOVERY_RATE_LIMITED',
+      cooldownCategory: 'installation',
+      retryAfterSeconds,
+      retryAt,
+      serverTime,
+      message: `Too many password reset requests from this device (${instEval.label || 'device limit'}). Please try again in ${retryAfterSeconds}s.`,
+      riskLevel: 'elevated',
+      requiresChallenge: false,
+    };
+  }
+
+  // 4. All checks passed -> atomically commit one account event and one installation event under canonical current tag
+  await insertRollingEvent('rl:forgot:event:acct', acctTags[0]!, ROLLING_24H_MS, now, executor);
+  if (params.installationId && instTags[0]) {
+    await insertRollingEvent('rl:forgot:event:inst', instTags[0], ROLLING_24H_MS, now, executor);
+  }
 
   return {
     allowed: true,
     serverTime,
-    riskLevel,
-    requiresChallenge,
+    riskLevel: netRisk.riskLevel,
+    requiresChallenge: netRisk.requiresChallenge,
   };
 }
 
-export async function checkResetOtpVerifyAdmission(normalizedEmail: string): Promise<{
+export async function checkResetOtpVerifyAdmission(
+  normalizedEmail: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<{
   allowed: boolean;
   statusCode?: 429;
   code?: string;
-  cooldownCategory?: CooldownCategory;
+  cooldownCategory?: RecoveryCooldownCategory;
   retryAfterSeconds?: number;
   retryAt?: string;
   serverTime: string;
@@ -2332,23 +2526,35 @@ export async function checkResetOtpVerifyAdmission(normalizedEmail: string): Pro
 }> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
-  const keys30m = getScopedHmacKeys('rl:forgot:otp_fail:30m:', 'forgot_otp_fail', normalizedEmail);
-  const keys24h = getScopedHmacKeys('rl:forgot:otp_fail:24h:', 'forgot_otp_fail', normalizedEmail);
+  const tags = getScopedHmacKeys('', 'forgot_otp_fail', normalizedEmail);
+  const blockKeys = getScopedHmacKeys('rl:forgot:otp_block:', 'forgot_otp_fail', normalizedEmail);
+  const legacyKeys30m = getScopedHmacKeys('rl:forgot:otp_fail:30m:', 'forgot_otp_fail', normalizedEmail);
+  const legacyKeys24h = getScopedHmacKeys('rl:forgot:otp_fail:24h:', 'forgot_otp_fail', normalizedEmail);
 
-  const blockedUntil = Math.max(
-    await readInstallationBlock(keys30m, now),
-    await readInstallationBlock(keys24h, now),
+  const blockedUntil30m = Math.max(
+    await readInstallationBlock(blockKeys, now, executor),
+    await readInstallationBlock(legacyKeys30m, now, executor),
+    await readInstallationBlock(legacyKeys24h, now, executor),
   );
-  if (blockedUntil > now) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((blockedUntil - now) / 1000));
-    const isDaily = retryAfterSeconds > 1800;
+
+  const failEvents = await readRollingEventTimestamps('rl:forgot:event:otp_fail', tags, ROLLING_24H_MS, now, 48, executor);
+  const dailyEval = evaluateRollingWindows(
+    failEvents,
+    [{ windowMs: ROLLING_24H_MS, max: 20, code: 'OTP_VERIFY_DAILY_LIMITED', label: 'daily OTP verification limit' }],
+    now,
+  );
+
+  const effectiveBlockedUntil = Math.max(blockedUntil30m, dailyEval.retryAtMs);
+  if (effectiveBlockedUntil > now) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((effectiveBlockedUntil - now) / 1000));
+    const isDaily = dailyEval.retryAtMs > blockedUntil30m;
     return {
       allowed: false,
       statusCode: 429,
       code: isDaily ? 'OTP_VERIFY_DAILY_LIMITED' : 'OTP_VERIFY_COOLDOWN_ACTIVE',
       cooldownCategory: 'account',
       retryAfterSeconds,
-      retryAt: new Date(blockedUntil).toISOString(),
+      retryAt: new Date(effectiveBlockedUntil).toISOString(),
       serverTime,
       message: `Too many incorrect verification code attempts. Please try again in ${retryAfterSeconds}s.`,
     };
@@ -2361,20 +2567,145 @@ export async function recordResetOtpFailure(
   executor: { execute: typeof db.execute } = db,
 ): Promise<{ blockedUntil: number; retryAfterSeconds: number; code?: string }> {
   const now = getSecurityNowMs();
-  const key30m = `rl:forgot:otp_fail:30m:${hashRateLimitIdentifier('forgot_otp_fail', normalizedEmail)}`;
-  const key24h = `rl:forgot:otp_fail:24h:${hashRateLimitIdentifier('forgot_otp_fail', normalizedEmail)}`;
+  const tags = getScopedHmacKeys('', 'forgot_otp_fail', normalizedEmail);
+  const primaryTag = tags[0]!;
+  await insertRollingEvent('rl:forgot:event:otp_fail', primaryTag, ROLLING_24H_MS, now, executor);
 
-  const res30m = await recordInstallationFailure(key30m, 30 * 60 * 1000, 9, 30 * 60, now, executor);
-  const res24h = await recordInstallationFailure(key24h, 24 * 60 * 60 * 1000, 20, 24 * 60 * 60, now, executor);
+  const failEvents = await readRollingEventTimestamps('rl:forgot:event:otp_fail', tags, ROLLING_24H_MS, now, 48, executor);
+  const count30m = failEvents.filter((ts) => ts > now - 30 * 60 * 1000).length;
+  const dailyEval = evaluateRollingWindows(
+    failEvents,
+    [{ windowMs: ROLLING_24H_MS, max: 20, code: 'OTP_VERIFY_DAILY_LIMITED', label: 'daily OTP verification limit' }],
+    now,
+  );
 
-  const blockedUntil = Math.max(res30m.blockedUntil, res24h.blockedUntil);
-  if (blockedUntil > now) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((blockedUntil - now) / 1000));
+  let blockedUntil30m = 0;
+  if (count30m >= 9) {
+    const blockKey = `rl:forgot:otp_block:${primaryTag}`;
+    const nextBlock = now + 30 * 60 * 1000;
+    if (hasUsableDb()) {
+      const res = await executor.execute<{ blocked_until: string | number }>(sql`
+        INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at", "blocked_until", "record_type")
+        VALUES (${blockKey}, ${count30m}, ${now}::bigint, ${nextBlock}::bigint, ${nextBlock}::bigint, 'counter')
+        ON CONFLICT ("key") DO UPDATE
+        SET
+          "count" = ${count30m},
+          "blocked_until" = GREATEST(parent_rate_limits.blocked_until, ${nextBlock}::bigint),
+          "expires_at" = GREATEST(parent_rate_limits.expires_at, ${nextBlock}::bigint)
+        RETURNING "blocked_until";
+      `);
+      const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+      blockedUntil30m = Number(row?.blocked_until || nextBlock);
+    } else {
+      const existing = memWindowStore.get(blockKey);
+      blockedUntil30m = Math.max(existing?.blockedUntil ?? 0, nextBlock);
+      memWindowStore.set(blockKey, { count: count30m, windowStartedAt: now, expiresAt: blockedUntil30m, blockedUntil: blockedUntil30m });
+    }
+  }
+
+  const effectiveBlockedUntil = Math.max(blockedUntil30m, dailyEval.retryAtMs);
+  if (effectiveBlockedUntil > now) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((effectiveBlockedUntil - now) / 1000));
     return {
-      blockedUntil,
+      blockedUntil: effectiveBlockedUntil,
       retryAfterSeconds,
-      code: res24h.blockedUntil > now ? 'OTP_VERIFY_DAILY_LIMITED' : 'OTP_VERIFY_COOLDOWN_ACTIVE',
+      code: dailyEval.retryAtMs > blockedUntil30m ? 'OTP_VERIFY_DAILY_LIMITED' : 'OTP_VERIFY_COOLDOWN_ACTIVE',
     };
   }
   return { blockedUntil: 0, retryAfterSeconds: 0 };
+}
+
+export async function checkAndConsumeResetGrantQuota(
+  grantId: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; retryAt?: string; serverTime: string }> {
+  const now = getSecurityNowMs();
+  const serverTime = new Date(now).toISOString();
+  const key = `rl:forgot:grant_quota:${grantId}`;
+  const counter = await incrementWindowCounter(key, 5 * 60 * 1000, now, executor);
+  if (counter.count > 5) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((counter.expiresAt - now) / 1000));
+    return {
+      allowed: false,
+      retryAfterSeconds,
+      retryAt: new Date(counter.expiresAt).toISOString(),
+      serverTime,
+    };
+  }
+  return { allowed: true, serverTime };
+}
+
+const memInFlightResetTokens = new Map<string, string>();
+
+export async function reserveResetGrantInFlight(
+  grantId: string,
+  reservationToken: string,
+  ttlMs = 30_000,
+  executor: { execute: typeof db.execute } = db,
+): Promise<boolean> {
+  const now = getSecurityNowMs();
+  const key = `rl:forgot:reset_inflight:${grantId}`;
+  const expiresAt = now + ttlMs;
+  if (hasUsableDb()) {
+    const res = await executor.execute<{ binding_fingerprint: string | null }>(sql`
+      INSERT INTO parent_rate_limits (
+        "key", "count", "window_started_at", "expires_at", "blocked_until", "record_type", "binding_fingerprint"
+      )
+      VALUES (${key}, 1, ${now}::bigint, ${expiresAt}::bigint, 0::bigint, 'counter', ${reservationToken})
+      ON CONFLICT ("key") DO UPDATE
+      SET
+        "window_started_at" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${now}::bigint ELSE parent_rate_limits.window_started_at END,
+        "expires_at" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${expiresAt}::bigint ELSE parent_rate_limits.expires_at END,
+        "binding_fingerprint" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${reservationToken} ELSE parent_rate_limits.binding_fingerprint END
+      RETURNING "binding_fingerprint";
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return row?.binding_fingerprint === reservationToken;
+  }
+  const existing = memWindowStore.get(key);
+  if (existing && existing.expiresAt > now) {
+    return false;
+  }
+  memWindowStore.set(key, { count: 1, windowStartedAt: now, expiresAt, blockedUntil: 0 });
+  memInFlightResetTokens.set(key, reservationToken);
+  return true;
+}
+
+export async function validateResetGrantInFlight(
+  grantId: string,
+  reservationToken: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<boolean> {
+  const now = getSecurityNowMs();
+  const key = `rl:forgot:reset_inflight:${grantId}`;
+  if (hasUsableDb()) {
+    const res = await executor.execute<{ binding_fingerprint: string | null }>(sql`
+      SELECT "binding_fingerprint" FROM parent_rate_limits
+      WHERE "key" = ${key} AND "expires_at" > ${now}::bigint
+      LIMIT 1;
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return row?.binding_fingerprint === reservationToken;
+  }
+  const existing = memWindowStore.get(key);
+  return Boolean(existing && existing.expiresAt > now && memInFlightResetTokens.get(key) === reservationToken);
+}
+
+export async function releaseResetGrantInFlight(
+  grantId: string,
+  reservationToken: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<void> {
+  const key = `rl:forgot:reset_inflight:${grantId}`;
+  if (hasUsableDb()) {
+    await executor.execute(sql`
+      DELETE FROM parent_rate_limits
+      WHERE "key" = ${key} AND "binding_fingerprint" = ${reservationToken};
+    `).catch(() => {});
+    return;
+  }
+  if (memInFlightResetTokens.get(key) === reservationToken) {
+    memInFlightResetTokens.delete(key);
+    memWindowStore.delete(key);
+  }
 }

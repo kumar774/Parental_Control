@@ -1,5 +1,15 @@
 # Development History
 
+## 2026-12-04 — Final Targeted Correction: Complete Parent Forgot Password Security
+
+- **Timing Decoupling, Pre-Admission ECDSA & Rolling Windows (`auth.routes.ts`, `login-security.service.ts`, `parent-rate-limiter.ts`)**:
+  - Decoupled `POST /forgot-password` HTTP 200 timing from SMTP latency/rejection/timeout/capacity via `dispatchPasswordResetBounded()` with `smtpSlot.release()` attached to `sendPromise.finally(...)`; `evaluateRecoveryNetworkRisk` and `verifyInstallationEcdsaProof` now run BEFORE OTP admission (zero quota burn on `403`, enforced even without `installationId`).
+  - Replaced fixed-window recovery buckets with deduplicated rolling 24h events (`rl:forgot:event:acct:*`, `rl:forgot:event:inst:*`, `rl:forgot:event:otp_fail:*`) under deterministic sorted advisory locks (`acquireRecoveryAdmissionLocksInTx`) and documented 5-level lock hierarchy.
+- **Grant-Only Reset, Legacy Key Retirement & CGNAT (`auth.routes.ts`, `crypto-vault.ts`, `parent-rate-limiter.ts`)**:
+  - Removed raw `otpCode`/`token` fallback on `POST /reset-password` and retired plain SHA-256 + `ENCRYPTION_MASTER_KEY`/`JWT_ACCESS_SECRET` HMAC fallback for `password_reset` in `isVerificationOtpMatch`.
+  - Implemented 2-stage user-first authorization with `rl:forgot:reset_inflight:<grantId>` reservation and `5/5m` per-grant quota (`checkAndConsumeResetGrantQuota`), plus CGNAT-safe `ip_only`/`acct_preferred` rate limiters (`ipEmergencyMax = 300`).
+- **Parent App & Verification**: Integrated `InstallationCredentialManager` recovery challenge + 1-retry, grant-only `resetPassword`, `RecoveryHttpException`, and `recoveryRequestSeq` stale-response cancellation (`FastifyRestClient.kt`, `AuthViewModel.kt`, `ParentalApplication.kt`, `LocalAuthAndSettingsRepository.kt`). Verified via `npm test` (`198/198` + `22/22`), real-PG PG 16 (`54/54` across `parent-auth-e2e-mailpit.test.ts`, `parent-auth-real-pg.test.ts`, `real-auth-maintenance.test.ts`), `Parent_app`, `Child_app`, and `Admin_panel`.
+
 ## 2026-12-03 — Complete Parent Forgot Password Security Hardening (`0028_add_password_reset_grant_type.sql`)
 
 - **Schema & Storage Reuse**: Added minimal migration `0028_add_password_reset_grant_type.sql` extending `parent_verification_tokens_type_check` to allow `'password_reset_grant'`, and updated `parental-control.ts`, `migrate.ts`, `ci.yml`, and `migration-runner.test.ts` (29 migrations total) with zero new tables or columns.

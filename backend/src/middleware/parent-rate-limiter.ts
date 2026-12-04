@@ -107,8 +107,16 @@ export function createParentRateLimiter(options: {
   cooldownSeconds?: number;
   prefix?: string;
   keyMode?: 'ip_and_acct' | 'acct_preferred' | 'ip_only';
+  ipEmergencyMax?: number;
 }) {
-  const { windowSeconds, maxRequests, cooldownSeconds = windowSeconds, prefix = 'rl:parent', keyMode = 'ip_and_acct' } = options;
+  const {
+    windowSeconds,
+    maxRequests,
+    cooldownSeconds = windowSeconds,
+    prefix = 'rl:parent',
+    keyMode = 'ip_and_acct',
+    ipEmergencyMax,
+  } = options;
 
   return async function parentRateLimitHook(request: FastifyRequest, reply: FastifyReply) {
     const ip = request.ip || '127.0.0.1';
@@ -131,10 +139,18 @@ export function createParentRateLimiter(options: {
             ...(email ? [`${prefix}:acct:${hashRateLimitIdentifier('email', email, currentKey)}`] : []),
           ];
 
+    const emergencyKeys: string[] =
+      useAcctOnly && ipEmergencyMax && ipEmergencyMax > 0
+        ? [`${prefix}:net_emg:${hashRateLimitIdentifier('ip', ip, currentKey)}`]
+        : [];
+
     const prevKey = getPreviousRateLimitHmacKey();
     if (prevKey && !prevKey.equals(currentKey)) {
       if (useAcctOnly) {
         rawKeys.push(`${prefix}:acct:${hashRateLimitIdentifier('email', email, prevKey)}`);
+        if (ipEmergencyMax && ipEmergencyMax > 0) {
+          emergencyKeys.push(`${prefix}:net_emg:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
+        }
       } else if (keyMode === 'ip_only') {
         rawKeys.push(`${prefix}:ip:${hashRateLimitIdentifier('ip', ip, prevKey)}`);
       } else {
@@ -146,14 +162,21 @@ export function createParentRateLimiter(options: {
     }
 
     const keys = Array.from(new Set(rawKeys));
+    const emgKeys = Array.from(new Set(emergencyKeys));
 
     let handledByDb = false;
     let maxDbCount = 0;
 
+    const checkList = [
+      ...keys.map((k) => ({ key: k, limit: maxRequests })),
+      ...emgKeys.map((k) => ({ key: k, limit: ipEmergencyMax! })),
+    ];
+
     // 1. Durable PostgreSQL Atomic Upsert (Multi-Instance Production)
     try {
       if (db && typeof (db as any).execute === 'function') {
-        for (const key of keys) {
+        for (const item of checkList) {
+          const { key, limit: itemLimit } = item;
           const result = await db.execute<{ count: number; expires_at: string | number }>(sql`
             INSERT INTO parent_rate_limits ("key", "count", "window_started_at", "expires_at")
             VALUES (${key}, 1, ${now}, ${expiresAt})
@@ -161,7 +184,7 @@ export function createParentRateLimiter(options: {
             SET 
               "count" = CASE 
                 WHEN parent_rate_limits.expires_at <= ${now} THEN 1 
-                WHEN parent_rate_limits.count >= ${maxRequests} THEN ${maxRequests + 1}
+                WHEN parent_rate_limits.count >= ${itemLimit} THEN ${itemLimit + 1}
                 ELSE parent_rate_limits.count + 1 
               END,
               "window_started_at" = CASE 
@@ -170,7 +193,7 @@ export function createParentRateLimiter(options: {
               END,
               "expires_at" = CASE 
                 WHEN parent_rate_limits.expires_at <= ${now} THEN ${expiresAt} 
-                WHEN parent_rate_limits.count = ${maxRequests} THEN ${cooldownExpiresAt}
+                WHEN parent_rate_limits.count = ${itemLimit} THEN ${cooldownExpiresAt}
                 ELSE parent_rate_limits.expires_at 
               END
             RETURNING "count", "expires_at";
@@ -179,27 +202,27 @@ export function createParentRateLimiter(options: {
           const row = (result as any).rows ? (result as any).rows[0] : (result as any)[0];
           if (row) {
             const currentCount = Number(row.count);
-            if (currentCount > maxDbCount) {
+            if (currentCount > maxDbCount && itemLimit === maxRequests) {
               maxDbCount = currentCount;
             }
             const keyExpiresAt = Number(row.expires_at);
-            if (currentCount > maxRequests) {
+            if (currentCount > itemLimit) {
               const retryAfter = Math.max(1, Math.ceil((keyExpiresAt - now) / 1000));
               reply.header('Retry-After', String(retryAfter));
-              reply.header('X-RateLimit-Limit', String(maxRequests));
+              reply.header('X-RateLimit-Limit', String(itemLimit));
               reply.header('X-RateLimit-Remaining', '0');
               return reply.status(429).send({
                 statusCode: 429,
                 error: 'Too Many Requests',
-                code: 'RATE_LIMIT_EXCEEDED',
+                code: key.includes(':net_emg:') ? 'NETWORK_EMERGENCY_RATE_LIMITED' : 'RATE_LIMIT_EXCEEDED',
                 cooldownCategory: key.includes(':acct:') ? 'account' : 'network',
-                limit: maxRequests,
-                used: maxRequests,
+                limit: itemLimit,
+                used: itemLimit,
                 remaining: 0,
                 retryAfterSeconds: retryAfter,
                 retryAt: new Date(now + retryAfter * 1000).toISOString(),
                 serverTime: new Date(now).toISOString(),
-                message: `Too many requests. Limit is ${maxRequests} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
+                message: `Too many requests. Limit is ${itemLimit} per ${windowSeconds}s. Please try again in ${retryAfter}s.`,
               });
             }
           }
@@ -353,7 +376,8 @@ export const parentVerifyResetOtpRateLimiter = createParentRateLimiter({
   maxRequests: 15,
   cooldownSeconds: 300,
   prefix: 'rl:parent:verify-reset-otp',
-  keyMode: 'ip_and_acct',
+  keyMode: 'acct_preferred',
+  ipEmergencyMax: Number(process.env.VERIFY_OTP_NET_EMERGENCY_MAX || 300),
 });
 
 export const parentVerifyEmailRateLimiter = createParentRateLimiter({
@@ -373,11 +397,11 @@ export const parentResendVerificationRateLimiter = createParentRateLimiter({
 });
 
 export const parentResetPasswordRateLimiter = createParentRateLimiter({
-  windowSeconds: 300, // 5 minutes
-  maxRequests: 5,
-  cooldownSeconds: 300, // 5 minutes lockout
+  windowSeconds: 300, // 5 minutes CGNAT-safe emergency network ceiling (grant quota 5/5m enforced per internal grantId)
+  maxRequests: Number(process.env.RESET_PASSWORD_NET_EMERGENCY_MAX || 300),
+  cooldownSeconds: 60,
   prefix: 'rl:parent:reset-password',
-  keyMode: 'ip_and_acct',
+  keyMode: 'ip_only',
 });
 
 export const FORBIDDEN_TEST_DATABASES = new Set([

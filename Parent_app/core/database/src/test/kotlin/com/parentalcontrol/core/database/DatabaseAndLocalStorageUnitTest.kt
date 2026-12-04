@@ -258,8 +258,11 @@ class DatabaseAndLocalStorageUnitTest {
 
     @Test
     fun testAuthRepositoryResetPasswordAndVerifyEmail() = runBlocking {
-        val resetResult = authRepo.resetPassword("parent@test.com", "123456", "NewSecurePassword2026!")
-        assertTrue("resetPassword must succeed: ${resetResult.exceptionOrNull()?.message}", resetResult.isSuccess)
+        val rawOtpReject = authRepo.resetPassword("parent@test.com", "123456", "NewSecurePassword2026!")
+        assertFalse("Raw 6-digit OTP must be rejected by grant-only resetPassword", rawOtpReject.isSuccess)
+
+        val resetResult = authRepo.resetPassword("parent@test.com", "a".repeat(64), "NewSecurePassword2026!")
+        assertTrue("resetPassword must succeed with 64-hex resetToken: ${resetResult.exceptionOrNull()?.message}", resetResult.isSuccess)
         assertTrue(resetResult.getOrThrow().contains("password has been reset"))
 
         val verifyResult = authRepo.verifyEmailOtp("parent@test.com", "123456")
