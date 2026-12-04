@@ -6,6 +6,7 @@ import { db } from '../../../src/db';
 import { parentUsers, parentRefreshTokens, parentVerificationTokens } from '../../../src/db/schema/parental-control';
 import { eq, sql } from 'drizzle-orm';
 import { resetParentRateLimitsForTest } from '../../../src/middleware/parent-rate-limiter';
+import crypto from 'crypto';
 import http from 'http';
 
 interface MailpitMessage {
@@ -137,6 +138,43 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     await app.close();
   });
 
+  const e2eKeyPair = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  let e2eInstCounter = 0;
+
+  async function postWithProof(
+    url: '/api/v1/auth/register' | '/api/v1/auth/resend-verification',
+    operation: 'registration' | 'email_verification',
+    payload: Record<string, unknown>,
+    installationId = `e2e-inst-${Date.now()}-${++e2eInstCounter}`,
+  ) {
+    const chRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/challenge',
+      payload: { installationId, publicKeyPem: e2eKeyPair.publicKey, operation },
+    });
+    assert.strictEqual(chRes.statusCode, 200);
+    const { challenge } = chRes.json() as { challenge: string };
+    const challengeSignature = crypto
+      .createSign('SHA256')
+      .update(`${operation}|${installationId}|${challenge}`)
+      .sign(e2eKeyPair.privateKey, 'base64');
+    return app.inject({
+      method: 'POST',
+      url,
+      payload: {
+        ...payload,
+        installationId,
+        installationPublicKeyPem: e2eKeyPair.publicKey,
+        challenge,
+        challengeSignature,
+      },
+    });
+  }
+
   beforeEach(async () => {
     await resetParentRateLimitsForTest();
   });
@@ -181,14 +219,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
   it('2. New parent registration succeeds and dispatches Email Verification OTP to Mailpit', async () => {
     await clearMailpitMessages().catch(() => {});
 
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: testEmail,
-        password: initialPassword,
-        fullName: 'E2E Testing Guardian',
-      },
+    const res = await postWithProof('/api/v1/auth/register', 'registration', {
+      email: testEmail,
+      password: initialPassword,
+      fullName: 'E2E Testing Guardian',
     });
 
     assert.strictEqual(res.statusCode, 201);
@@ -491,14 +525,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('11. Email OTP brute-force protection (max 3 attempts -> HTTP 429 lockout)', async () => {
     const bruteEmail = `brute-otp-${Date.now()}@example.test`;
-    const regRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: bruteEmail,
-        password: initialPassword,
-        fullName: 'Brute Force Tester',
-      },
+    const regRes = await postWithProof('/api/v1/auth/register', 'registration', {
+      email: bruteEmail,
+      password: initialPassword,
+      fullName: 'Brute Force Tester',
     });
     assert.strictEqual(regRes.statusCode, 201);
 
@@ -525,14 +555,10 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('12. Concurrent OTP guessing protection prevents attempt bypass via atomic database counter', async () => {
     const concurEmail = `concur-otp-${Date.now()}@example.test`;
-    await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: concurEmail,
-        password: initialPassword,
-        fullName: 'Concurrency Tester',
-      },
+    await postWithProof('/api/v1/auth/register', 'registration', {
+      email: concurEmail,
+      password: initialPassword,
+      fullName: 'Concurrency Tester',
     });
 
     // Execute 10 simultaneous incorrect OTP verification requests
@@ -559,15 +585,12 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('13. Resend email verification invalidates previous OTP, dispatches fresh OTP, and rate limits excess requests', async () => {
     const resendEmail = `resend-test-${Date.now()}@example.test`;
-    await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: resendEmail,
-        password: initialPassword,
-        fullName: 'Resend Tester',
-      },
-    });
+    const resendInstallId = `e2e-resend-${Date.now()}`;
+    await postWithProof('/api/v1/auth/register', 'registration', {
+      email: resendEmail,
+      password: initialPassword,
+      fullName: 'Resend Tester',
+    }, resendInstallId);
 
     const initialEmail = await getEmailWithOtp(resendEmail, ['verification code', 'Verify Your Email']);
     const firstOtp = initialEmail.otp;
@@ -580,11 +603,9 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
       setLoginSecurityClockForTest(() => clockBase + 61_000);
 
       // Request fresh verification code via resend-verification
-      const resendRes = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/resend-verification',
-        payload: { email: resendEmail },
-      });
+      const resendRes = await postWithProof('/api/v1/auth/resend-verification', 'email_verification', {
+        email: resendEmail,
+      }, resendInstallId);
       assert.strictEqual(resendRes.statusCode, 200);
       assert.strictEqual(resendRes.json().code, 'EMAIL_VERIFICATION_REQUEST_ACCEPTED');
 
@@ -612,11 +633,9 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
       // Resend on already-verified email returns enumeration-safe 200 without leaking state
       setLoginSecurityClockForTest(() => clockBase + 122_000);
-      const verifiedResend = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/resend-verification',
-        payload: { email: resendEmail },
-      });
+      const verifiedResend = await postWithProof('/api/v1/auth/resend-verification', 'email_verification', {
+        email: resendEmail,
+      }, resendInstallId);
       assert.strictEqual(verifiedResend.statusCode, 200);
       assert.strictEqual(verifiedResend.json().code, 'EMAIL_VERIFICATION_REQUEST_ACCEPTED');
     } finally {
@@ -626,15 +645,12 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
 
   it('14. Expired verification OTP rejection and recovery via resend', async () => {
     const expiredEmail = `expired-otp-${Date.now()}@example.test`;
-    await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: expiredEmail,
-        password: initialPassword,
-        fullName: 'Expiry Tester',
-      },
-    });
+    const expInstallId = `e2e-exp-${Date.now()}`;
+    await postWithProof('/api/v1/auth/register', 'registration', {
+      email: expiredEmail,
+      password: initialPassword,
+      fullName: 'Expiry Tester',
+    }, expInstallId);
 
     const emailData = await getEmailWithOtp(expiredEmail, ['verification code', 'Verify Your Email']);
     const otp = emailData.otp;
@@ -660,11 +676,9 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     const clockBase = Date.now();
     try {
       setLoginSecurityClockForTest(() => clockBase + 61_000);
-      const resendRes = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/resend-verification',
-        payload: { email: expiredEmail },
-      });
+      const resendRes = await postWithProof('/api/v1/auth/resend-verification', 'email_verification', {
+        email: expiredEmail,
+      }, expInstallId);
       assert.strictEqual(resendRes.statusCode, 200);
     } finally {
       setLoginSecurityClockForTest(null);

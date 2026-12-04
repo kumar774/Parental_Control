@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-04 — Final Targeted Corrections: Parent Registration & Email Verification Security
+
+- **Mandatory Registration & Resend Installation Proof (`auth.routes.ts`, `login-security.service.ts`, `FastifyRestClient.kt`)**: Enforced `requireVerifiedInstallationProof()` on `POST /register` (`'registration'`) and `POST /resend-verification` (`'email_verification'`), required `installationId` + `proofVerified: true` in `admitRegistrationRequest()` and `installationId` in `admitEmailVerificationSend()`, and unified Android challenge-retry via `executePostWithChallenge()`.
+- **Email OTP Privacy & Google Shared Quotas (`auth.routes.ts`)**: Removed pre-authorization `403 ACCOUNT_SUSPENDED` and `alreadyVerified` false-success branches in `POST /verify-email`, and added `createGoogleParentAccountWithQuota()` so `POST /google` and `POST /google/complete-profile` new-account creation share the `rl:register:event:inst_created` (`3/24h`, `5/7d`) budget without restricting existing-account Google Login or premature `completionToken` consumption.
+- **Verification**: `npm test` (`198/198` + `22/22`), real-PG PG 16 (`parent-auth-real-pg.test.ts` `43/43` including Tests 40–42, `parent-auth-e2e-mailpit.test.ts` `14/14`, `admin-dashboard.test.ts` `30/30`, `admin-smtp-settings.test.ts`, `real-auth-maintenance.test.ts` `4/4`), `Parent_app` `testDebugUnitTest assembleDebug`, `Child_app` `testDebugUnitTest`, and `Admin_panel` `npm run build`.
+
 ## 2026-12-04 — Complete Parent Registration and Email Verification Security Hardening
 
 - **Email Verification Source-of-Truth & Auth Policy (`email-status.ts`, `parent-auth.guard.ts`, `auth.routes.ts`)**: Enforced `users.email_verified === true` as the sole verification truth in `isParentEmailVerified()`, exposed `emailVerified` on `GET /me`, preserved Skip Email Verification without setting `email_verified = true`, and retired legacy plain SHA-256 and application-secret HMAC fallbacks in `isVerificationOtpMatch()` across all OTP purposes.

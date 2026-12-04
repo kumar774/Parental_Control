@@ -272,6 +272,24 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
     });
 
     const testParentEmail = `parent-smtp-e2e-${Date.now()}@example.test`;
+    const smtpKp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const smtpInstallId = `inst-smtp-${Date.now()}`;
+    const smtpRegChallenge = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/challenge',
+      payload: { installationId: smtpInstallId, publicKeyPem: smtpKp.publicKey, operation: 'registration' },
+    });
+    assert.equal(smtpRegChallenge.statusCode, 200);
+    const { challenge: smtpChallenge } = smtpRegChallenge.json() as { challenge: string };
+    const smtpSig = crypto
+      .createSign('SHA256')
+      .update(`registration|${smtpInstallId}|${smtpChallenge}`)
+      .sign(smtpKp.privateKey, 'base64');
+
     await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/register',
@@ -279,6 +297,10 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
         email: testParentEmail,
         fullName: 'SMTP Test Parent',
         password: 'ValidEnterprisePass2026!',
+        installationId: smtpInstallId,
+        installationPublicKeyPem: smtpKp.publicKey,
+        challenge: smtpChallenge,
+        challengeSignature: smtpSig,
       },
     });
 

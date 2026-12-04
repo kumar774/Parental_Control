@@ -30,8 +30,66 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
   const validPassword = 'ValidEnterprisePass2026!';
   const updatedPassword = 'ComplexSecurityP@ss2026#';
 
+  let rawInject!: Awaited<typeof app>['inject'];
+  const suiteKeyPair = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  let autoProofCounter = 0;
+
   before(async () => {
-    readyApp = await app;
+    const built = await app;
+    rawInject = built.inject.bind(built);
+    const wrappedInject = (async (opts: any) => {
+      const payload = opts?.payload;
+      if (
+        opts?.method === 'POST' &&
+        (opts?.url === '/api/v1/auth/register' || opts?.url === '/api/v1/auth/resend-verification') &&
+        payload &&
+        typeof payload === 'object' &&
+        !('__noAutoProof' in payload) &&
+        !('installationId' in payload)
+      ) {
+        const operation = opts.url === '/api/v1/auth/register' ? 'registration' : 'email_verification';
+        const installationId = `auto-inst-${Date.now()}-${++autoProofCounter}`;
+        const chRes = await rawInject({
+          method: 'POST',
+          url: '/api/v1/auth/challenge',
+          remoteAddress: opts.remoteAddress,
+          payload: { installationId, publicKeyPem: suiteKeyPair.publicKey, operation },
+        });
+        if (chRes.statusCode === 200) {
+          const { challenge } = chRes.json() as { challenge: string };
+          const challengeSignature = crypto
+            .createSign('SHA256')
+            .update(`${operation}|${installationId}|${challenge}`)
+            .sign(suiteKeyPair.privateKey, 'base64');
+          return rawInject({
+            ...opts,
+            payload: {
+              ...payload,
+              installationId,
+              installationPublicKeyPem: suiteKeyPair.publicKey,
+              challenge,
+              challengeSignature,
+            },
+          });
+        }
+      }
+      if (payload && typeof payload === 'object' && '__noAutoProof' in payload) {
+        const { __noAutoProof: _, ...cleanPayload } = payload;
+        return rawInject({ ...opts, payload: cleanPayload });
+      }
+      return rawInject(opts);
+    }) as typeof built.inject;
+    readyApp = new Proxy(built, {
+      get(target, prop, receiver) {
+        if (prop === 'inject') return wrappedInject;
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
   });
 
   beforeEach(async () => {
@@ -3337,7 +3395,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       });
       assert.equal(loginOk.statusCode, 200);
 
-      // Suspended account cannot verify email
+      // Suspended account cannot verify email and does NOT disclose suspension
       await db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.email, cumEmail));
       cumNow += 1801_000;
       const suspVerify = await readyApp!.inject({
@@ -3346,7 +3404,14 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         remoteAddress: '198.51.106.51',
         payload: { email: cumEmail, otpCode: latestOtp || '123456' },
       });
-      assert.equal(suspVerify.statusCode, 403);
+      assert.equal(suspVerify.statusCode, 400);
+      assert.equal(suspVerify.json().code, 'INVALID_OTP');
+      const [stillSusp] = await db
+        .select({ status: parentUsers.status, emailVerified: parentUsers.emailVerified })
+        .from(parentUsers)
+        .where(eq(parentUsers.email, cumEmail));
+      assert.equal(stillSusp?.status, 'suspended');
+      assert.equal(stillSusp?.emailVerified, false);
     } finally {
       setLoginSecurityClockForTest(null);
       setEmailConfiguredOverrideForTest(null);
@@ -3443,6 +3508,668 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     } finally {
       setLifecycleCapacityForTest(null);
       setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('40. Task 1: Mandatory ECDSA installation proof for Registration, rolling 24h/7d quotas & concurrency', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+    const { parentRateLimits, parentUsers, parentVerificationTokens } = await import(
+      '../../../src/db/schema/parental-control'
+    );
+
+    const ts = Date.now();
+    let smtpDispatchCount = 0;
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail() {
+        smtpDispatchCount++;
+        return { delivered: true };
+      },
+    });
+
+    const kp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const instId = `task1-inst-${ts}`;
+
+    const signOp = async (op: 'login' | 'recovery' | 'registration' | 'email_verification', id = instId) => {
+      const chRes = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: { installationId: id, publicKeyPem: kp.publicKey, operation: op },
+      });
+      assert.equal(chRes.statusCode, 200);
+      const { challenge } = chRes.json() as { challenge: string };
+      const sig = crypto.createSign('SHA256').update(`${op}|${id}|${challenge}`).sign(kp.privateKey, 'base64');
+      return { challenge, sig };
+    };
+
+    try {
+      // A. Low-risk request with NO installation fields -> 403 CHALLENGE_REQUIRED, 0 users, 0 OTPs, 0 SMTP
+      const noProofEmail = `t1-noproof-${ts}@example.test`;
+      const rA = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.1',
+        payload: { email: noProofEmail, fullName: 'No Proof', password: validPassword },
+      });
+      assert.equal(rA.statusCode, 403);
+      assert.equal(rA.json().code, 'CHALLENGE_REQUIRED');
+
+      // B. Claimed installationId without proof -> 403 CHALLENGE_REQUIRED
+      const rB = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.2',
+        payload: { email: noProofEmail, fullName: 'Claimed', password: validPassword, installationId: instId },
+      });
+      assert.equal(rB.statusCode, 403);
+      assert.equal(rB.json().code, 'CHALLENGE_REQUIRED');
+
+      // C. Missing signature -> 403 CHALLENGE_REQUIRED
+      const rC = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.3',
+        payload: {
+          email: noProofEmail,
+          fullName: 'Missing Sig',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+        },
+      });
+      assert.equal(rC.statusCode, 403);
+      assert.equal(rC.json().code, 'CHALLENGE_REQUIRED');
+
+      // D. Invalid signature -> 403 INVALID_INSTALLATION_PROOF
+      const chD = await signOp('registration');
+      const rD = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.4',
+        payload: {
+          email: noProofEmail,
+          fullName: 'Bad Sig',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: chD.challenge,
+          challengeSignature: 'aW52YWxpZHNpZw==',
+        },
+      });
+      assert.equal(rD.statusCode, 403);
+      assert.equal(rD.json().code, 'INVALID_INSTALLATION_PROOF');
+
+      // F. Wrong challenge operation (login) -> 403 INVALID_INSTALLATION_PROOF
+      const chLogin = await signOp('login');
+      const rF = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.5',
+        payload: {
+          email: noProofEmail,
+          fullName: 'Wrong Op',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: chLogin.challenge,
+          challengeSignature: chLogin.sig,
+        },
+      });
+      assert.equal(rF.statusCode, 403);
+      assert.equal(rF.json().code, 'INVALID_INSTALLATION_PROOF');
+
+      assert.equal((await db.select().from(parentUsers).where(eq(parentUsers.email, noProofEmail))).length, 0);
+      assert.equal((await db.select().from(parentVerificationTokens).where(eq(parentVerificationTokens.email, noProofEmail))).length, 0);
+      assert.equal(smtpDispatchCount, 0);
+
+      // E & G. Valid registration succeeds (201), and replaying the same challenge is rejected (403)
+      const chValid = await signOp('registration');
+      const rG = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.6',
+        payload: {
+          email: noProofEmail,
+          fullName: 'Valid Reg',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: chValid.challenge,
+          challengeSignature: chValid.sig,
+        },
+      });
+      assert.equal(rG.statusCode, 201);
+      assert.equal(rG.json().user.emailVerified, false);
+
+      const rReplay = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.7',
+        payload: {
+          email: `t1-replay-${ts}@example.test`,
+          fullName: 'Replay Reg',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: chValid.challenge,
+          challengeSignature: chValid.sig,
+        },
+      });
+      assert.equal(rReplay.statusCode, 403);
+      assert.equal(rReplay.json().code, 'INVALID_INSTALLATION_PROOF');
+
+      // H & I. Daily (3/24h) and rolling 7-day (5/7d) quotas with controlled clock
+      let nowMs = Date.now();
+      setLoginSecurityClockForTest(() => nowMs);
+      const qInst = `task1-q7d-${ts}`;
+      for (let i = 0; i < 3; i++) {
+        const c = await signOp('registration', qInst);
+        const res = await rawInject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.110.${20 + i}`,
+          payload: {
+            email: `t1-q-d1-${i}-${ts}@example.test`,
+            fullName: `Q1 ${i}`,
+            password: validPassword,
+            installationId: qInst,
+            installationPublicKeyPem: kp.publicKey,
+            challenge: c.challenge,
+            challengeSignature: c.sig,
+          },
+        });
+        assert.equal(res.statusCode, 201);
+      }
+      const c4 = await signOp('registration', qInst);
+      const res4 = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.25',
+        payload: {
+          email: `t1-q-d1-4-${ts}@example.test`,
+          fullName: 'Q1 4',
+          password: validPassword,
+          installationId: qInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: c4.challenge,
+          challengeSignature: c4.sig,
+        },
+      });
+      assert.equal(res4.statusCode, 429);
+
+      // Advance +25h: daily resets, 2 more succeed (total 5 in 7d), 6th rejected by 7d limit
+      nowMs += 25 * 3600 * 1000;
+      for (let i = 0; i < 2; i++) {
+        const c = await signOp('registration', qInst);
+        const res = await rawInject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.110.${30 + i}`,
+          payload: {
+            email: `t1-q-d2-${i}-${ts}@example.test`,
+            fullName: `Q2 ${i}`,
+            password: validPassword,
+            installationId: qInst,
+            installationPublicKeyPem: kp.publicKey,
+            challenge: c.challenge,
+            challengeSignature: c.sig,
+          },
+        });
+        assert.equal(res.statusCode, 201);
+      }
+      const c6 = await signOp('registration', qInst);
+      const res6 = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.110.35',
+        payload: {
+          email: `t1-q-d2-6-${ts}@example.test`,
+          fullName: 'Q2 6',
+          password: validPassword,
+          installationId: qInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: c6.challenge,
+          challengeSignature: c6.sig,
+        },
+      });
+      assert.equal(res6.statusCode, 429);
+
+      // J. Concurrent account creation from one verified installation cannot exceed 3/24h
+      setLoginSecurityClockForTest(null);
+      const concInst = `task1-conc-${ts}`;
+      const proofs = await Promise.all(Array.from({ length: 8 }, () => signOp('registration', concInst)));
+      const concRes = await Promise.all(
+        proofs.map((p, i) =>
+          rawInject({
+            method: 'POST',
+            url: '/api/v1/auth/register',
+            remoteAddress: `198.51.110.${50 + i}`,
+            payload: {
+              email: `t1-conc-${i}-${ts}@example.test`,
+              fullName: `Conc ${i}`,
+              password: validPassword,
+              installationId: concInst,
+              installationPublicKeyPem: kp.publicKey,
+              challenge: p.challenge,
+              challengeSignature: p.sig,
+            },
+          }),
+        ),
+      );
+      assert.equal(concRes.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length, 0);
+      assert.ok(concRes.filter((r) => r.statusCode === 201).length <= 3);
+      assert.ok(concRes.filter((r) => r.statusCode === 429).length >= 5);
+    } finally {
+      setLoginSecurityClockForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('41. Task 2 & Task 3: Cryptographic Resend Verification proof & OTP suspension/already-verified privacy', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+    const { parentUsers, parentVerificationTokens } = await import('../../../src/db/schema/parental-control');
+
+    const ts = Date.now();
+    let latestOtp = '';
+    let smtpCount = 0;
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(_email, _sub, _body, code) {
+        smtpCount++;
+        latestOtp = code || '';
+        return { delivered: true };
+      },
+    });
+
+    const kp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const instId = `task2-inst-${ts}`;
+    const email = `t2-user-${ts}@example.test`;
+
+    const signOp = async (op: 'login' | 'recovery' | 'registration' | 'email_verification', id = instId) => {
+      const chRes = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: { installationId: id, publicKeyPem: kp.publicKey, operation: op },
+      });
+      assert.equal(chRes.statusCode, 200);
+      const { challenge } = chRes.json() as { challenge: string };
+      const sig = crypto.createSign('SHA256').update(`${op}|${id}|${challenge}`).sign(kp.privateKey, 'base64');
+      return { challenge, sig };
+    };
+
+    try {
+      const regProof = await signOp('registration');
+      const regRes = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.111.1',
+        payload: {
+          email,
+          fullName: 'Task 2 User',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: regProof.challenge,
+          challengeSignature: regProof.sig,
+        },
+      });
+      assert.equal(regRes.statusCode, 201);
+      const initialOtp = latestOtp;
+      const smtpAfterReg = smtpCount;
+
+      // Task 2 A/B/D: Missing proof, claimed installationId without proof, and wrong operation ('registration') -> 403 without sending
+      const rNoProof = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.111.2',
+        payload: { email },
+      });
+      assert.equal(rNoProof.statusCode, 403);
+      assert.equal(rNoProof.json().code, 'CHALLENGE_REQUIRED');
+
+      const rClaimed = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.111.3',
+        payload: { email, installationId: instId },
+      });
+      assert.equal(rClaimed.statusCode, 403);
+      assert.equal(rClaimed.json().code, 'CHALLENGE_REQUIRED');
+
+      const wrongOpProof = await signOp('registration');
+      const rWrongOp = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.111.4',
+        payload: {
+          email,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: wrongOpProof.challenge,
+          challengeSignature: wrongOpProof.sig,
+        },
+      });
+      assert.equal(rWrongOp.statusCode, 403);
+      assert.equal(rWrongOp.json().code, 'INVALID_INSTALLATION_PROOF');
+      assert.equal(smtpCount, smtpAfterReg, 'Rejected resend proofs must not dispatch SMTP');
+
+      // Task 2 E/F/G: Valid 'email_verification' proof succeeds, replay rejected, shares 5/15m inst quota with initial OTP
+      let nowMs = Date.now() + 61_000;
+      setLoginSecurityClockForTest(() => nowMs);
+      const validProof = await signOp('email_verification');
+      const rOk = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.111.5',
+        payload: {
+          email,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: validProof.challenge,
+          challengeSignature: validProof.sig,
+        },
+      });
+      assert.equal(rOk.statusCode, 200);
+      assert.equal(smtpCount, smtpAfterReg + 1);
+      const activeOtp = latestOtp;
+      assert.notEqual(activeOtp, initialOtp);
+
+      const rReplay = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.111.6',
+        payload: {
+          email,
+          installationId: instId,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: validProof.challenge,
+          challengeSignature: validProof.sig,
+        },
+      });
+      assert.equal(rReplay.statusCode, 403);
+      assert.equal(rReplay.json().code, 'INVALID_INSTALLATION_PROOF');
+
+      // Task 3: Wrong OTP on active, nonexistent, and suspended accounts -> identical 400 INVALID_OTP (no suspension disclosure)
+      const wrongActive = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.111.10',
+        payload: { email, otpCode: '000000' },
+      });
+      const wrongNonexistent = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.111.11',
+        payload: { email: `missing-${ts}@example.test`, otpCode: '000000' },
+      });
+      assert.equal(wrongActive.statusCode, 400);
+      assert.equal(wrongActive.json().code, 'INVALID_OTP');
+      assert.equal(wrongNonexistent.statusCode, 400);
+      assert.equal(wrongNonexistent.json().code, 'INVALID_OTP');
+
+      // Correct 2nd eligible OTP succeeds
+      const verifyOk = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.111.12',
+        payload: { email, otpCode: activeOtp },
+      });
+      assert.equal(verifyOk.statusCode, 200);
+      assert.equal(verifyOk.json().emailVerified, true);
+
+      // Task 3 F: Already-verified account with a remaining pending OTP + wrong code -> 400 INVALID_OTP (no false success)
+      const [uRow] = await db.select().from(parentUsers).where(eq(parentUsers.email, email));
+      const { hashVerificationOtp } = await import('../../../src/routes/parent/auth.routes');
+      await db.insert(parentVerificationTokens).values({
+        parentId: uRow!.id,
+        email,
+        tokenHash: hashVerificationOtp('654321', 'email_verification', email),
+        type: 'email_verification',
+        status: 'pending',
+        attempts: 0,
+        maxAttempts: 3,
+        isUsed: false,
+        expiresAt: new Date(nowMs + 600_000),
+      });
+      const wrongAlreadyVerified = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.111.13',
+        payload: { email, otpCode: '999999' },
+      });
+      assert.equal(wrongAlreadyVerified.statusCode, 400);
+      assert.equal(wrongAlreadyVerified.json().code, 'INVALID_OTP');
+
+      // Task 3 C/D: Suspended account with wrong or valid OTP -> 400 INVALID_OTP and stays suspended/unverified
+      const suspEmail = `t3-susp-${ts}@example.test`;
+      const regSuspProof = await signOp('registration', `task3-inst-${ts}`);
+      await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.111.14',
+        payload: {
+          email: suspEmail,
+          fullName: 'Susp User',
+          password: validPassword,
+          installationId: `task3-inst-${ts}`,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: regSuspProof.challenge,
+          challengeSignature: regSuspProof.sig,
+        },
+      });
+      const suspOtp = latestOtp;
+      await db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.email, suspEmail));
+      const suspValidTry = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.111.15',
+        payload: { email: suspEmail, otpCode: suspOtp },
+      });
+      assert.equal(suspValidTry.statusCode, 400);
+      assert.equal(suspValidTry.json().code, 'INVALID_OTP');
+      const [suspAfter] = await db.select().from(parentUsers).where(eq(parentUsers.email, suspEmail));
+      assert.equal(suspAfter?.status, 'suspended');
+      assert.equal(suspAfter?.emailVerified, false);
+    } finally {
+      setLoginSecurityClockForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('42. Task 4: Shared successful-account creation quotas across ordinary & Google Registration while preserving Google Login', async () => {
+    const { setGoogleTokenVerifierForTest } = await import('../../../src/services/google-auth.service');
+    const { systemAppSettings } = await import('../../../src/db/schema/parental-control');
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+
+    const ts = Date.now();
+    const clientId = 'test-google-client.apps.googleusercontent.com';
+    const [origSettings] = await db.select().from(systemAppSettings).limit(1);
+    await db
+      .update(systemAppSettings)
+      .set({ googleAuthEnabled: true, googleClientId: clientId, registrationEnabled: true });
+
+    const kp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const mixedInst = `task4-mixed-${ts}`;
+
+    const signReg = async (id = mixedInst) => {
+      const chRes = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: { installationId: id, publicKeyPem: kp.publicKey, operation: 'registration' },
+      });
+      assert.equal(chRes.statusCode, 200);
+      const { challenge } = chRes.json() as { challenge: string };
+      const sig = crypto.createSign('SHA256').update(`registration|${id}|${challenge}`).sign(kp.privateKey, 'base64');
+      return { challenge, sig };
+    };
+
+    setGoogleTokenVerifierForTest(async (idToken: string) => ({
+      sub: `sub-${idToken}`,
+      email: `${idToken}@example.test`,
+      email_verified: true,
+      name: `Google ${idToken}`,
+      aud: clientId,
+      iss: 'https://accounts.google.com',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    }));
+
+    try {
+      // 1. Direct new Google account without verified installation proof -> 403 CHALLENGE_REQUIRED
+      const g1Tag = `g-direct-${ts}`;
+      const gNoProof = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google',
+        remoteAddress: '198.51.112.1',
+        payload: { idToken: g1Tag, fullName: 'Google Direct', password: validPassword },
+      });
+      assert.equal(gNoProof.statusCode, 403);
+      assert.equal(gNoProof.json().code, 'CHALLENGE_REQUIRED');
+
+      // 2. Account 1 on mixedInst: ordinary registration (201)
+      const ordProof = await signReg();
+      const ordRes = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.112.2',
+        payload: {
+          email: `ord-mix-${ts}@example.test`,
+          fullName: 'Ord Mix',
+          password: validPassword,
+          installationId: mixedInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: ordProof.challenge,
+          challengeSignature: ordProof.sig,
+        },
+      });
+      assert.equal(ordRes.statusCode, 201);
+
+      // 3. Account 2 on mixedInst: direct Google new-account creation with valid proof (200)
+      const gDirectProof = await signReg();
+      const gDirectOk = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google',
+        remoteAddress: '198.51.112.3',
+        payload: {
+          idToken: g1Tag,
+          fullName: 'Google Direct',
+          password: validPassword,
+          installationId: mixedInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: gDirectProof.challenge,
+          challengeSignature: gDirectProof.sig,
+        },
+      });
+      assert.equal(gDirectOk.statusCode, 200);
+      assert.ok(gDirectOk.json().accessToken);
+
+      // 4. Account 3 on mixedInst: Google profile-completion flow
+      const g2Tag = `g-comp-${ts}`;
+      const gPrompt = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google',
+        remoteAddress: '198.51.112.4',
+        payload: { idToken: g2Tag },
+      });
+      assert.equal(gPrompt.statusCode, 200);
+      assert.equal(gPrompt.json().requiresProfileCompletion, true);
+      const completionToken = gPrompt.json().completionToken as string;
+
+      // Without installation proof -> 403 CHALLENGE_REQUIRED, completionToken MUST NOT be consumed!
+      const compNoProof = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google/complete-profile',
+        remoteAddress: '198.51.112.5',
+        payload: { completionToken, fullName: 'Google Comp', password: validPassword },
+      });
+      assert.equal(compNoProof.statusCode, 403);
+      assert.equal(compNoProof.json().code, 'CHALLENGE_REQUIRED');
+
+      // Retry with valid proof using SAME completionToken succeeds (200)
+      const compProof = await signReg();
+      const compOk = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google/complete-profile',
+        remoteAddress: '198.51.112.6',
+        payload: {
+          completionToken,
+          fullName: 'Google Comp',
+          password: validPassword,
+          installationId: mixedInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: compProof.challenge,
+          challengeSignature: compProof.sig,
+        },
+      });
+      assert.equal(compOk.statusCode, 200);
+      assert.ok(compOk.json().accessToken);
+
+      // Replay consumed completionToken -> 409 COMPLETION_TOKEN_REPLAYED (note: account exists now so check replay)
+      const compReplay = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google/complete-profile',
+        remoteAddress: '198.51.112.7',
+        payload: { completionToken, fullName: 'Google Comp', password: validPassword },
+      });
+      assert.equal(compReplay.statusCode, 409);
+      assert.equal(compReplay.json().code, 'COMPLETION_TOKEN_REPLAYED');
+
+      // 5. mixedInst now has 3 accounts in 24h -> 4th new account (Google OR ordinary) MUST return 429!
+      const g4Proof = await signReg();
+      const g4Blocked = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google',
+        remoteAddress: '198.51.112.8',
+        payload: {
+          idToken: `g-4th-${ts}`,
+          fullName: 'Google 4th',
+          password: validPassword,
+          installationId: mixedInst,
+          installationPublicKeyPem: kp.publicKey,
+          challenge: g4Proof.challenge,
+          challengeSignature: g4Proof.sig,
+        },
+      });
+      assert.equal(g4Blocked.statusCode, 429);
+
+      // 6. Existing Google account Login MUST still succeed even when mixedInst quota is exhausted!
+      const existingLogin = await rawInject({
+        method: 'POST',
+        url: '/api/v1/auth/google',
+        remoteAddress: '198.51.112.9',
+        payload: { idToken: g1Tag },
+      });
+      assert.equal(existingLogin.statusCode, 200);
+      assert.ok(existingLogin.json().accessToken);
+    } finally {
+      setGoogleTokenVerifierForTest(null);
+      setLoginSecurityClockForTest(null);
+      if (origSettings) {
+        await db
+          .update(systemAppSettings)
+          .set({
+            googleAuthEnabled: origSettings.googleAuthEnabled,
+            googleClientId: origSettings.googleClientId,
+            registrationEnabled: origSettings.registrationEnabled,
+          });
+      }
     }
   });
 });

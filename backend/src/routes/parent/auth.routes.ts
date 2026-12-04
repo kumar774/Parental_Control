@@ -371,7 +371,7 @@ const loginSchema = z.object({
 const challengeSchema = z.object({
   installationId: z.string().min(8).max(128),
   publicKeyPem: z.string().min(32).max(2048),
-  operation: z.enum(['login', 'recovery', 'registration']).default('login'),
+  operation: z.enum(['login', 'recovery', 'registration', 'email_verification']).default('login'),
 });
 
 import {
@@ -384,12 +384,20 @@ const googleAuthSchema = z.object({
   idToken: z.string().min(1, 'Google idToken is required'),
   password: z.string().optional(),
   fullName: z.string().optional(),
+  installationId: z.string().min(8).max(128).optional(),
+  installationPublicKeyPem: z.string().min(32).max(4096).optional(),
+  challenge: z.string().min(1).max(1024).optional(),
+  challengeSignature: z.string().min(1).max(1024).optional(),
 });
 
 const googleCompleteProfileSchema = z.object({
   completionToken: z.string().min(10, 'completionToken is required'),
   fullName: z.string().min(1, 'Full name is required').max(100),
   password: z.string().min(8, 'Password is required'),
+  installationId: z.string().min(8).max(128).optional(),
+  installationPublicKeyPem: z.string().min(32).max(4096).optional(),
+  challenge: z.string().min(1).max(1024).optional(),
+  challengeSignature: z.string().min(1).max(1024).optional(),
 });
 
 export { GoogleTokenClaims };
@@ -441,6 +449,9 @@ const resetPasswordSchema = z.object({
 const resendVerificationSchema = z.object({
   email: z.string().email().max(254),
   installationId: z.string().min(8).max(128).optional(),
+  installationPublicKeyPem: z.string().min(32).max(4096).optional(),
+  challenge: z.string().min(1).max(1024).optional(),
+  challengeSignature: z.string().min(1).max(1024).optional(),
 });
 
 const verifyEmailSchema = z.object({
@@ -448,6 +459,425 @@ const verifyEmailSchema = z.object({
   token: z.string().regex(/^[0-9]{6}$/, 'Please enter a valid 6-digit verification code').optional(),
   otpCode: z.string().regex(/^[0-9]{6}$/, 'Please enter a valid 6-digit verification code').optional(),
 });
+
+async function requireVerifiedInstallationProof(params: {
+  reply: any;
+  body: {
+    installationId?: string;
+    installationPublicKeyPem?: string;
+    challenge?: string;
+    challengeSignature?: string;
+  };
+  operation: 'registration' | 'email_verification';
+  rawIp: string;
+  serverTime: string;
+  challengeMessage: string;
+  invalidProofMessage: string;
+}): Promise<string | null> {
+  const { reply, body, operation, rawIp, serverTime, challengeMessage, invalidProofMessage } = params;
+  if (!body.installationId || !body.installationPublicKeyPem || !body.challenge || !body.challengeSignature) {
+    const challenge =
+      body.installationId && body.installationPublicKeyPem
+        ? await issueInstallationChallenge({
+            installationId: body.installationId,
+            publicKeyPem: body.installationPublicKeyPem,
+            operation,
+          })
+        : null;
+    reply.status(403).send({
+      statusCode: 403,
+      error: 'Forbidden',
+      code: 'CHALLENGE_REQUIRED',
+      ...(challenge ? { challenge: challenge.challenge, expiresAt: challenge.expiresAt } : {}),
+      serverTime,
+      message: challengeMessage,
+    });
+    return null;
+  }
+
+  let proofOk = false;
+  try {
+    proofOk = await verifyInstallationEcdsaProof({
+      challenge: body.challenge,
+      signatureBase64: body.challengeSignature,
+      publicKeyPem: body.installationPublicKeyPem,
+      installationId: body.installationId,
+      operation,
+      rawIp,
+    });
+  } catch (err) {
+    if (err instanceof InstallationCapacityExceededError) {
+      reply.header('Retry-After', String(err.retryAfterSeconds));
+      reply.status(503).send({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'INSTALLATION_BINDING_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
+        retryAfterSeconds: err.retryAfterSeconds,
+        serverTime,
+        message: 'Authentication service is temporarily busy. Please try again shortly.',
+      });
+      return null;
+    }
+    throw err;
+  }
+
+  if (!proofOk) {
+    reply.status(403).send({
+      statusCode: 403,
+      error: 'Forbidden',
+      code: 'INVALID_INSTALLATION_PROOF',
+      serverTime,
+      message: invalidProofMessage,
+    });
+    return null;
+  }
+
+  return body.installationId;
+}
+
+async function createGoogleParentAccountWithQuota(params: {
+  reply: any;
+  request: any;
+  normalizedEmail: string;
+  googleId: string;
+  derivedFullName: string;
+  password: string;
+  proofBody: {
+    installationId?: string;
+    installationPublicKeyPem?: string;
+    challenge?: string;
+    challengeSignature?: string;
+  };
+  deviceInfoLabel: string;
+  completionReplay?: { tokenKey: string; expiresAtMs: number };
+}) {
+  const {
+    reply,
+    request,
+    normalizedEmail,
+    googleId,
+    derivedFullName,
+    password,
+    proofBody,
+    deviceInfoLabel,
+    completionReplay,
+  } = params;
+
+  const regSlot = acquireRegistrationProcessingSlot();
+  if (!regSlot) {
+    reply.header('Retry-After', '5');
+    return reply.status(503).send({
+      statusCode: 503,
+      error: 'Service Unavailable',
+      code: 'REGISTRATION_CAPACITY_EXCEEDED',
+      cooldownCategory: 'capacity',
+      retryAfterSeconds: 5,
+      message: 'Registration service is temporarily busy. Please try again shortly.',
+    });
+  }
+
+  const rawIp = request.ip || '127.0.0.1';
+  const reservationToken = crypto.randomBytes(16).toString('hex');
+  let hasReservation = false;
+
+  try {
+    const netRisk = await evaluateRegistrationNetworkRisk({ rawIp, recordTraffic: true });
+    if (!netRisk.allowed) {
+      const retryAfter = netRisk.retryAfterSeconds ?? 60;
+      reply.header('Retry-After', String(retryAfter));
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+        cooldownCategory: 'network',
+        retryAfterSeconds: retryAfter,
+        retryAt: netRisk.retryAt,
+        serverTime: netRisk.serverTime,
+        message: `Too many registration requests from your network. Please try again in ${retryAfter}s.`,
+      });
+    }
+
+    const verifiedInstallationId = await requireVerifiedInstallationProof({
+      reply,
+      body: proofBody,
+      operation: 'registration',
+      rawIp,
+      serverTime: netRisk.serverTime,
+      challengeMessage: 'Device verification is required for registration.',
+      invalidProofMessage: 'Device installation verification failed. Please retry registration.',
+    });
+    if (!verifiedInstallationId) {
+      return;
+    }
+
+    const stage1 = await db.transaction(async (tx) => {
+      await acquireRecoveryAdmissionLocksInTx(tx, {
+        normalizedEmail,
+        installationId: verifiedInstallationId,
+      });
+
+      const [existing] = await tx
+        .select({ id: parentUsers.id })
+        .from(parentUsers)
+        .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+        .limit(1);
+
+      if (existing) {
+        return { kind: 'conflict' as const };
+      }
+
+      const admission = await admitRegistrationRequest({
+        normalizedEmail,
+        rawIp,
+        installationId: verifiedInstallationId,
+        proofVerified: true,
+        txExecutor: tx,
+      });
+      if (!admission.allowed) {
+        if (admission.code === 'CHALLENGE_REQUIRED') {
+          return { kind: 'challenge_required' as const, serverTime: admission.serverTime };
+        }
+        return { kind: 'rate_limited' as const, admission };
+      }
+
+      const reserved = await reserveRegistrationInFlight(normalizedEmail, reservationToken, 30_000, tx);
+      if (!reserved) {
+        return { kind: 'in_flight' as const };
+      }
+
+      return { kind: 'reserved' as const };
+    });
+
+    if (stage1.kind === 'conflict') {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'REGISTRATION_UNAVAILABLE',
+        message: 'Unable to create an account with this email. Please sign in again.',
+      });
+    }
+    if (stage1.kind === 'challenge_required') {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'CHALLENGE_REQUIRED',
+        serverTime: stage1.serverTime,
+        message: 'Device verification is required for registration.',
+      });
+    }
+    if (stage1.kind === 'rate_limited') {
+      const { admission } = stage1;
+      const retryAfter = admission.retryAfterSeconds ?? 60;
+      reply.header('Retry-After', String(retryAfter));
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        code: admission.code,
+        cooldownCategory: admission.cooldownCategory,
+        retryAfterSeconds: retryAfter,
+        retryAt: admission.retryAt,
+        serverTime: admission.serverTime,
+        message: admission.message,
+      });
+    }
+    if (stage1.kind === 'in_flight') {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'REGISTRATION_IN_PROGRESS',
+        message: 'A registration request for this email is already in progress. Please wait a moment.',
+      });
+    }
+
+    hasReservation = true;
+
+    let passwordHash: string;
+    try {
+      passwordHash = await hashPasswordBounded(password);
+    } catch (err) {
+      if (err instanceof PasswordVerificationOverloadError) {
+        reply.header('Retry-After', '5');
+        return reply.status(503).send({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'PASSWORD_HASH_OVERLOAD',
+          cooldownCategory: 'capacity',
+          retryAfterSeconds: 5,
+          message: 'Authentication service is temporarily busy. Please try again shortly.',
+        });
+      }
+      throw err;
+    }
+
+    const stage3 = await db.transaction(async (tx) => {
+      await acquireRecoveryAdmissionLocksInTx(tx, {
+        normalizedEmail,
+        installationId: verifiedInstallationId,
+      });
+
+      if (completionReplay) {
+        const [consumed] = await tx
+          .insert(parentRateLimits)
+          .values({
+            key: completionReplay.tokenKey,
+            count: 1,
+            windowStartedAt: Date.now(),
+            expiresAt: completionReplay.expiresAtMs,
+          })
+          .onConflictDoNothing()
+          .returning();
+
+        if (!consumed) {
+          return { kind: 'completion_replayed' as const };
+        }
+      }
+
+      const stillReserved = await validateRegistrationInFlight(normalizedEmail, reservationToken, tx);
+      if (!stillReserved) {
+        return { kind: 'in_flight_expired' as const };
+      }
+
+      const currentSettings = await getAppSettingsStrict();
+      if (!currentSettings.registrationEnabled) {
+        return { kind: 'disabled' as const };
+      }
+      if (!currentSettings.googleAuthEnabled || !validGoogleClientId(currentSettings.googleClientId)) {
+        return { kind: 'google_disabled' as const };
+      }
+
+      const [existing] = await tx
+        .select({ id: parentUsers.id })
+        .from(parentUsers)
+        .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+        .for('update')
+        .limit(1);
+
+      if (existing) {
+        return { kind: 'conflict' as const };
+      }
+
+      const createdQuota = await checkRegistrationCreatedQuota(verifiedInstallationId, tx);
+      if (!createdQuota.allowed) {
+        return { kind: 'created_quota' as const, createdQuota };
+      }
+
+      const [newUser] = await tx
+        .insert(parentUsers)
+        .values({
+          email: normalizedEmail,
+          fullName: derivedFullName,
+          googleId: googleId || undefined,
+          authProvider: 'google',
+          emailVerified: true,
+          status: 'active',
+          passwordHash,
+        })
+        .returning();
+
+      if (!newUser) {
+        throw new Error('Failed to create Google parent account');
+      }
+
+      await recordSuccessfulRegistrationAccount(verifiedInstallationId, tx);
+
+      const sessionFamilyId = crypto.randomUUID();
+      const token = signParentAccessToken(newUser, true, sessionFamilyId);
+      const rawRefreshToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+      const resolvedFullName = newUser.fullName || newUser.email.split('@')[0] || 'Parent';
+
+      await tx.insert(parentRefreshTokens).values({
+        parentId: newUser.id,
+        tokenHash,
+        sessionFamilyId,
+        deviceInfo: deviceInfoLabel,
+        ipAddress: request.ip,
+        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      });
+
+      return {
+        kind: 'ok' as const,
+        payload: {
+          user: {
+            id: newUser.id,
+            email: newUser.email,
+            fullName: resolvedFullName,
+            familyCardNo: newUser.bindingCode || 'FAM-DEFAULT',
+            isGuest: false,
+            status: newUser.status,
+          },
+          accessToken: token,
+          refreshToken: rawRefreshToken,
+          expiresIn: 900,
+        },
+      };
+    });
+
+    if (stage3.kind === 'completion_replayed') {
+      return reply.status(409).send({
+        statusCode: 409,
+        code: 'COMPLETION_TOKEN_REPLAYED',
+        error: 'Conflict',
+        message: 'Completion token has already been consumed. Please sign in with Google again.',
+      });
+    }
+    if (stage3.kind === 'in_flight_expired') {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'REGISTRATION_IN_PROGRESS',
+        message: 'Registration authorization expired. Please try again.',
+      });
+    }
+    if (stage3.kind === 'disabled') {
+      return reply.status(403).send({ code: 'REGISTRATION_DISABLED', message: 'Registration is currently closed' });
+    }
+    if (stage3.kind === 'google_disabled') {
+      return reply.status(403).send({ message: 'Google Sign-In is disabled' });
+    }
+    if (stage3.kind === 'conflict') {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'REGISTRATION_UNAVAILABLE',
+        message: 'Unable to create an account with this email. Please sign in again.',
+      });
+    }
+    if (stage3.kind === 'created_quota') {
+      const retryAfter = stage3.createdQuota.retryAfterSeconds ?? 3600;
+      reply.header('Retry-After', String(retryAfter));
+      return reply.status(429).send({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        code: stage3.createdQuota.code || 'INSTALLATION_ACCOUNT_CREATION_DAILY_LIMITED',
+        cooldownCategory: 'installation',
+        retryAfterSeconds: retryAfter,
+        retryAt: stage3.createdQuota.retryAt,
+        message: `Too many new accounts created from this device. Please try again in ${retryAfter}s.`,
+      });
+    }
+
+    return reply.status(200).send(stage3.payload);
+  } catch (err: any) {
+    const pgCode = err?.code || err?.cause?.code;
+    const pgConstraint = String(err?.constraint || err?.cause?.constraint || '').toLowerCase();
+    if (pgCode === '23505' && (pgConstraint.includes('email') || !pgConstraint.includes('binding'))) {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'REGISTRATION_UNAVAILABLE',
+        message: 'Unable to create an account with this email. Please sign in again.',
+      });
+    }
+    throw err;
+  } finally {
+    if (hasReservation) {
+      await releaseRegistrationInFlight(normalizedEmail, reservationToken);
+    }
+    regSlot.release();
+  }
+}
 
 export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   /**
@@ -498,25 +928,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     let smtpSlot: ReturnType<typeof acquireSmtpDispatchSlot> = null;
     let smtpOwnershipTransferred = false;
 
-    const buildRegChallengeResponse = async (serverTime: string) => {
-      const challenge =
-        parsed.data.installationId && parsed.data.installationPublicKeyPem
-          ? await issueInstallationChallenge({
-              installationId: parsed.data.installationId,
-              publicKeyPem: parsed.data.installationPublicKeyPem,
-              operation: 'registration',
-            })
-          : null;
-      return reply.status(403).send({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'CHALLENGE_REQUIRED',
-        ...(challenge ? { challenge: challenge.challenge, expiresAt: challenge.expiresAt } : {}),
-        serverTime,
-        message: 'Additional device verification is required due to elevated network activity.',
-      });
-    };
-
     try {
       // Stage 0a: Network risk evaluation (never consumes account/creation quota)
       const netRisk = await evaluateRegistrationNetworkRisk({ rawIp, recordTraffic: true });
@@ -535,38 +946,18 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         });
       }
 
-      // Stage 0b: Verify ECDSA proof when required by risk or when installation proof fields are supplied
-      let verifiedInstallationId: string | undefined;
-      const hasAnyProofField = Boolean(
-        parsed.data.challenge || parsed.data.challengeSignature || parsed.data.installationPublicKeyPem,
-      );
-      if (netRisk.requiresChallenge || (parsed.data.installationId && hasAnyProofField)) {
-        if (
-          !parsed.data.installationId ||
-          !parsed.data.installationPublicKeyPem ||
-          !parsed.data.challenge ||
-          !parsed.data.challengeSignature
-        ) {
-          return buildRegChallengeResponse(netRisk.serverTime);
-        }
-        const proofOk = await verifyInstallationEcdsaProof({
-          challenge: parsed.data.challenge,
-          signatureBase64: parsed.data.challengeSignature,
-          publicKeyPem: parsed.data.installationPublicKeyPem,
-          installationId: parsed.data.installationId,
-          operation: 'registration',
-          rawIp,
-        });
-        if (!proofOk) {
-          return reply.status(403).send({
-            statusCode: 403,
-            error: 'Forbidden',
-            code: 'INVALID_INSTALLATION_PROOF',
-            serverTime: netRisk.serverTime,
-            message: 'Device installation verification failed. Please retry registration.',
-          });
-        }
-        verifiedInstallationId = parsed.data.installationId;
+      // Stage 0b: Mandatory verified installation identity via ECDSA registration proof
+      const verifiedInstallationId = await requireVerifiedInstallationProof({
+        reply,
+        body: parsed.data,
+        operation: 'registration',
+        rawIp,
+        serverTime: netRisk.serverTime,
+        challengeMessage: 'Device verification is required for registration.',
+        invalidProofMessage: 'Device installation verification failed. Please retry registration.',
+      });
+      if (!verifiedInstallationId) {
+        return;
       }
 
       // Stage 1: Preliminary atomic admission & in-flight reservation (no Argon2 inside DB locks)
@@ -590,7 +981,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           normalizedEmail,
           rawIp,
           installationId: verifiedInstallationId,
-          proofVerified: Boolean(verifiedInstallationId),
+          proofVerified: true,
           txExecutor: tx,
         });
         if (!admission.allowed) {
@@ -618,7 +1009,13 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         });
       }
       if (stage1.kind === 'challenge_required') {
-        return buildRegChallengeResponse(stage1.serverTime);
+        return reply.status(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'CHALLENGE_REQUIRED',
+          serverTime: stage1.serverTime,
+          message: 'Device verification is required for registration.',
+        });
       }
       if (stage1.kind === 'rate_limited') {
         const { admission } = stage1;
@@ -697,11 +1094,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           return { kind: 'conflict' as const };
         }
 
-        if (verifiedInstallationId) {
-          const createdQuota = await checkRegistrationCreatedQuota(verifiedInstallationId, tx);
-          if (!createdQuota.allowed) {
-            return { kind: 'created_quota' as const, createdQuota };
-          }
+        const createdQuota = await checkRegistrationCreatedQuota(verifiedInstallationId, tx);
+        if (!createdQuota.allowed) {
+          return { kind: 'created_quota' as const, createdQuota };
         }
 
         const [newUser] = await tx
@@ -719,9 +1114,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           throw new Error('Failed to create user account');
         }
 
-        if (verifiedInstallationId) {
-          await recordSuccessfulRegistrationAccount(verifiedInstallationId, tx);
-        }
+        await recordSuccessfulRegistrationAccount(verifiedInstallationId, tx);
 
         let otpId: string | null = null;
         let verificationOtp: string | null = null;
@@ -1424,38 +1817,16 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           message: pwCheck.message || 'Password does not meet complexity requirements',
         });
       }
-      let passwordHash: string;
-      try {
-        passwordHash = await hashPasswordBounded(parsed.data.password);
-      } catch (err) {
-        if (err instanceof PasswordVerificationOverloadError) {
-          reply.header('Retry-After', '5');
-          return reply.status(503).send({
-            statusCode: 503,
-            error: 'Service Unavailable',
-            code: 'PASSWORD_HASH_OVERLOAD',
-            retryAfterSeconds: 5,
-            message: 'Authentication service is temporarily busy. Please try again shortly.',
-          });
-        }
-        throw err;
-      }
-      const derivedFullName = parsed.data.fullName.trim();
-
-      const [newUser] = await db
-        .insert(parentUsers)
-        .values({
-          email: normalizedEmail,
-          fullName: derivedFullName,
-          googleId: googleId || undefined,
-          authProvider: 'google',
-          emailVerified: true,
-          status: 'active',
-          passwordHash,
-        })
-        .returning();
-
-      user = newUser;
+      return createGoogleParentAccountWithQuota({
+        reply,
+        request,
+        normalizedEmail,
+        googleId,
+        derivedFullName: parsed.data.fullName.trim(),
+        password: parsed.data.password,
+        proofBody: parsed.data,
+        deviceInfoLabel: (request.headers['user-agent'] as string) || 'Mobile App (Google OAuth)',
+      });
     }
 
     if (!user) {
@@ -1542,6 +1913,35 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         message: pwCheck.message || 'Password does not meet complexity requirements',
       });
     }
+    const derivedFullName = parsed.data.fullName.trim();
+    const tokenJti = tokenPayload.jti || crypto.createHash('sha256').update(parsed.data.completionToken).digest('hex');
+    const tokenKey = `replay:completion_token:${tokenJti}`;
+    const completionExpiresAtMs = tokenPayload.exp ? tokenPayload.exp * 1000 : Date.now() + 900000;
+
+    // Distinguish existing-account profile completion from genuinely new account creation
+    const [preExisting] = await db
+      .select({ id: parentUsers.id })
+      .from(parentUsers)
+      .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+      .limit(1);
+
+    if (!preExisting) {
+      if (!settings.registrationEnabled) {
+        return reply.status(403).send({ code: 'REGISTRATION_DISABLED', message: 'Registration is currently closed' });
+      }
+      return createGoogleParentAccountWithQuota({
+        reply,
+        request,
+        normalizedEmail,
+        googleId,
+        derivedFullName,
+        password: parsed.data.password,
+        proofBody: parsed.data,
+        deviceInfoLabel: (request.headers['user-agent'] as string) || 'Mobile App (Google Complete Profile)',
+        completionReplay: { tokenKey, expiresAtMs: completionExpiresAtMs },
+      });
+    }
+
     let passwordHash: string;
     try {
       passwordHash = await hashPasswordBounded(parsed.data.password);
@@ -1558,10 +1958,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       }
       throw err;
     }
-    const derivedFullName = parsed.data.fullName.trim();
-
-    const tokenJti = tokenPayload.jti || crypto.createHash('sha256').update(parsed.data.completionToken).digest('hex');
-    const tokenKey = `replay:completion_token:${tokenJti}`;
 
     // Atomically consume token, verify account status, and complete profile in a single transaction
     const txResult = await db.transaction(async (tx) => {
@@ -1572,7 +1968,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           key: tokenKey,
           count: 1,
           windowStartedAt: Date.now(),
-          expiresAt: tokenPayload.exp ? tokenPayload.exp * 1000 : Date.now() + 900000,
+          expiresAt: completionExpiresAtMs,
         })
         .onConflictDoNothing()
         .returning();
@@ -1593,7 +1989,15 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         .limit(1)
         .for('update');
 
-      if (lockedExisting && lockedExisting.status === 'suspended') {
+      if (!lockedExisting) {
+        return {
+          status: 409,
+          code: 'REGISTRATION_UNAVAILABLE',
+          message: 'Unable to complete profile for this account. Please sign in with Google again.',
+        };
+      }
+
+      if (lockedExisting.status === 'suspended') {
         return {
           status: 403,
           code: 'ACCOUNT_SUSPENDED',
@@ -1601,41 +2005,22 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         };
       }
 
-      if (!lockedExisting && !settings.registrationEnabled) {
-        return { status: 403, code: 'REGISTRATION_DISABLED', message: 'Registration is currently closed' };
-      }
-      if (lockedExisting?.googleId && lockedExisting.googleId !== googleId) {
+      if (lockedExisting.googleId && lockedExisting.googleId !== googleId) {
         return { status: 403, code: 'GOOGLE_ACCOUNT_MISMATCH', message: 'Account link has changed' };
       }
-      let user = lockedExisting;
-      if (user) {
-        const [updated] = await tx
-          .update(parentUsers)
-          .set({
-            fullName: derivedFullName,
-            passwordHash,
-            googleId: googleId || user.googleId,
-            emailVerified: true,
-            updatedAt: sql`NOW()`,
-          })
-          .where(eq(parentUsers.id, user.id))
-          .returning();
-        user = updated;
-      } else {
-        const [created] = await tx
-          .insert(parentUsers)
-          .values({
-            email: normalizedEmail,
-            fullName: derivedFullName,
-            googleId: googleId || undefined,
-            authProvider: 'google',
-            emailVerified: true,
-            status: 'active',
-            passwordHash,
-          })
-          .returning();
-        user = created;
-      }
+
+      const [updated] = await tx
+        .update(parentUsers)
+        .set({
+          fullName: derivedFullName,
+          passwordHash,
+          googleId: googleId || lockedExisting.googleId,
+          emailVerified: true,
+          updatedAt: sql`NOW()`,
+        })
+        .where(eq(parentUsers.id, lockedExisting.id))
+        .returning();
+      const user = updated;
 
       if (!user) {
         throw new Error('Failed to complete user profile in transaction');
@@ -2790,6 +3175,35 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     let smtpOwnershipTransferred = false;
 
     try {
+      const netRisk = await evaluateRecoveryNetworkRisk({ rawIp, recordTraffic: true });
+      if (!netRisk.allowed) {
+        const retryAfter = netRisk.retryAfterSeconds ?? 60;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+          cooldownCategory: 'network',
+          retryAfterSeconds: retryAfter,
+          retryAt: netRisk.retryAt,
+          serverTime: netRisk.serverTime,
+          message: `Too many email verification requests from your network. Please try again in ${retryAfter}s.`,
+        });
+      }
+
+      const verifiedInstallationId = await requireVerifiedInstallationProof({
+        reply,
+        body: parsed.data,
+        operation: 'email_verification',
+        rawIp,
+        serverTime: netRisk.serverTime,
+        challengeMessage: 'Additional device verification is required.',
+        invalidProofMessage: 'Device installation verification failed. Please retry.',
+      });
+      if (!verifiedInstallationId) {
+        return;
+      }
+
       // Account-independent SMTP capacity check BEFORE user lookup or sending admission
       smtpSlot = acquireSmtpDispatchSlot('verification');
       if (!smtpSlot) {
@@ -2812,13 +3226,13 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       const txOutcome: ResendTxOutcome = await db.transaction(async (tx) => {
         await acquireRecoveryAdmissionLocksInTx(tx, {
           normalizedEmail,
-          installationId: parsed.data.installationId,
+          installationId: verifiedInstallationId,
         });
 
         const admission = await admitEmailVerificationSend({
           normalizedEmail,
           rawIp,
-          installationId: parsed.data.installationId,
+          installationId: verifiedInstallationId,
           txExecutor: tx,
         });
         if (!admission.allowed) {
@@ -2990,8 +3404,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
     try {
       type VerifyOutcome =
-        | { status: 'consumed'; alreadyVerified?: boolean }
-        | { status: 'suspended' }
+        | { status: 'consumed' }
         | { status: 'cumulative_blocked'; admission: Awaited<ReturnType<typeof checkEmailVerifyOtpAdmission>> }
         | { status: 'expired' }
         | { status: 'exhausted'; cumulative?: { blockedUntil: number; retryAfterSeconds: number; code?: string } }
@@ -3011,11 +3424,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           .for('update')
           .limit(1);
 
-        if (!currentUser) {
+        if (!currentUser || currentUser.status !== 'active') {
           return { status: 'invalid' };
-        }
-        if (currentUser.status === 'suspended') {
-          return { status: 'suspended' };
         }
 
         const admission = await checkEmailVerifyOtpAdmission(normalizedEmail, tx);
@@ -3050,11 +3460,8 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           }
           return { status: 'exhausted' };
         }
-        if (tokenRow.status !== 'pending' || tokenRow.isUsed) {
+        if (tokenRow.status !== 'pending' || tokenRow.isUsed || currentUser.emailVerified) {
           return { status: 'invalid' };
-        }
-        if (currentUser.emailVerified) {
-          return { status: 'consumed', alreadyVerified: true };
         }
         if (tokenRow.expiresAt.getTime() <= now.getTime()) {
           await tx
@@ -3111,14 +3518,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         return { status: 'consumed' };
       });
 
-      if (outcome.status === 'suspended') {
-        return reply.status(403).send({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'ACCOUNT_SUSPENDED',
-          message: 'Account suspended. Please contact support.',
-        });
-      }
       if (outcome.status === 'cumulative_blocked') {
         const { admission } = outcome;
         const retryAfter = admission.retryAfterSeconds ?? 1800;

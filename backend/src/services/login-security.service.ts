@@ -1860,7 +1860,7 @@ function validateEcP256PublicKey(publicKeyPem: string): crypto.KeyObject | null 
 export async function issueInstallationChallenge(params: {
   installationId: string;
   publicKeyPem: string;
-  operation: 'login' | 'recovery' | 'registration';
+  operation: 'login' | 'recovery' | 'registration' | 'email_verification';
 }): Promise<{ challenge: string; expiresAt: string } | null> {
   const keyObj = validateEcP256PublicKey(params.publicKeyPem);
   if (!keyObj) return null;
@@ -1930,7 +1930,7 @@ export async function verifyInstallationEcdsaProof(params: {
   signatureBase64: string;
   publicKeyPem: string;
   installationId: string;
-  operation: 'login' | 'recovery' | 'registration';
+  operation: 'login' | 'recovery' | 'registration' | 'email_verification';
   rawIp?: string;
 }): Promise<boolean> {
   if (!params.challenge || params.challenge.length > 1024) return false;
@@ -2598,24 +2598,30 @@ export async function admitPasswordResetSend(params: {
 export async function admitEmailVerificationSend(params: {
   normalizedEmail: string;
   rawIp: string;
-  installationId?: string;
+  installationId: string;
   txExecutor?: { execute: typeof db.execute };
 }): Promise<RecoveryAdmissionResult> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
   const executor = params.txExecutor ?? db;
 
+  if (!params.installationId || params.installationId.trim().length < 8) {
+    return {
+      allowed: false,
+      code: 'CHALLENGE_REQUIRED',
+      serverTime,
+      riskLevel: 'elevated',
+      requiresChallenge: true,
+    };
+  }
+
   const acctTags = getScopedHmacKeys('', 'email_verify_acct', params.normalizedEmail);
   const acctEvents = await readRollingEventTimestamps('rl:email_verify:event:acct', acctTags, ROLLING_24H_MS, now, 32, executor);
   const acctEval = evaluateRollingWindows(acctEvents, FORGOT_ACCOUNT_WINDOWS, now);
 
-  let instEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
-  let instTags: string[] = [];
-  if (params.installationId) {
-    instTags = getScopedHmacKeys('', 'email_verify_inst', params.installationId);
-    const instEvents = await readRollingEventTimestamps('rl:email_verify:event:inst', instTags, ROLLING_24H_MS, now, 48, executor);
-    instEval = evaluateRollingWindows(instEvents, FORGOT_INSTALL_WINDOWS, now);
-  }
+  const instTags = getScopedHmacKeys('', 'email_verify_inst', params.installationId);
+  const instEvents = await readRollingEventTimestamps('rl:email_verify:event:inst', instTags, ROLLING_24H_MS, now, 48, executor);
+  const instEval = evaluateRollingWindows(instEvents, FORGOT_INSTALL_WINDOWS, now);
 
   const maxBlockedUntil = Math.max(acctEval.retryAtMs, instEval.retryAtMs);
   if (maxBlockedUntil > now) {
@@ -2714,8 +2720,8 @@ export async function recordSuccessfulRegistrationAccount(
 export async function admitRegistrationRequest(params: {
   normalizedEmail: string;
   rawIp: string;
-  installationId?: string;
-  proofVerified?: boolean;
+  installationId: string;
+  proofVerified: true;
   txExecutor?: { execute: typeof db.execute };
 }): Promise<RecoveryAdmissionResult> {
   const now = getSecurityNowMs();
@@ -2741,7 +2747,7 @@ export async function admitRegistrationRequest(params: {
       requiresChallenge: true,
     };
   }
-  if (netRisk.requiresChallenge && !params.proofVerified) {
+  if (!params.installationId || params.installationId.trim().length < 8 || !params.proofVerified) {
     return {
       allowed: false,
       code: 'CHALLENGE_REQUIRED',
@@ -2755,18 +2761,13 @@ export async function admitRegistrationRequest(params: {
   const acctEvents = await readRollingEventTimestamps('rl:register:event:acct', acctTags, ROLLING_24H_MS, now, 32, executor);
   const acctEval = evaluateRollingWindows(acctEvents, REGISTER_ACCOUNT_WINDOWS, now);
 
-  let instReqEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
-  let instCreatedEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
-  let instReqTags: string[] = [];
-  if (params.installationId) {
-    instReqTags = getScopedHmacKeys('', 'register_inst_req', params.installationId);
-    const instReqEvents = await readRollingEventTimestamps('rl:register:event:inst_req', instReqTags, ROLLING_24H_MS, now, 32, executor);
-    instReqEval = evaluateRollingWindows(instReqEvents, REGISTER_INSTALL_REQUEST_WINDOWS, now);
+  const instReqTags = getScopedHmacKeys('', 'register_inst_req', params.installationId);
+  const instReqEvents = await readRollingEventTimestamps('rl:register:event:inst_req', instReqTags, ROLLING_24H_MS, now, 32, executor);
+  const instReqEval = evaluateRollingWindows(instReqEvents, REGISTER_INSTALL_REQUEST_WINDOWS, now);
 
-    const createdTags = getScopedHmacKeys('', 'register_inst_created', params.installationId);
-    const createdEvents = await readRollingEventTimestamps('rl:register:event:inst_created', createdTags, ROLLING_7D_MS, now, 32, executor);
-    instCreatedEval = evaluateRollingWindows(createdEvents, REGISTER_INSTALL_CREATED_WINDOWS, now);
-  }
+  const createdTags = getScopedHmacKeys('', 'register_inst_created', params.installationId);
+  const createdEvents = await readRollingEventTimestamps('rl:register:event:inst_created', createdTags, ROLLING_7D_MS, now, 32, executor);
+  const instCreatedEval = evaluateRollingWindows(createdEvents, REGISTER_INSTALL_CREATED_WINDOWS, now);
 
   const instBlockedUntil = Math.max(instReqEval.retryAtMs, instCreatedEval.retryAtMs);
   const maxBlockedUntil = Math.max(acctEval.retryAtMs, instBlockedUntil);

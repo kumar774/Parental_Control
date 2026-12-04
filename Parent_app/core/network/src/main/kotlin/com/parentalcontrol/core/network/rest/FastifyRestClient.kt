@@ -275,19 +275,55 @@ class FastifyRestClient(
         }
     }
 
+    private suspend fun executePostWithChallenge(
+        path: String,
+        operation: String,
+        buildBody: (challenge: String?, challengeSignature: String?, installId: String, pubKeyPem: String?) -> String
+    ): HttpResponse {
+        val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
+        val resolvedPubKey = InstallationCredentialManager.getPublicKeyPem(appContext)
+        var response = executePost(path, buildBody(null, null, resolvedInstallId, resolvedPubKey), null)
+        if (response.statusCode == 403 && !resolvedPubKey.isNullOrBlank()) {
+            val errJson = runCatching { JSONObject(response.body) }.getOrNull()
+            val errCode = errJson?.optString("code", "")?.uppercase() ?: ""
+            if (errCode == "CHALLENGE_REQUIRED") {
+                val serverChallenge = errJson?.optString("challenge", "")?.takeIf { it.isNotBlank() }
+                    ?: requestInstallationChallenge(resolvedInstallId, resolvedPubKey, operation).getOrNull()?.first
+                val signature = serverChallenge?.let {
+                    InstallationCredentialManager.signChallenge(appContext, operation, it)
+                }
+                if (!serverChallenge.isNullOrBlank() && !signature.isNullOrBlank()) {
+                    response = executePost(path, buildBody(serverChallenge, signature, resolvedInstallId, resolvedPubKey), null)
+                }
+            }
+        }
+        return response
+    }
+
     suspend fun completeGoogleProfile(
         completionToken: String,
         fullName: String,
         password: String
     ): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
-            val jsonBody = JSONObject().apply {
-                put("completionToken", completionToken)
-                put("fullName", fullName.trim())
-                put("password", password)
-            }.toString()
-
-            val response = executePost("/api/v1/auth/google/complete-profile", jsonBody, null)
+            val response = executePostWithChallenge(
+                path = "/api/v1/auth/google/complete-profile",
+                operation = "registration"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
+                    put("completionToken", completionToken)
+                    put("fullName", fullName.trim())
+                    put("password", password)
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 val userJson = json.getJSONObject("user")
@@ -305,10 +341,7 @@ class FastifyRestClient(
                 refreshToken = refToken
                 Result.success(AuthResponseDto(user, token, refToken))
             } else {
-                val errorJson = try { JSONObject(response.body) } catch (_: Exception) { null }
-                val msg = errorJson?.optString("message", "")?.takeIf { it.isNotBlank() }
-                    ?: "Failed to complete Google profile (HTTP ${response.statusCode})"
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Failed to complete Google profile (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -525,13 +558,22 @@ class FastifyRestClient(
 
     suspend fun resendVerificationDetailed(email: String): Result<ForgotPasswordResultDto> = withContext(Dispatchers.IO) {
         try {
-            val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
-            val jsonBody = JSONObject().apply {
-                put("email", email.trim().lowercase())
-                put("installationId", resolvedInstallId)
-            }.toString()
-
-            val response = executePost("/api/v1/auth/resend-verification", jsonBody, null)
+            val response = executePostWithChallenge(
+                path = "/api/v1/auth/resend-verification",
+                operation = "email_verification"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
+                    put("email", email.trim().lowercase())
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 Result.success(
@@ -559,11 +601,11 @@ class FastifyRestClient(
 
     suspend fun register(request: RegisterRequestDto): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
-            val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
-            val resolvedPubKey = InstallationCredentialManager.getPublicKeyPem(appContext)
-
-            fun buildPayload(challenge: String? = null, challengeSignature: String? = null): String {
-                return JSONObject().apply {
+            var response = executePostWithChallenge(
+                path = "/api/v1/auth/register",
+                operation = "registration"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
                     put("email", request.email.trim())
                     put("password", request.password)
                     put("fullName", request.fullName.trim())
@@ -576,22 +618,6 @@ class FastifyRestClient(
                         put("challengeSignature", challengeSignature)
                     }
                 }.toString()
-            }
-
-            var response = executePost("/api/v1/auth/register", buildPayload(), null)
-            if (response.statusCode == 403 && !resolvedPubKey.isNullOrBlank()) {
-                val errJson = runCatching { JSONObject(response.body) }.getOrNull()
-                val errCode = errJson?.optString("code", "")?.uppercase() ?: ""
-                if (errCode == "CHALLENGE_REQUIRED") {
-                    val serverChallenge = errJson?.optString("challenge", "")?.takeIf { it.isNotBlank() }
-                        ?: requestInstallationChallenge(resolvedInstallId, resolvedPubKey, "registration").getOrNull()?.first
-                    val signature = serverChallenge?.let {
-                        InstallationCredentialManager.signChallenge(appContext, "registration", it)
-                    }
-                    if (!serverChallenge.isNullOrBlank() && !signature.isNullOrBlank()) {
-                        response = executePost("/api/v1/auth/register", buildPayload(serverChallenge, signature), null)
-                    }
-                }
             }
 
             if (response.statusCode in 200..299) {
