@@ -3433,13 +3433,38 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
 
     try {
+      const concProofs: Array<{ installationId: string; challenge: string; challengeSignature: string }> = [];
+      for (let i = 0; i < 100; i++) {
+        const instId = `reg100-inst-${ts}-${i % 15}`;
+        const chRes = await rawInject({
+          method: 'POST',
+          url: '/api/v1/auth/challenge',
+          remoteAddress: `198.51.107.${(i % 15) + 1}`,
+          payload: { installationId: instId, publicKeyPem: suiteKeyPair.publicKey, operation: 'registration' },
+        });
+        assert.equal(chRes.statusCode, 200);
+        const { challenge } = chRes.json() as { challenge: string };
+        const challengeSignature = crypto
+          .createSign('SHA256')
+          .update(`registration|${instId}|${challenge}`)
+          .sign(suiteKeyPair.privateKey, 'base64');
+        concProofs.push({ installationId: instId, challenge, challengeSignature });
+      }
       const responses = await Promise.all(
-        Array.from({ length: 100 }, (_, i) =>
-          readyApp!.inject({
+        concProofs.map((p, i) =>
+          rawInject({
             method: 'POST',
             url: '/api/v1/auth/register',
             remoteAddress: `198.51.107.${i + 1}`,
-            payload: { email: concEmail, fullName: 'Reg 100', password: validPassword },
+            payload: {
+              email: concEmail,
+              fullName: 'Reg 100',
+              password: validPassword,
+              installationId: p.installationId,
+              installationPublicKeyPem: suiteKeyPair.publicKey,
+              challenge: p.challenge,
+              challengeSignature: p.challengeSignature,
+            },
           }),
         ),
       );

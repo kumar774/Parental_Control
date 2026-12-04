@@ -269,7 +269,25 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(step1Json.requiresProfileCompletion, true);
     assert.ok(step1Json.completionToken);
 
-    // Step 2: Complete profile with fullName and password
+    // Step 2: Complete profile with fullName, password, and mandatory ECDSA registration proof
+    const regKp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const regInstallId = `realpg-google-inst-${Date.now()}`;
+    const chRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/challenge',
+      payload: { installationId: regInstallId, publicKeyPem: regKp.publicKey, operation: 'registration' },
+    });
+    assert.equal(chRes.statusCode, 200);
+    const { challenge: regChallenge } = JSON.parse(chRes.body) as { challenge: string };
+    const regSignature = crypto
+      .createSign('SHA256')
+      .update(`registration|${regInstallId}|${regChallenge}`)
+      .sign(regKp.privateKey, 'base64');
+
     const step2Res = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/google/complete-profile',
@@ -277,6 +295,10 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
         completionToken: step1Json.completionToken,
         fullName: 'RealPG Google Parent',
         password: 'GoogleSecurePassword2026!',
+        installationId: regInstallId,
+        installationPublicKeyPem: regKp.publicKey,
+        challenge: regChallenge,
+        challengeSignature: regSignature,
       },
     });
     assert.equal(step2Res.statusCode, 200);
