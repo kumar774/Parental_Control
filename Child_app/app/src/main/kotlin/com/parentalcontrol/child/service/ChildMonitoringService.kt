@@ -47,9 +47,9 @@ class ChildMonitoringService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val storage = DeviceStorage.getInstance(applicationContext)
-        if (!storage.isPaired()) {
-            Log.w(TAG, "ChildMonitoringService started while device is not paired. Stopping service immediately.")
-            MonitoringStateManager.updateState(MonitoringState.Offline("Device not paired"))
+        if (!storage.isPairingFinalized()) {
+            Log.w(TAG, "ChildMonitoringService started while device pairing is not finalized. Stopping service immediately.")
+            MonitoringStateManager.updateState(MonitoringState.Offline("Device pairing not finalized"))
             stopSelf()
             return START_NOT_STICKY
         }
@@ -98,7 +98,7 @@ class ChildMonitoringService : Service() {
 
     private fun performInitialSync(storage: DeviceStorage) {
         serviceScope.launch {
-            if (!storage.isPaired()) {
+            if (!storage.isPairingFinalized()) {
                 stopSelf()
                 return@launch
             }

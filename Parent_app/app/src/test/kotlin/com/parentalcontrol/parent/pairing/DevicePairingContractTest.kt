@@ -4,13 +4,36 @@ import com.parentalcontrol.parent.ui.pairing.ChildQrValidationResult
 import com.parentalcontrol.parent.ui.pairing.extractPairingCode
 import com.parentalcontrol.parent.ui.pairing.formatNineDigitCode
 import com.parentalcontrol.parent.ui.pairing.parseChildQrContract
+import com.parentalcontrol.parent.ui.pairing.processPairingCompletion
+import com.parentalcontrol.parent.ui.pairing.visibleManualBindingCode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DevicePairingContractTest {
 
     private val fixedNowMs = 1795325000000L // 2026-11-24T05:23:20.000Z
+
+    @Test
+    fun manualCodeIsPermanentAndValidatesNineDigits() {
+        val code = "987654321"
+        val expiresAt = fixedNowMs + 1000
+        assertEquals(code, visibleManualBindingCode(code, "waiting_for_child", expiresAt, expiresAt - 1))
+        assertEquals(code, visibleManualBindingCode(code, "waiting_for_child", expiresAt, expiresAt + 100000))
+        assertEquals(code, visibleManualBindingCode(code, "pending", expiresAt, fixedNowMs))
+        assertNull(visibleManualBindingCode("123", "waiting_for_child", expiresAt, fixedNowMs))
+    }
+
+    @Test
+    fun approvalAndTerminalStatesDoNotExposeABindingCode() {
+        val hiddenStatuses = listOf(
+            "waiting_for_parent", "waiting_for_child_confirmation", "finalizing", "paired", "expired", "canceled"
+        )
+        for (status in hiddenStatuses) {
+            assertNull(visibleManualBindingCode("987654321", status, fixedNowMs + 1000, fixedNowMs))
+        }
+    }
 
     @Test
     fun testExactChildGeneratedPayloadAccepted() {
@@ -145,5 +168,47 @@ class DevicePairingContractTest {
         assertEquals("123 - 456 - 789", formatNineDigitCode("123456789"))
         assertEquals("123 - 456", formatNineDigitCode("123456"))
         assertEquals("123", formatNineDigitCode("123"))
+    }
+
+    @Test
+    fun testPairingSuccessHandlerEnforcesSingleConsumptionAndSessionMatch() {
+        var navigationFiredCount = 0
+        var receivedDeviceId: String? = null
+        var pairingConsumed = false
+        val activeSession = "active-session-uuid-1111"
+
+        fun testHandler(targetSessionId: String, deviceId: String) {
+            val success = processPairingCompletion(
+                targetSessionId = targetSessionId,
+                deviceId = deviceId,
+                deviceName = "Child Device",
+                currentSessionId = activeSession,
+                isConsumed = pairingConsumed,
+                onSuccess = { cleanId, _ ->
+                    pairingConsumed = true
+                    navigationFiredCount++
+                    receivedDeviceId = cleanId
+                }
+            )
+        }
+
+        // 1. Mismatched session ID: rejected
+        testHandler("stale-session-uuid-0000", "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(0, navigationFiredCount)
+        assertNull(receivedDeviceId)
+
+        // 2. Malformed device ID (non-UUID): rejected
+        testHandler(activeSession, "not-a-valid-uuid")
+        assertEquals(0, navigationFiredCount)
+        assertNull(receivedDeviceId)
+
+        // 3. Matching session ID and valid UUID: consumed and navigated
+        testHandler(activeSession, "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(1, navigationFiredCount)
+        assertEquals("550e8400-e29b-41d4-a716-446655440000", receivedDeviceId)
+
+        // 4. Repeated trigger (e.g. concurrent polling or background event): blocked by pairingConsumed
+        testHandler(activeSession, "550e8400-e29b-41d4-a716-446655440000")
+        assertEquals(1, navigationFiredCount)
     }
 }

@@ -1,5 +1,6 @@
 package com.parentalcontrol.child.ui
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -13,14 +14,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.parentalcontrol.child.BuildConfig
+import com.parentalcontrol.child.network.AckOutcome
 import com.parentalcontrol.child.network.AckRetryResult
+import com.parentalcontrol.child.network.AssociationCheckOutcome
 import com.parentalcontrol.child.network.PairAckRetryManager
+import com.parentalcontrol.child.service.ChildMonitoringService
+import com.parentalcontrol.child.service.MonitoringState
+import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.PairingStatus
 import com.parentalcontrol.child.storage.SetupStage
 import com.parentalcontrol.child.ui.pairing.*
+import com.parentalcontrol.child.worker.HeartbeatWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,22 +47,247 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = BrandPurple)) {
                 var splash by rememberSaveable { mutableStateOf(true) }
+                var startupAttempt by rememberSaveable { mutableIntStateOf(0) }
+                var startupNetworkFailure by rememberSaveable { mutableStateOf(false) }
+                var recognizedWithoutCredentials by rememberSaveable { mutableStateOf(false) }
+                var parentInactive by rememberSaveable { mutableStateOf(false) }
+                var resumeIncompleteEnrollment by remember { mutableStateOf(false) }
                 var step by rememberSaveable { mutableIntStateOf(if (storage.hasConsent) 2 else 0) }
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
-                var paired by remember { mutableStateOf(storage.isPaired()) }
+                var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
                 var setupStage by remember { mutableStateOf(storage.setupStage) }
-                var repairMessage by rememberSaveable {
-                    mutableStateOf(
-                        if (!storage.isPaired() && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
-                            "Your previous pairing session expired or was revoked. Please pair again."
-                        } else null
-                    )
-                }
                 var ackTransientMessage by remember { mutableStateOf<String?>(null) }
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
+                val client = remember { com.parentalcontrol.child.network.ChildRestClient.instance }
+
+                fun recheckAssociation() {
+                    pendingAck = false
+                    paired = false
+                    recognizedWithoutCredentials = false
+                    parentInactive = false
+                    startupAttempt++
+                    splash = true
+                }
 
                 LaunchedEffect(Unit) {
-                    if (splash) { delay(500); splash = false }
+                    MonitoringStateManager.currentState.collect { state ->
+                        if (state is MonitoringState.CredentialsRevoked && paired && !splash) {
+                            recheckAssociation()
+                        }
+                    }
+                }
+
+                val lifecycleOwner = LocalLifecycleOwner.current
+                val coroutineScope = rememberCoroutineScope()
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME && !splash && storage.isPairingFinalized()) {
+                            coroutineScope.launch {
+                                val outcome = withContext(Dispatchers.IO) {
+                                    runCatching { client.verifyAssociation(storage) }.getOrNull()
+                                }
+                                if (outcome is AssociationCheckOutcome.AssociationUnbound) {
+                                    try {
+                                        stopService(Intent(this@MainActivity, ChildMonitoringService::class.java))
+                                        HeartbeatWorker.cancelPeriodic(this@MainActivity)
+                                    } catch (_: Exception) {}
+                                    storage.clearPairingSession()
+                                    storage.setupStage = SetupStage.NOT_STARTED
+                                    recheckAssociation()
+                                }
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
+                LaunchedEffect(Unit) {
+                    PairAckRetryManager.ackCompletionFlow.collect { completion ->
+                        if (storage.activeSessionId() != completion.sessionId) return@collect
+                        when (completion.result) {
+                            AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                                pendingAck = false
+                                paired = storage.isPairingFinalized()
+                                setupStage = storage.setupStage
+                                ackTransientMessage = null
+                            }
+                            is AckRetryResult.TerminalFailure -> {
+                                recheckAssociation()
+                            }
+                            is AckRetryResult.TransientPending -> {
+                                ackTransientMessage = completion.result.message
+                            }
+                            is AckRetryResult.StaleDiscarded -> Unit
+                        }
+                    }
+                }
+
+                LaunchedEffect(startupAttempt) {
+                    if (splash) {
+                        startupNetworkFailure = false
+                        resumeIncompleteEnrollment = false
+                        recognizedWithoutCredentials = false
+                        parentInactive = false
+                        if (storage.getPendingPairAck() != null) {
+                            when (PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
+                                is AckRetryResult.Confirmed, is AckRetryResult.NonePending -> {
+                                    if (storage.isPairingFinalized()) {
+                                        storage.setupStage = SetupStage.STARTED
+                                        paired = true
+                                        setupStage = SetupStage.STARTED
+                                        step = 2
+                                    }
+                                }
+                                is AckRetryResult.StaleDiscarded -> Unit
+                                is AckRetryResult.TransientPending -> {
+                                    pendingAck = true
+                                    paired = false
+                                    setupStage = SetupStage.NOT_STARTED
+                                    ackTransientMessage = "Connection awaiting confirmation. Retrying in background..."
+                                }
+                                is AckRetryResult.TerminalFailure -> {
+                                    recheckAssociation()
+                                    return@LaunchedEffect
+                                }
+                            }
+                        } else if (storage.isPairingFinalized()) {
+                            if (storage.setupStage == SetupStage.NOT_STARTED) {
+                                storage.setupStage = SetupStage.STARTED
+                            }
+                            setupStage = storage.setupStage
+                            paired = true
+                            val associationCheck = runCatching {
+                                when (client.verifyAssociation(storage)) {
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.Associated -> Unit
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.TransientError -> {
+                                        startupNetworkFailure = true
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.AssociationUnbound -> {
+                                        // Verify current hardware association before allowing fresh enrollment.
+                                        storage.clearPairingSession()
+                                        recheckAssociation()
+                                        return@LaunchedEffect
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.ParentInactive -> {
+                                        parentInactive = true
+                                        paired = false
+                                    }
+                                    is com.parentalcontrol.child.network.AssociationCheckOutcome.CredentialsInvalid -> {
+                                        val hid = storage.getHardwareId()
+                                        val wid = storage.getWidevineDeviceId()
+                                        val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
+                                        when (val c = client.classifyStartupDevice(hid, countryCode = cn, widevineId = wid)) {
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
+                                                val restored = c.restored
+                                                if (restored != null && restored.restored &&
+                                                    !restored.deviceId.isNullOrBlank() &&
+                                                    !restored.parentId.isNullOrBlank() &&
+                                                    !restored.deviceToken.isNullOrBlank() &&
+                                                    !restored.refreshToken.isNullOrBlank()
+                                                ) {
+                                                    storage.savePairingSession(
+                                                        deviceId = restored.deviceId,
+                                                        deviceToken = restored.deviceToken,
+                                                        parentId = restored.parentId,
+                                                        childName = restored.childName ?: "Child",
+                                                        refreshToken = restored.refreshToken
+                                                    )
+                                                    storage.setupStage = SetupStage.STARTED
+                                                    setupStage = SetupStage.STARTED
+                                                    paired = true
+                                                    recognizedWithoutCredentials = false
+                                                } else {
+                                                    recognizedWithoutCredentials = true
+                                                    setupStage = SetupStage.STARTED
+                                                    paired = false
+                                                }
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
+                                                parentInactive = true
+                                                paired = false
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice -> {
+                                                storage.clearPairingSession()
+                                                storage.setupStage = SetupStage.NOT_STARTED
+                                                setupStage = SetupStage.NOT_STARTED
+                                                paired = false
+                                                step = if (storage.hasConsent) 2 else 0
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                                resumeIncompleteEnrollment = true
+                                                paired = false
+                                                setupStage = SetupStage.NOT_STARTED
+                                                step = if (storage.hasConsent) 2 else 1
+                                            }
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
+                                            is com.parentalcontrol.child.network.ChildStartupClassification.InvalidResponse -> {
+                                                startupNetworkFailure = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (associationCheck.isFailure) startupNetworkFailure = true
+                        } else {
+                            // Centralized startup association classification
+                            val hid = storage.getHardwareId()
+                            val wid = storage.getWidevineDeviceId()
+                            val cn = com.parentalcontrol.child.network.ChildRestClient.resolveCountryCode(this@MainActivity)
+                            when (val c = client.classifyStartupDevice(hid, countryCode = cn, widevineId = wid)) {
+                                is com.parentalcontrol.child.network.ChildStartupClassification.Connected -> {
+                                    val restored = c.restored
+                                    if (restored != null && restored.restored &&
+                                        !restored.deviceId.isNullOrBlank() &&
+                                        !restored.parentId.isNullOrBlank() &&
+                                        !restored.deviceToken.isNullOrBlank() &&
+                                        !restored.refreshToken.isNullOrBlank()
+                                    ) {
+                                        storage.savePairingSession(
+                                            deviceId = restored.deviceId,
+                                            deviceToken = restored.deviceToken,
+                                            parentId = restored.parentId,
+                                            childName = restored.childName ?: "Child",
+                                            refreshToken = restored.refreshToken
+                                        )
+                                        storage.setupStage = SetupStage.STARTED
+                                        setupStage = SetupStage.STARTED
+                                        paired = true
+                                        recognizedWithoutCredentials = false
+                                    } else {
+                                        recognizedWithoutCredentials = true
+                                        setupStage = SetupStage.STARTED
+                                        paired = false
+                                    }
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.NewDevice,
+                                is com.parentalcontrol.child.network.ChildStartupClassification.UnboundDevice -> {
+                                    step = if (storage.hasConsent) 2 else 0
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.IncompleteEnrollment -> {
+                                    resumeIncompleteEnrollment = true
+                                    step = if (storage.hasConsent) 2 else 1
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.ParentInactive -> {
+                                    parentInactive = true
+                                    paired = false
+                                }
+                                is com.parentalcontrol.child.network.ChildStartupClassification.NetworkFailure,
+                                is com.parentalcontrol.child.network.ChildStartupClassification.InvalidResponse -> {
+                                    startupNetworkFailure = true
+                                }
+                            }
+                        }
+                        delay(500)
+                        splash = false
+                    }
+                }
+                LaunchedEffect(paired, startupAttempt) {
+                    if (paired && storage.isPairingFinalized() && storage.hasConsent) {
+                        val client = com.parentalcontrol.child.network.ChildRestClient.instance
+                        runCatching { client.recordChildConsent(storage) }
+                    }
                 }
                 when {
                     splash -> CenteredStatus("Child Guard")
@@ -63,18 +301,17 @@ class MainActivity : ComponentActivity() {
                                 when (val res = PairAckRetryManager.retryPendingAckIfNeeded(this@MainActivity, storage)) {
                                     is AckRetryResult.NonePending, is AckRetryResult.Confirmed -> {
                                         ackTransientMessage = null
-                                        paired = storage.isPaired()
+                                        paired = storage.isPairingFinalized()
                                         setupStage = storage.setupStage
                                         pendingAck = false
                                         return@LaunchedEffect
                                     }
+                                    is AckRetryResult.StaleDiscarded -> {
+                                        // Discard stale ACK outcome
+                                    }
                                     is AckRetryResult.TerminalFailure -> {
                                         ackTransientMessage = null
-                                        paired = false
-                                        setupStage = SetupStage.NOT_STARTED
-                                        pendingAck = false
-                                        repairMessage = res.message
-                                        step = if (storage.hasConsent) 2 else 0
+                                        recheckAssociation()
                                         return@LaunchedEffect
                                     }
                                     is AckRetryResult.TransientPending -> {
@@ -84,11 +321,29 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            paired = storage.isPaired()
+                            paired = storage.isPairingFinalized()
                             setupStage = storage.setupStage
                             pendingAck = false
                         }
                     }
+                    startupNetworkFailure -> StartupRetryScreen(onRetry = {
+                        startupAttempt++
+                        splash = true
+                    })
+                    parentInactive -> ParentInactiveScreen(onRetry = {
+                        parentInactive = false
+                        startupAttempt++
+                        splash = true
+                    })
+                    recognizedWithoutCredentials -> InitialSetupScreen(
+                        storage = storage,
+                        initialStage = SetupStage.STARTED,
+                        allowUnauthenticatedRecognized = true,
+                        onStageChanged = { newStage -> setupStage = newStage },
+                        onRevoked = {
+                            recheckAssociation()
+                        }
+                    )
                     paired && setupStage != SetupStage.NOT_STARTED -> {
                         if (setupStage != SetupStage.COMPLETED) {
                             BackHandler {
@@ -103,12 +358,9 @@ class MainActivity : ComponentActivity() {
                                 storage.setupStage = newStage
                                 setupStage = newStage
                             },
-                            onRevoked = { message ->
-                                storage.markPairingRequiresRepair()
-                                paired = false
-                                setupStage = SetupStage.NOT_STARTED
-                                repairMessage = message
-                                step = if (storage.hasConsent) 2 else 0
+                            onRevoked = {
+                                storage.clearPairingSession()
+                                recheckAssociation()
                             }
                         )
                     }
@@ -116,16 +368,8 @@ class MainActivity : ComponentActivity() {
                         storage.setupStage = SetupStage.STARTED
                         setupStage = SetupStage.STARTED
                     }
-                    repairMessage != null -> {
-                        RepairRequiredScreen(
-                            message = repairMessage!!,
-                            onPairAgain = {
-                                repairMessage = null
-                                step = if (storage.hasConsent) 2 else 0
-                            }
-                        )
-                    }
                     step == 2 && storage.hasConsent -> ConnectToParentScreen(
+                        resumeIncompleteEnrollment = resumeIncompleteEnrollment,
                         onNavigateBack = { step = 1 },
                         onCredentialsStored = {
                             ackTransientMessage = null
@@ -134,9 +378,9 @@ class MainActivity : ComponentActivity() {
                             pendingAck = stillPending
                             paired = isNowPaired
                             setupStage = storage.setupStage
-                            if (!stillPending && !isNowPaired && storage.getSession().status == PairingStatus.PAIRING_REQUIRES_REPAIR) {
-                                repairMessage = "Your pairing session expired or was rejected. Please pair again."
-                            }
+                        },
+                        onAlreadyConnected = {
+                            recheckAssociation()
                         }
                     )
                     step == 1 -> {
@@ -161,6 +405,32 @@ private fun CenteredStatus(title: String) {
 }
 
 @Composable
+private fun StartupRetryScreen(onRetry: () -> Unit) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Connection unavailable", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text("Your device association is saved. Check your connection and retry.",
+            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
+    }
+}
+
+@Composable
+private fun ParentInactiveScreen(onRetry: () -> Unit) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Guardian account unavailable", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text("This device's association is preserved, but the guardian account is currently inactive.",
+            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Check Connection") }
+    }
+}
+
+@Composable
 private fun PendingAckScreen(transientMessage: String?, onRetryNow: () -> Unit) {
     Column(
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
@@ -177,23 +447,6 @@ private fun PendingAckScreen(transientMessage: String?, onRetryNow: () -> Unit) 
             OutlinedButton(onClick = onRetryNow) {
                 Text("Retry now")
             }
-        }
-    }
-}
-
-@Composable
-private fun RepairRequiredScreen(message: String, onPairAgain: () -> Unit) {
-    Column(
-        Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text("Pairing Incomplete", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(12.dp))
-        Text(message, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = onPairAgain, modifier = Modifier.fillMaxWidth()) {
-            Text("Pair Again")
         }
     }
 }

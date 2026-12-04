@@ -5,7 +5,7 @@ import { eq, sql } from 'drizzle-orm';
 import { buildApp } from '../../../src/app';
 import { db, pool } from '../../../src/db/index';
 import { adminUsers, adminSessions, adminAuthAuditLogs } from '../../../src/db/schema/admin-auth';
-import { parentUsers, childDevices, adminControlAuditLogs, parentRefreshTokens } from '../../../src/db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens } from '../../../src/db/schema/parental-control';
 import { generateRandomToken, sha256, hashPassword } from '../../../src/utils/crypto-vault';
 import { setHealthProbeOverridesForTest, probePostgres, probeRedis } from '../../../src/services/health-probe.service';
 import { setControlAuditOverrideForTest } from '../../../src/routes/admin/dashboard.routes';
@@ -1072,30 +1072,52 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     // Reset rate limits before rate limit test so preceding policy tests do not pollute sliding window
     await resetParentRateLimitsForTest();
 
-    // 15f. Registration rate limiting: allows 5 registrations, 6th returns HTTP 429
-    for (let i = 0; i < 5; i++) {
-      const regRes = await readyApp!.inject({
+    // 15f. Registration rate limiting: allows 3 verified-installation registrations in 24h, 4th returns HTTP 429
+    const regRateLimitKeyPair = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const regRateLimitInstallId = `inst-admin-rl-${Date.now()}`;
+    const postVerifiedRegistration = async (email: string) => {
+      const challengeRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: {
+          operation: 'registration',
+          installationId: regRateLimitInstallId,
+          publicKeyPem: regRateLimitKeyPair.publicKey,
+        },
+      });
+      assert.equal(challengeRes.statusCode, 200);
+      const { challenge } = challengeRes.json() as { challenge: string };
+      const signer = crypto.createSign('SHA256');
+      signer.update(`registration|${regRateLimitInstallId}|${challenge}`);
+      signer.end();
+      const challengeSignature = signer.sign(regRateLimitKeyPair.privateKey, 'base64');
+      return readyApp!.inject({
         method: 'POST',
         url: '/api/v1/auth/register',
         payload: {
-          email: `ratelimit-${i}-${Date.now()}@example.test`,
+          email,
           password: 'ValidEnterprisePass2026!',
+          installationId: regRateLimitInstallId,
+          installationPublicKeyPem: regRateLimitKeyPair.publicKey,
+          challenge,
+          challengeSignature,
         },
       });
+    };
+
+    for (let i = 0; i < 3; i++) {
+      const regRes = await postVerifiedRegistration(`ratelimit-${i}-${Date.now()}@example.test`);
       assert.equal(regRes.statusCode, 201);
     }
 
-    const regExceeded = await readyApp!.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: `ratelimit-exceeded-${Date.now()}@example.test`,
-        password: 'ValidEnterprisePass2026!',
-      },
-    });
+    const regExceeded = await postVerifiedRegistration(`ratelimit-exceeded-${Date.now()}@example.test`);
     assert.equal(regExceeded.statusCode, 429);
     assert.ok(regExceeded.headers['retry-after']);
-    assert.ok(regExceeded.json().message.includes('Rate limit exceeded'));
+    assert.ok(/too many|rate limit|try again/i.test(regExceeded.json().message));
 
     await resetParentRateLimitsForTest();
 
@@ -1173,7 +1195,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
   });
 
   it('16. Real Parent_app E2E Flow: proves pre-issued token is immediately rejected on protected routes after suspension', async () => {
-    resetParentRateLimitsForTest();
+    await resetParentRateLimitsForTest();
     const parentAuthTestId = crypto.randomUUID();
     const parentAuthEmail = `parent-app-flow-${Date.now()}@example.test`;
     const plainPassword = 'ParentSecurePassword2026!';
@@ -1201,6 +1223,12 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
       batteryPct: 88,
       isCharging: true,
       lastSeenAt: new Date(),
+      bindingCompletedAt: new Date(),
+    });
+    const childRefreshHash = crypto.createHash('sha256').update(`active-child-refresh-${childDeviceId}`).digest('hex');
+    await db.insert(childDeviceTokens).values({
+      deviceId: childDeviceId, parentId: parentAuthTestId, refreshTokenHash: childRefreshHash,
+      currentJti: crypto.randomUUID(), expiresAt: new Date(Date.now() + 86400000),
     });
 
     // 16a. Parent logs in via FastifyRestClient login endpoint
@@ -1376,6 +1404,9 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
       },
     });
     assert.equal(resSuspend.statusCode, 200);
+    const [childTokenAfterSuspend] = await db.select().from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, childDeviceId));
+    assert.equal(childTokenAfterSuspend.isRevoked, true);
+    assert.equal(childTokenAfterSuspend.revocationReason, 'parent_suspended');
 
     // 16e. The PREVIOUSLY ISSUED token is immediately rejected on /api/v1/auth/me with HTTP 403 Forbidden
     const resMeSuspended = await readyApp!.inject({
@@ -1437,23 +1468,41 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     });
     assert.equal(resReactivate.statusCode, 200);
 
-    // 16i. With the SAME token, access to /api/v1/auth/me is restored (HTTP 200)
-    const resMeRestored = await readyApp!.inject({
+    // 16i. Pre-suspension token remains permanently revoked (HTTP 401); fresh login restores access
+    const resMeRevoked = await readyApp!.inject({
       method: 'GET',
       url: '/api/v1/auth/me',
       headers: {
         authorization: `Bearer ${preIssuedToken}`,
       },
     });
+    assert.equal(resMeRevoked.statusCode, 401);
+
+    const resReLogin = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: {
+        email: parentAuthEmail,
+        password: plainPassword,
+      },
+    });
+    assert.equal(resReLogin.statusCode, 200);
+    const resMeRestored = await readyApp!.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: {
+        authorization: `Bearer ${resReLogin.json().accessToken}`,
+      },
+    });
     assert.equal(resMeRestored.statusCode, 200);
     assert.equal(resMeRestored.json().user.status, 'active');
 
-    // 16j. With the SAME token, access to protected /api/v1/devices is restored (HTTP 200)
+    // 16j. With the fresh post-reactivation token, access to protected /api/v1/devices is restored (HTTP 200)
     const resDevicesRestored = await readyApp!.inject({
       method: 'GET',
       url: '/api/v1/devices',
       headers: {
-        authorization: `Bearer ${preIssuedToken}`,
+        authorization: `Bearer ${resReLogin.json().accessToken}`,
       },
     });
     assert.equal(resDevicesRestored.statusCode, 200);
@@ -1487,7 +1536,7 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
   });
 
   it('18. Real Parent Refresh-Token Lifecycle: rotation, reuse detection, revocation, and logout', async () => {
-    resetParentRateLimitsForTest();
+    await resetParentRateLimitsForTest();
     const testEmail = `parent-refresh-${Date.now()}@example.test`;
     const testPassword = 'ParentSecureRefreshPass2026!';
     const passwordHash = await hashPassword(testPassword);
@@ -1690,5 +1739,107 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     assert.equal(resDbDownLive.statusCode, 200, 'Process liveness must remain healthy even if downstream DB is down');
 
     setHealthProbeOverridesForTest(null);
+  });
+
+  it('20. Admin device association revocation unbinds target device with CSRF & audit log while preserving parent & sibling devices', async () => {
+    const targetRes = await db
+      .insert(childDevices)
+      .values({
+        parentId,
+        childName: 'Target Revoke Device',
+        deviceModel: 'Pixel 8',
+        androidDeviceId: `revoke-target-${Date.now()}`,
+        isUnpaired: false,
+      })
+      .returning({ id: childDevices.id });
+    const targetDeviceId = targetRes[0]!.id;
+
+    const siblingRes = await db
+      .insert(childDevices)
+      .values({
+        parentId,
+        childName: 'Sibling Device',
+        deviceModel: 'Pixel 7',
+        androidDeviceId: `revoke-sibling-${Date.now()}`,
+        isUnpaired: false,
+      })
+      .returning({ id: childDevices.id });
+    const siblingDeviceId = siblingRes[0]!.id;
+
+    await db.insert(childDeviceTokens).values({
+      deviceId: targetDeviceId,
+      parentId,
+      currentJti: `jti-revoke-${Date.now()}`,
+      refreshTokenHash: `hash-revoke-${Date.now()}`,
+      expiresAt: new Date(Date.now() + 86400000),
+      isRevoked: false,
+    });
+
+    // Rejects missing CSRF token
+    const resNoCsrf = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: { cookie: `admin_session=${sessionToken}` },
+      payload: { reason: 'Compromised child device' },
+    });
+    assert.equal(resNoCsrf.statusCode, 403);
+
+    // Audit persistence failure must not leave a successfully revoked association.
+    setControlAuditOverrideForTest(async () => { throw new Error('Simulated revoke audit failure'); });
+    try {
+      const failed = await readyApp!.inject({
+        method: 'POST', url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+        headers: { cookie: `admin_session=${sessionToken}`, 'x-csrf-token': csrfToken },
+        payload: { expectedParentId: parentId, reason: 'Audit rollback test' },
+      });
+      assert.equal(failed.statusCode, 500);
+      const [device] = await db.select().from(childDevices).where(eq(childDevices.id, targetDeviceId));
+      const [token] = await db.select().from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, targetDeviceId));
+      assert.equal(device?.isUnpaired, false);
+      assert.equal(token?.isRevoked, false);
+    } finally {
+      setControlAuditOverrideForTest(null);
+    }
+
+    // Revokes target device with valid CSRF
+    const resOk = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: {
+        cookie: `admin_session=${sessionToken}`,
+        'x-csrf-token': csrfToken,
+      },
+      payload: { reason: 'Compromised child device' },
+    });
+    assert.equal(resOk.statusCode, 200);
+    assert.equal(resOk.json().status, 'unpaired');
+    const auditRows = await db.select().from(adminControlAuditLogs).where(eq(adminControlAuditLogs.targetId, targetDeviceId));
+    assert.ok(auditRows.some(row => row.action === 'child_association_revoked'), 'Committed revocation must have a mandatory audit record');
+
+    // Second call returns 409 Conflict
+    const resAgain = await readyApp!.inject({
+      method: 'POST',
+      url: `/api/v1/admin/dashboard/devices/${targetDeviceId}/revoke`,
+      headers: {
+        cookie: `admin_session=${sessionToken}`,
+        'x-csrf-token': csrfToken,
+      },
+      payload: { reason: 'Duplicate revoke' },
+    });
+    assert.equal(resAgain.statusCode, 409);
+
+    // Verify target is unpaired & tokens revoked, while sibling & parent remain active
+    const [targetRow] = await db.select({ isUnpaired: childDevices.isUnpaired }).from(childDevices).where(eq(childDevices.id, targetDeviceId)).limit(1);
+    assert.equal(targetRow?.isUnpaired, true);
+
+    const [tokenRow] = await db.select({ isRevoked: childDeviceTokens.isRevoked, revocationReason: childDeviceTokens.revocationReason }).from(childDeviceTokens).where(eq(childDeviceTokens.deviceId, targetDeviceId)).limit(1);
+    assert.equal(tokenRow?.isRevoked, true);
+    assert.equal(tokenRow?.revocationReason, 'admin_association_revoked');
+
+    const [siblingRow] = await db.select({ isUnpaired: childDevices.isUnpaired }).from(childDevices).where(eq(childDevices.id, siblingDeviceId)).limit(1);
+    assert.equal(siblingRow?.isUnpaired, false);
+
+    const [parentRow] = await db.select({ status: parentUsers.status }).from(parentUsers).where(eq(parentUsers.id, parentId)).limit(1);
+    assert.equal(parentRow?.status, 'active');
   });
 });

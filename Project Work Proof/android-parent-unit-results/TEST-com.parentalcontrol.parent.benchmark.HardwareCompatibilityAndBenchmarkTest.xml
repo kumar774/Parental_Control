@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.benchmark.HardwareCompatibilityAndBenchmarkTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:18.341Z" hostname="KUMAR-SHIVA" time="0.09">
+  <properties/>
+  <testcase name="testUniversalAbiCompatibilityMatrix" classname="com.parentalcontrol.parent.benchmark.HardwareCompatibilityAndBenchmarkTest" time="0.061"/>
+  <testcase name="testFrameRenderingTarget120Fps" classname="com.parentalcontrol.parent.benchmark.HardwareCompatibilityAndBenchmarkTest" time="0.001"/>
+  <testcase name="testColdStartupTimingTargetUnder450ms" classname="com.parentalcontrol.parent.benchmark.HardwareCompatibilityAndBenchmarkTest" time="0.009"/>
+  <testcase name="testReleasePackageSizeConstraintUnder25Mb" classname="com.parentalcontrol.parent.benchmark.HardwareCompatibilityAndBenchmarkTest" time="0.015"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

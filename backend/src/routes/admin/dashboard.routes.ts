@@ -1,12 +1,14 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { and, count, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index';
-import { parentUsers, childDevices, adminControlAuditLogs, parentRefreshTokens } from '../../db/schema/parental-control';
+import { parentUsers, childDevices, childDeviceTokens, adminControlAuditLogs, parentRefreshTokens, pairingSessions, parentRateLimits } from '../../db/schema/parental-control';
 import { adminAuthAuditLogs, adminSessions } from '../../db/schema/admin-auth';
 import { requireAdminSession } from '../../middleware/admin-session.guard';
 import { getSystemHealth } from '../../services/health-probe.service';
 import { sha256, constantTimeCompare } from '../../utils/crypto-vault';
+import { clearTerminalPasswordLockInTx } from '../../services/login-security.service';
+import { emailService } from '../../services/email/index';
 
 // Custom Error for Audit Persistence Failures
 export class AuditPersistenceError extends Error {
@@ -327,12 +329,7 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
     }
 
     if (search) {
-      filters.push(
-        or(
-          ilike(parentUsers.email, `%${search}%`),
-          ilike(parentUsers.phone, `%${search}%`)
-        )!
-      );
+      filters.push(ilike(parentUsers.email, `%${search}%`));
     }
 
     const whereClause = filters.length > 0 ? and(...filters) : undefined;
@@ -346,8 +343,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
       .select({
         id: parentUsers.id,
         email: parentUsers.email,
-        phone: parentUsers.phone,
-        avatarR2Key: parentUsers.avatarR2Key,
         status: parentUsers.status,
         createdAt: parentUsers.createdAt,
       })
@@ -396,9 +391,9 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
       .select({
         id: parentUsers.id,
         email: parentUsers.email,
-        phone: parentUsers.phone,
-        avatarR2Key: parentUsers.avatarR2Key,
         status: parentUsers.status,
+        passwordLoginLockedAt: parentUsers.passwordLoginLockedAt,
+        passwordLoginLockReason: parentUsers.passwordLoginLockReason,
         createdAt: parentUsers.createdAt,
       })
       .from(parentUsers)
@@ -456,7 +451,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         isCharging: childDevices.isCharging,
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
-        knoxActive: childDevices.knoxActive,
         lastSeenAt: childDevices.lastSeenAt,
       })
       .from(childDevices)
@@ -472,8 +466,22 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         Date.now() - new Date(device.lastSeenAt).getTime() <= 5 * 60 * 1000,
     }));
 
+    const [rateLimitState] = await db
+      .select({
+        count: parentRateLimits.count,
+      })
+      .from(parentRateLimits)
+      .where(eq(parentRateLimits.key, `rl:login:acct:uid:${parent.id}`))
+      .limit(1);
+
     return reply.send({
       ...parent,
+      passwordLoginLocked: Boolean(parent.passwordLoginLockedAt),
+      passwordLoginLockedAt: parent.passwordLoginLockedAt
+        ? new Date(parent.passwordLoginLockedAt).toISOString()
+        : null,
+      passwordLoginLockReason: parent.passwordLoginLockReason ?? null,
+      failedPasswordAttempts: rateLimitState?.count ?? 0,
       childDevices: enrichedDevices,
       deviceCount: totalDevices,
       totalDevices,
@@ -559,8 +567,21 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
 
     // 5. Fail-closed state mutation & mandatory audit logging
     try {
+      let statusChangedConcurrently = false;
+      let parentDisappeared = false;
       await db.transaction(async (tx) => {
-        // Update user status
+        const [lockedParent] = await tx.select({ id: parentUsers.id, status: parentUsers.status })
+          .from(parentUsers).where(eq(parentUsers.id, parent.id)).for('update').limit(1);
+        if (!lockedParent) {
+          parentDisappeared = true;
+          return;
+        }
+        if (lockedParent.status === targetStatus) {
+          statusChangedConcurrently = true;
+          return;
+        }
+
+        // The parent row lock serializes suspension with parent/child token rotation and recovery.
         await tx
           .update(parentUsers)
           .set({
@@ -584,6 +605,9 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
                 eq(parentRefreshTokens.isRevoked, false)
               )
             );
+          await tx.update(childDeviceTokens)
+            .set({ isRevoked: true, revokedAt: sql`NOW()`, revocationReason: 'parent_suspended' })
+            .where(and(eq(childDeviceTokens.parentId, parent.id), eq(childDeviceTokens.isRevoked, false)));
         }
 
         // Record mandatory audit within transaction boundary
@@ -611,6 +635,8 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
           });
         }
       });
+      if (parentDisappeared) return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Parent account not found' });
+      if (statusChangedConcurrently) return reply.status(409).send({ statusCode: 409, error: 'Conflict', message: `Parent account is already ${targetStatus}` });
     } catch (err: any) {
       app.log.error({ err: err?.message, parentId, targetStatus }, 'Parent account status mutation failed');
       return reply.status(500).send({
@@ -628,6 +654,139 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         status: targetStatus,
       },
       message: `Parent account successfully ${targetStatus === 'suspended' ? 'suspended' : 'reactivated'}`,
+    });
+  });
+
+  const unlockPasswordLoginSchema = z.object({
+    reason: z.string().trim().min(10, 'Unlock reason must be at least 10 characters').max(500),
+    identityVerified: z.literal(true, {
+      errorMap: () => ({ message: 'Identity verification confirmation is required before unlocking password sign-in' }),
+    }),
+    verificationReference: z.string().trim().max(120).optional(),
+  });
+
+  /**
+   * POST /parents/:id/unlock-password-login
+   * Clears a terminal password-login lock after support verification.
+   * Requires Super Admin role, CSRF token, and a documented 10-500 char reason.
+   */
+  app.post('/parents/:id/unlock-password-login', async (request, reply) => {
+    if (request.adminUser?.role !== 'super_admin') {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'Only Super Administrators can unlock parent password-based login',
+      });
+    }
+
+    const csrfHeader = request.headers['x-csrf-token'];
+    if (
+      !csrfHeader ||
+      typeof csrfHeader !== 'string' ||
+      !request.adminSession ||
+      !constantTimeCompare(sha256(csrfHeader), request.adminSession.csrfTokenHash)
+    ) {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'CSRF token missing or invalid',
+      });
+    }
+
+    const paramParsed = idParamSchema.safeParse(request.params);
+    if (!paramParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid parent ID format (must be UUID)',
+      });
+    }
+
+    const bodyParsed = unlockPasswordLoginSchema.safeParse(request.body);
+    if (!bodyParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: bodyParsed.error.issues[0]?.message || 'Valid unlock reason is required',
+      });
+    }
+
+    const parentId = paramParsed.data.id;
+    const { reason, verificationReference } = bodyParsed.data;
+
+    const [parent] = await db
+      .select({
+        id: parentUsers.id,
+        email: parentUsers.email,
+        status: parentUsers.status,
+      })
+      .from(parentUsers)
+      .where(eq(parentUsers.id, parentId))
+      .limit(1);
+
+    if (!parent) {
+      return reply.status(404).send({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Parent account not found',
+      });
+    }
+
+    try {
+      await db.transaction(async (tx) => {
+        await tx.insert(adminControlAuditLogs).values({
+          adminId: request.adminUser?.id || null,
+          action: 'parent_password_login_unlocked',
+          targetType: 'parent',
+          targetId: parent.id,
+          severity: 'warning',
+          ipAddress: request.ip ? request.ip.slice(0, 45) : null,
+          userAgent: request.headers['user-agent'] || null,
+          metadata: {
+            reason,
+            identityVerified: true,
+            ...(verificationReference ? { verificationReference } : {}),
+            unlockedBy: request.adminUser?.id || null,
+            unlockedAt: new Date().toISOString(),
+          },
+        });
+
+        await clearTerminalPasswordLockInTx(tx, {
+          normalizedEmail: parent.email.toLowerCase().trim(),
+          actor: 'admin_support',
+          adminId: request.adminUser!.id,
+          reason,
+        });
+      });
+    } catch (err: any) {
+      app.log.error({ err: err?.message, parentId }, 'Failed to atomically persist support unlock and audit log');
+      return reply.status(500).send({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Failed to record mandatory audit log and unlock password sign-in',
+      });
+    }
+
+    // Best-effort security notification to account owner
+    try {
+      if (typeof (emailService as any)?.sendMail === 'function') {
+        await (emailService as any).sendMail({
+          to: parent.email,
+          subject: 'Security Notice: Password Sign-In Unlocked',
+          text: 'Your Parental Control account password sign-in lock was cleared following support verification. If you did not request this, reset your password immediately.',
+        });
+      }
+    } catch {
+      // Non-fatal notification failure
+    }
+
+    return reply.send({
+      success: true,
+      parent: {
+        id: parent.id,
+        email: parent.email,
+      },
+      message: 'Parent password-based login lock cleared.',
     });
   });
 
@@ -690,7 +849,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         isCharging: childDevices.isCharging,
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
-        knoxActive: childDevices.knoxActive,
         lastSeenAt: childDevices.lastSeenAt,
       })
       .from(childDevices)
@@ -776,7 +934,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         isCharging: childDevices.isCharging,
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
-        knoxActive: childDevices.knoxActive,
         lastSeenAt: childDevices.lastSeenAt,
       })
       .from(childDevices)
@@ -836,7 +993,6 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
         isCharging: childDevices.isCharging,
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
-        knoxActive: childDevices.knoxActive,
         lastSeenAt: childDevices.lastSeenAt,
       })
       .from(childDevices)
@@ -880,6 +1036,184 @@ export const adminDashboardRoutes: FastifyPluginAsync = async (app: FastifyInsta
       ...device,
       isOnline,
     });
+  });
+
+  const revokeDeviceBodySchema = z.object({
+    expectedParentId: z.string().uuid().optional(),
+    reason: z.string().trim().min(3).max(500).optional(),
+  });
+
+  const deviceIdParamSchema = z.object({
+    deviceId: z.string().uuid('Invalid device ID format (must be UUID)'),
+  });
+
+  /**
+   * POST /devices/:deviceId/revoke
+   * Explicitly revokes a single child device association (sets isUnpaired = true, revokes child tokens)
+   * without suspending the parent account or unbinding sibling devices.
+   */
+  app.post('/devices/:deviceId/revoke', async (request, reply) => {
+    const csrfHeader = request.headers['x-csrf-token'];
+    if (
+      !csrfHeader ||
+      typeof csrfHeader !== 'string' ||
+      !request.adminSession ||
+      !constantTimeCompare(sha256(csrfHeader), request.adminSession.csrfTokenHash)
+    ) {
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'CSRF token missing or invalid',
+      });
+    }
+
+    const paramParsed = deviceIdParamSchema.safeParse(request.params);
+    if (!paramParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid device ID format (must be UUID)',
+      });
+    }
+
+    const bodyParsed = revokeDeviceBodySchema.safeParse(request.body || {});
+    if (!bodyParsed.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: bodyParsed.error.issues[0]?.message || 'Invalid revocation payload',
+      });
+    }
+
+    const { deviceId } = paramParsed.data;
+    const reason = bodyParsed.data.reason || 'Admin revoked child device association';
+
+    try {
+      let notFound = false;
+      let alreadyUnpaired = false;
+      let associationChanged = false;
+
+      const [deviceSnapshot] = await db
+        .select({ id: childDevices.id, parentId: childDevices.parentId, bindingCompletedAt: childDevices.bindingCompletedAt })
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceId))
+        .limit(1);
+
+      if (!deviceSnapshot) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
+
+      if (bodyParsed.data.expectedParentId && bodyParsed.data.expectedParentId !== deviceSnapshot.parentId) {
+        return reply.status(409).send({ statusCode: 409, message: 'Device association changed; refresh before revoking' });
+      }
+      await db.transaction(async (tx) => {
+        await tx.select({ id: parentUsers.id }).from(parentUsers)
+          .where(eq(parentUsers.id, deviceSnapshot.parentId)).for('update').limit(1);
+        // Pairing and retirement lock sessions before device rows; keep the same order here.
+        await tx
+          .select({ id: pairingSessions.id })
+          .from(pairingSessions)
+          .where(and(eq(pairingSessions.childDeviceId, deviceSnapshot.id), inArray(pairingSessions.status, ['pending', 'connecting'])))
+          .orderBy(desc(pairingSessions.createdAt))
+          .for('update');
+
+        const [lockedDevice] = await tx
+          .select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired, bindingCompletedAt: childDevices.bindingCompletedAt })
+          .from(childDevices)
+          .where(eq(childDevices.id, deviceSnapshot.id))
+          .for('update')
+          .limit(1);
+
+        if (!lockedDevice) {
+          notFound = true;
+          return;
+        }
+        if (lockedDevice.parentId !== deviceSnapshot.parentId ||
+            lockedDevice.bindingCompletedAt?.getTime() !== deviceSnapshot.bindingCompletedAt?.getTime()) {
+          associationChanged = true;
+          return;
+        }
+        if (lockedDevice.isUnpaired) {
+          alreadyUnpaired = true;
+          return;
+        }
+
+        const now = new Date();
+        await tx
+          .update(childDeviceTokens)
+          .set({ isRevoked: true, revokedAt: now, revocationReason: 'admin_association_revoked' })
+          .where(and(eq(childDeviceTokens.deviceId, lockedDevice.id), eq(childDeviceTokens.isRevoked, false)));
+
+        await tx
+          .update(childDevices)
+          .set({ isUnpaired: true, unpairedAt: now })
+          .where(eq(childDevices.id, lockedDevice.id));
+
+        await tx
+          .update(pairingSessions)
+          .set({ status: 'canceled', qrClaimHash: null })
+          .where(and(eq(pairingSessions.childDeviceId, lockedDevice.id), inArray(pairingSessions.status, ['pending', 'connecting'])));
+
+        if (auditOverrideForTest) {
+          await auditOverrideForTest({
+            adminId: request.adminUser?.id || null,
+            action: 'child_association_revoked',
+            targetType: 'device',
+            targetId: lockedDevice.id,
+            severity: 'warning',
+            ipAddress: request.ip,
+            userAgent: request.headers['user-agent'],
+            metadata: { parentId: lockedDevice.parentId, reason },
+          });
+        } else {
+          await tx.insert(adminControlAuditLogs).values({
+            adminId: request.adminUser?.id || null,
+            action: 'child_association_revoked',
+            targetType: 'device',
+            targetId: lockedDevice.id,
+            severity: 'warning',
+            ipAddress: request.ip ? request.ip.slice(0, 45) : null,
+            userAgent: request.headers['user-agent'] || null,
+            metadata: { parentId: lockedDevice.parentId, reason },
+          });
+        }
+      });
+
+      if (notFound) {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
+      if (associationChanged) {
+        return reply.status(409).send({ statusCode: 409, message: 'Device association changed; refresh before revoking' });
+      }
+      if (alreadyUnpaired) {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Device association is already revoked',
+        });
+      }
+
+      return reply.status(200).send({
+        success: true,
+        deviceId,
+        status: 'unpaired',
+        message: 'Child device association revoked',
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Failed to revoke device association with mandatory audit persistence',
+      });
+    }
   });
 
   /**

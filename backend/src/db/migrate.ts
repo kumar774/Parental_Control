@@ -19,6 +19,8 @@ export interface ObjectGuarantee {
   role?: string;
   privilege?: string;
   disallowedPrivilege?: string;
+  definitionIncludes?: string[];
+  retiredIn?: string;
 }
 
 export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
@@ -108,7 +110,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
   '0004_parental_admin_user_status_update.sql': [
     { type: 'column', table: 'users', name: 'updated_at' },
     { type: 'table', name: 'parent_refresh_tokens' },
-    { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_hash' },
+    { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_hash', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_parent' },
     { type: 'index', table: 'parent_refresh_tokens', name: 'idx_parent_refresh_tokens_expires' },
     { type: 'constraint', table: 'parent_refresh_tokens', name: 'parent_refresh_tokens_token_hash_unique' },
@@ -127,7 +129,7 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_lookup' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_parent' },
     { type: 'index', table: 'parent_verification_tokens', name: 'idx_parent_verification_tokens_expires' },
-    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check' },
+    { type: 'constraint', table: 'parent_verification_tokens', name: 'parent_verification_tokens_type_check', definitionIncludes: ['password_reset', 'email_verification'], retiredIn: '0028_add_password_reset_grant_type.sql' },
   ],
   '0008_system_smtp_settings.sql': [
     { type: 'table', name: 'system_smtp_settings' },
@@ -139,28 +141,28 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'table', name: 'pairing_sessions' },
     { type: 'column', table: 'system_app_settings', name: 'google_auth_enabled' },
     { type: 'column', table: 'system_app_settings', name: 'child_app_download_url' },
-    { type: 'column', table: 'pairing_sessions', name: 'pairing_code' },
-    { type: 'column', table: 'pairing_sessions', name: 'qr_payload' },
-    { type: 'column', table: 'pairing_sessions', name: 'expires_at' },
+    { type: 'column', table: 'pairing_sessions', name: 'pairing_code', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'qr_payload', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'expires_at', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'column', table: 'users', name: 'google_id' },
     { type: 'column', table: 'users', name: 'auth_provider' },
     { type: 'column', table: 'users', name: 'password_hash', isNullable: 'YES' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_code' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_code', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_parent' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_expires' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_expires', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'constraint', table: 'pairing_sessions', name: 'pairing_sessions_status_check' },
   ],
   '0010_pairing_security_and_consent.sql': [
-    { type: 'table', name: 'parent_consents' },
-    { type: 'column', table: 'parent_consents', name: 'parent_id' },
-    { type: 'column', table: 'parent_consents', name: 'consent_type' },
-    { type: 'column', table: 'parent_consents', name: 'policy_version' },
-    { type: 'column', table: 'pairing_sessions', name: 'polling_token' },
-    { type: 'column', table: 'pairing_sessions', name: 'issued_device_token' },
+    { type: 'table', name: 'parent_consents', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'parent_consents', name: 'parent_id', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'parent_consents', name: 'consent_type', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'parent_consents', name: 'policy_version', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'polling_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'issued_device_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
     { type: 'column', table: 'pairing_sessions', name: 'claimed_at' },
     { type: 'column', table: 'pairing_sessions', name: 'parent_id', isNullable: 'YES' },
-    { type: 'index', table: 'parent_consents', name: 'idx_parent_consents_parent' },
-    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_polling_token' },
+    { type: 'index', table: 'parent_consents', name: 'idx_parent_consents_parent', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'index', table: 'pairing_sessions', name: 'idx_pairing_sessions_polling_token', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
   ],
   '0011_child_device_tokens_and_lifecycle.sql': [
     { type: 'table', name: 'child_device_tokens' },
@@ -172,21 +174,133 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
     { type: 'column', table: 'child_devices', name: 'is_unpaired' },
     { type: 'column', table: 'child_devices', name: 'unpaired_at' },
     { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_device' },
-    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_hash' },
+    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_hash', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_jti' },
     { type: 'index', table: 'child_devices', name: 'idx_child_devices_unpaired' },
   ],
   '0012_mutual_enrollment.sql': [
     { type: 'index', table: 'child_devices', name: 'child_devices_active_installation' },
     { type: 'column', table: 'child_devices', name: 'setup_step' },
-    { type: 'column', table: 'pairing_sessions', name: 'ack_hash' },
-    { type: 'column', table: 'pairing_sessions', name: 'child_policy_version' },
+    { type: 'column', table: 'pairing_sessions', name: 'ack_hash', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
+    { type: 'column', table: 'pairing_sessions', name: 'child_policy_version', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
     { type: 'column', table: 'system_app_settings', name: 'registration_enabled' },
-    { type: 'column', table: 'system_app_settings', name: 'pairing_code_expiry_seconds' },
+    { type: 'column', table: 'system_app_settings', name: 'pairing_code_expiry_seconds', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
     { type: 'column', table: 'system_app_settings', name: 'parent_app_download_url' },
   ],
   '0013_enrollment_lifecycle_and_concurrency.sql': [
-    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_manual_code_per_parent' },
+    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_manual_code_per_parent', retiredIn: '0015_pairing_architecture_and_cleanup.sql' },
+  ],
+  '0014_permanent_binding_code_and_association.sql': [
+    { type: 'column', table: 'users', name: 'binding_code', isNullable: 'NO' },
+    { type: 'constraint', table: 'users', name: 'users_binding_code_unique' },
+    { type: 'column', table: 'child_devices', name: 'binding_completed_at' },
+    { type: 'index', table: 'child_devices', name: 'idx_child_devices_binding_completed' },
+  ],
+  '0015_pairing_architecture_and_cleanup.sql': [
+    { type: 'column', table: 'child_devices', name: 'android_device_id' },
+    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_pending_per_parent', retiredIn: '0016_complete_pairing_lifecycle_and_cleanup.sql' },
+  ],
+  '0016_complete_pairing_lifecycle_and_cleanup.sql': [
+    { type: 'constraint', table: 'users', name: 'users_binding_code_format_check', definitionIncludes: ['^[0-9]{9}$'] },
+    { type: 'index', table: 'pairing_sessions', name: 'pairing_sessions_one_active_per_parent' },
+  ],
+  '0017_child_device_restore_credentials.sql': [
+    { type: 'table', name: 'child_device_restore_credentials', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table', name: 'child_restore_challenges', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'child_device_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'parent_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'credential_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'public_key', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_brand', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'device_model', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_device_restore_credentials', name: 'android_device_id', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_restore_challenges', name: 'challenge', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'column', table: 'child_restore_challenges', name: 'purpose', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_device_active', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_device_restore_credentials', name: 'idx_child_restore_credentials_user_handle', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'index', table: 'child_restore_challenges', name: 'idx_child_restore_challenges_expiry', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table_privilege', table: 'child_device_restore_credentials', role: 'parental_admin', privilege: 'SELECT', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+    { type: 'table_privilege', table: 'child_restore_challenges', role: 'parental_admin', privilege: 'UPDATE', retiredIn: '0020_retire_webauthn_recovery_tables.sql' },
+  ],
+  '0018_child_token_pairing_session.sql': [
+    { type: 'column', table: 'child_device_tokens', name: 'pairing_session_id', isNullable: 'YES' },
+    { type: 'index', table: 'child_device_tokens', name: 'idx_child_device_tokens_pairing_session' },
+  ],
+  '0019_child_device_consent.sql': [
+    { type: 'table', name: 'child_device_consents', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'child_device_consents', name: 'child_device_id', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'child_device_consents', name: 'policy_version', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'column', table: 'child_device_consents', name: 'consented_at', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'constraint', table: 'child_device_consents', name: 'child_device_consents_device_policy_unique', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'index', table: 'child_device_consents', name: 'idx_child_device_consents_device', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'SELECT', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+    { type: 'table_privilege', table: 'child_device_consents', role: 'parental_admin', privilege: 'INSERT', retiredIn: '0023_consolidate_consents_and_token_cleanup.sql' },
+  ],
+  '0020_retire_webauthn_recovery_tables.sql': [],
+  '0021_pairing_session_qr_claim.sql': [
+    { type: 'column', table: 'pairing_sessions', name: 'qr_claim_hash', isNullable: 'YES' },
+  ],
+  '0022_child_device_details.sql': [
+    { type: 'column', table: 'child_devices', name: 'device_brand', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'manufacturer', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'mac_address', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'mdm_type', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'channel', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'country_code', isNullable: 'YES' },
+    { type: 'index', table: 'child_devices', name: 'idx_child_devices_android_id' },
+  ],
+  '0023_consolidate_consents_and_token_cleanup.sql': [
+    { type: 'table', name: 'consents' },
+    { type: 'column', table: 'consents', name: 'subject_type', isNullable: 'NO' },
+    { type: 'column', table: 'consents', name: 'parent_id', isNullable: 'YES' },
+    { type: 'column', table: 'consents', name: 'child_device_id', isNullable: 'YES' },
+    { type: 'column', table: 'consents', name: 'consent_type', isNullable: 'NO' },
+    { type: 'column', table: 'consents', name: 'policy_version', isNullable: 'NO' },
+    { type: 'column', table: 'consents', name: 'consented_at', isNullable: 'NO' },
+    { type: 'index', table: 'consents', name: 'idx_consents_parent' },
+    { type: 'index', table: 'consents', name: 'idx_consents_child_device' },
+    { type: 'index', table: 'consents', name: 'consents_child_device_policy_unique' },
+    { type: 'table_privilege', table: 'consents', role: 'parental_admin', privilege: 'SELECT' },
+    { type: 'table_privilege', table: 'consents', role: 'parental_admin', privilege: 'INSERT' },
+    { type: 'table_privilege', table: 'consents', role: 'parental_admin', privilege: 'DELETE' },
+  ],
+  '0024_child_widevine_id.sql': [
+    { type: 'column', table: 'child_devices', name: 'widevine_id', isNullable: 'YES' },
+    { type: 'index', table: 'child_devices', name: 'idx_child_devices_widevine_id' },
+  ],
+  '0025_parent_login_security_hardening.sql': [
+    { type: 'column', table: 'users', name: 'password_login_locked_at', isNullable: 'YES' },
+    { type: 'column', table: 'users', name: 'password_login_lock_reason', isNullable: 'YES' },
+    { type: 'column', table: 'users', name: 'password_login_unlocked_at', isNullable: 'YES' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_expires_at' },
+  ],
+  '0026_parent_login_security_state_machine.sql': [
+    { type: 'table', name: 'parent_login_security_states', retiredIn: '0027_consolidate_parent_login_security.sql' },
+    { type: 'table', name: 'parent_login_reservations', retiredIn: '0027_consolidate_parent_login_security.sql' },
+    { type: 'column', table: 'parent_refresh_tokens', name: 'session_family_id', isNullable: 'YES' },
+    { type: 'index', table: 'parent_login_security_states', name: 'idx_plss_retention_expires_at', retiredIn: '0027_consolidate_parent_login_security.sql' },
+    { type: 'index', table: 'parent_login_reservations', name: 'idx_plr_expires_at', retiredIn: '0027_consolidate_parent_login_security.sql' },
+  ],
+  '0027_consolidate_parent_login_security.sql': [
+    { type: 'column', table: 'parent_rate_limits', name: 'blocked_until', isNullable: 'NO' },
+    { type: 'column', table: 'parent_rate_limits', name: 'last_failed_at', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'state_generation', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'record_type', isNullable: 'NO' },
+    { type: 'column', table: 'parent_rate_limits', name: 'reservation_owner_key', isNullable: 'YES' },
+    { type: 'column', table: 'parent_rate_limits', name: 'binding_fingerprint', isNullable: 'YES' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_type_expires' },
+    { type: 'index', table: 'parent_rate_limits', name: 'idx_parent_rate_limits_res_owner_exp' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_record_type_check' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_count_nonneg_check' },
+    { type: 'constraint', table: 'parent_rate_limits', name: 'parent_rate_limits_reservation_owner_check' },
+  ],
+  '0028_add_password_reset_grant_type.sql': [
+    {
+      type: 'constraint',
+      table: 'parent_verification_tokens',
+      name: 'parent_verification_tokens_type_v2_check',
+      definitionIncludes: ['password_reset', 'password_reset_grant', 'email_verification'],
+    },
   ],
 };
 
@@ -223,7 +337,7 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
     }
     if (obj.type === 'constraint') {
       const res = await client.query(
-        `SELECT 1 FROM pg_constraint con
+        `SELECT pg_get_constraintdef(con.oid) AS def FROM pg_constraint con
          JOIN pg_class c ON c.oid = con.conrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND con.conname = $1
@@ -231,7 +345,12 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
            AND con.convalidated = true LIMIT 1;`,
         [obj.name, obj.table || null]
       );
-      return res.rows.length > 0;
+      if (res.rows.length === 0) return false;
+      if (obj.definitionIncludes && obj.definitionIncludes.length > 0) {
+        const def = String(res.rows[0].def || '').toLowerCase();
+        return obj.definitionIncludes.every((token) => def.includes(token.toLowerCase()));
+      }
+      return true;
     }
     if (obj.type === 'trigger') {
       const tableExists = await client.query(
@@ -364,7 +483,37 @@ export async function checkObjectExists(client: any, obj: ObjectGuarantee): Prom
   }
 }
 
-export async function runMigrations(customClient?: any) {
+export async function isMigrationRetiredSatisfied(
+  client: any,
+  retiringMigration: string,
+  appliedSet: Set<string>
+): Promise<boolean> {
+  const authoritativeSuccessors: Record<string, string[]> = {
+    '0015_pairing_architecture_and_cleanup.sql': [
+      '0016_complete_pairing_lifecycle_and_cleanup.sql',
+    ],
+  };
+  const acceptedRecords = [retiringMigration, ...(authoritativeSuccessors[retiringMigration] ?? [])];
+  if (acceptedRecords.some((name) => appliedSet.has(name))) {
+    return true;
+  }
+  try {
+    const trackingCheck = await client.query(
+      `SELECT name FROM public.schema_migrations WHERE name = ANY($1::text[]) LIMIT 1;`,
+      [acceptedRecords]
+    );
+    if (trackingCheck.rows.length > 0) {
+      appliedSet.add(trackingCheck.rows[0].name);
+      return true;
+    }
+  } catch {
+    // schema_migrations may not be queryable yet in rare bootstrap cases
+  }
+
+  return false;
+}
+
+export async function runMigrations(customClient?: any, options: { repairMissingQrClaimColumn?: boolean } = {}) {
   if (process.env.NODE_ENV === 'test') {
     const expectedRunId = process.env.AUTH001_TEST_DATABASE_RUN_ID;
     const verifiedRunId = (process as NodeJS.Process & { [key: symbol]: string | undefined })[
@@ -482,15 +631,13 @@ export async function runMigrations(customClient?: any) {
     `);
 
     const appliedRes = await client.query('SELECT name FROM public.schema_migrations;');
-    const appliedSet = new Set(appliedRes.rows.map((r: { name: string }) => r.name));
+    const appliedSet = new Set<string>(appliedRes.rows.map((r: { name: string }) => r.name));
 
     // Baseline detection: strictly verify EVERY guaranteed schema object for each migration.
     // Never mark a migration as applied if it is missing guaranteed objects.
     // If a migration is partially present, fail closed with a clear FATAL error.
     for (const [scriptName, guarantees] of Object.entries(MIGRATION_GUARANTEES)) {
-      if (appliedSet.has(scriptName)) {
-        continue;
-      }
+      const recordedApplied = appliedSet.has(scriptName);
 
       let passedCount = 0;
       const missingObjects: string[] = [];
@@ -499,8 +646,38 @@ export async function runMigrations(customClient?: any) {
         const exists = await checkObjectExists(client, guarantee);
         if (exists) {
           passedCount++;
+        } else if (guarantee.retiredIn && await isMigrationRetiredSatisfied(client, guarantee.retiredIn, appliedSet)) {
+          // Object was intentionally retired or superseded by a subsequent applied migration
+          passedCount++;
         } else {
           missingObjects.push(`${guarantee.type} ${guarantee.table ? guarantee.table + '.' : ''}${guarantee.name || guarantee.role || ''}`);
+        }
+      }
+
+      // The 0021 additive migration may be recorded in an older local database
+      // although its column is missing. Only an explicit migrator invocation may
+      // repair this exact absent column; all other drift still fails closed.
+      if (scriptName === '0021_pairing_session_qr_claim.sql' && recordedApplied && passedCount === 0
+        && options.repairMissingQrClaimColumn) {
+        const catalog = await client.query(
+          "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pairing_sessions' AND column_name = 'qr_claim_hash'"
+        );
+        if (catalog.rows.length === 0) {
+          const repairSql = fs.readFileSync(path.resolve(__dirname, '../../drizzle', scriptName), 'utf8');
+          await client.query('BEGIN');
+          try {
+            await client.query(repairSql);
+            const guarantee = guarantees[0];
+            if (!guarantee || !(await checkObjectExists(client, guarantee))) {
+              throw new Error('[Migration Runner] QR claim column repair verification failed.');
+            }
+            await client.query('COMMIT');
+            console.log('[Migration Runner] Repaired missing 0021 QR claim column; existing migration record preserved.');
+          } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+          }
+          continue;
         }
       }
 
@@ -529,6 +706,20 @@ export async function runMigrations(customClient?: any) {
       }
 
       if (passedCount === guarantees.length && guarantees.length > 0) {
+        if (scriptName === '0027_consolidate_parent_login_security.sql') {
+          const leftover = await client.query(
+            `SELECT table_name FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('parent_login_security_states', 'parent_login_reservations');`
+          );
+          if (leftover.rows.length > 0) {
+            const names = leftover.rows.map((r: any) => r.table_name).join(', ');
+            throw new Error(
+              `[Migration Runner FATAL] Retired tables still present after ${scriptName}: ${names}.`
+            );
+          }
+        }
+        if (recordedApplied) continue;
         // All guaranteed schema objects are present in the database.
         // Record as legitimately baselined in schema_migrations.
         await client.query(
@@ -536,11 +727,26 @@ export async function runMigrations(customClient?: any) {
           [scriptName]
         );
         appliedSet.add(scriptName);
-      } else if ((passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
+      } else if (guarantees.length === 0 && recordedApplied) {
+        if (scriptName === '0020_retire_webauthn_recovery_tables.sql') {
+          const leftover = await client.query(
+            `SELECT table_name FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('child_restore_challenges', 'child_device_restore_credentials');`
+          );
+          if (leftover.rows.length > 0) {
+            const names = leftover.rows.map((r: any) => r.table_name).join(', ');
+            throw new Error(
+              `[Migration Runner FATAL] Retired tables still present after ${scriptName}: ${names}.`
+            );
+          }
+        }
+        continue;
+      } else if (recordedApplied || (passedCount > 0 && passedCount < guarantees.length) || partialNameMatches.length > 0) {
         // Incomplete / partial migration state detected!
         // Never mark as completed; fail closed.
         throw new Error(
-          `[Migration Runner FATAL] Incomplete schema detected for ${scriptName}: ` +
+          `[Migration Runner FATAL] ${recordedApplied ? 'Recorded migration schema drift' : 'Incomplete schema detected'} for ${scriptName}: ` +
           `${passedCount}/${guarantees.length} guaranteed schema objects exist. ` +
           `Missing: ${missingObjects.join(', ')}. ` +
           (partialNameMatches.length > 0 ? `Partial catalog conflicts: ${partialNameMatches.join(', ')}. ` : '') +
@@ -571,6 +777,58 @@ export async function runMigrations(customClient?: any) {
 
       await client.query('BEGIN');
       try {
+        if (file === '0027_consolidate_parent_login_security.sql') {
+          // Pre-migration compatibility: deduplicate multi-HMAC rows per parent_id so 0027 INSERT...ON CONFLICT never updates a target row twice
+          await client.query(`
+            DO $$
+            BEGIN
+              IF to_regclass('public.parent_login_security_states') IS NOT NULL THEN
+                WITH ranked AS (
+                  SELECT
+                    email_hmac,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY parent_id
+                      ORDER BY (terminal_locked_at IS NOT NULL) DESC, blocked_until DESC, failed_attempts DESC, reset_generation DESC, email_hmac ASC
+                    ) AS rn,
+                    MAX(failed_attempts) OVER (PARTITION BY parent_id) AS max_failed_attempts,
+                    MAX(last_failed_at) OVER (PARTITION BY parent_id) AS max_last_failed_at,
+                    MAX(blocked_until) OVER (PARTITION BY parent_id) AS max_blocked_until,
+                    MAX(retention_expires_at) OVER (PARTITION BY parent_id) AS max_retention_expires_at,
+                    MAX(terminal_locked_at) OVER (PARTITION BY parent_id) AS max_terminal_locked_at,
+                    MAX(terminal_lock_reason) OVER (PARTITION BY parent_id) AS any_lock_reason,
+                    MAX(reset_generation) OVER (PARTITION BY parent_id) AS max_reset_generation
+                  FROM parent_login_security_states
+                  WHERE parent_id IS NOT NULL
+                )
+                UPDATE parent_login_security_states s
+                SET
+                  failed_attempts = r.max_failed_attempts,
+                  last_failed_at = r.max_last_failed_at,
+                  blocked_until = r.max_blocked_until,
+                  retention_expires_at = r.max_retention_expires_at,
+                  terminal_locked_at = r.max_terminal_locked_at,
+                  terminal_lock_reason = COALESCE(s.terminal_lock_reason, r.any_lock_reason),
+                  reset_generation = r.max_reset_generation
+                FROM ranked r
+                WHERE s.email_hmac = r.email_hmac AND r.rn = 1;
+
+                WITH ranked_del AS (
+                  SELECT
+                    email_hmac,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY parent_id
+                      ORDER BY (terminal_locked_at IS NOT NULL) DESC, blocked_until DESC, failed_attempts DESC, reset_generation DESC, email_hmac ASC
+                    ) AS rn
+                  FROM parent_login_security_states
+                  WHERE parent_id IS NOT NULL
+                )
+                DELETE FROM parent_login_security_states s
+                USING ranked_del r
+                WHERE s.email_hmac = r.email_hmac AND r.rn > 1;
+              END IF;
+            END $$;
+          `);
+        }
         await client.query(sql);
         await client.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [file]);
         await client.query('COMMIT');
@@ -601,7 +859,7 @@ export async function runMigrations(customClient?: any) {
 
 // Allow direct execution: `tsx src/db/migrate.ts`
 if (process.argv[1] && process.argv[1].endsWith('migrate.ts')) {
-  runMigrations()
+  runMigrations(undefined, { repairMissingQrClaimColumn: process.argv.includes('--repair-missing-qr-claim-column') })
     .then(async ({ appliedCount }) => {
       console.log(`[Migration Runner] Finished successfully (${appliedCount} applied).`);
       await pool.end().catch(() => {});

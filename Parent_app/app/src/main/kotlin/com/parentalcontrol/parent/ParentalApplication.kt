@@ -9,6 +9,7 @@ class ParentalApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         ParentalDatabase.initialize(this)
+        FastifyRestClient.shared.appContext = applicationContext
 
         // Modder & tampering defense: Disable WebView debugging
         try {

@@ -258,8 +258,11 @@ class DatabaseAndLocalStorageUnitTest {
 
     @Test
     fun testAuthRepositoryResetPasswordAndVerifyEmail() = runBlocking {
-        val resetResult = authRepo.resetPassword("parent@test.com", "123456", "NewSecurePassword2026!")
-        assertTrue("resetPassword must succeed: ${resetResult.exceptionOrNull()?.message}", resetResult.isSuccess)
+        val rawOtpReject = authRepo.resetPassword("parent@test.com", "123456", "NewSecurePassword2026!")
+        assertFalse("Raw 6-digit OTP must be rejected by grant-only resetPassword", rawOtpReject.isSuccess)
+
+        val resetResult = authRepo.resetPassword("parent@test.com", "a".repeat(64), "NewSecurePassword2026!")
+        assertTrue("resetPassword must succeed with 64-hex resetToken: ${resetResult.exceptionOrNull()?.message}", resetResult.isSuccess)
         assertTrue(resetResult.getOrThrow().contains("password has been reset"))
 
         val verifyResult = authRepo.verifyEmailOtp("parent@test.com", "123456")
@@ -351,5 +354,20 @@ class DatabaseAndLocalStorageUnitTest {
         assertEquals("req-1", req.id)
         assertEquals("m-1", medal.id)
         assertEquals("e-1", speed.id)
+    }
+
+    @Test
+    fun testHasCompletedOnboardingPersistenceAndClearSession() {
+        val mmkv = database.mmkv
+        assertFalse("New database instance defaults hasCompletedOnboarding to false", mmkv.hasCompletedOnboarding)
+
+        mmkv.hasCompletedOnboarding = true
+        assertTrue("Setting hasCompletedOnboarding must persist true", mmkv.hasCompletedOnboarding)
+
+        mmkv.accessToken = "sample-token"
+        mmkv.clearSession()
+
+        assertNull("clearSession clears accessToken", mmkv.accessToken)
+        assertTrue("clearSession must preserve hasCompletedOnboarding flag", mmkv.hasCompletedOnboarding)
     }
 }

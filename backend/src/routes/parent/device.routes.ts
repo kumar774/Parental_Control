@@ -1,21 +1,19 @@
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { eq, and, or, gt, isNull, count, sql, desc } from 'drizzle-orm';
+import { eq, and, inArray, isNotNull, count, sql, desc } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  approveParent,
-  bindingCode,
-  cancelParentEnrollment,
   consentFor,
   deliveryWindow,
   enrollmentStatus,
-  getOrCreateParentPairCode,
+  getOrCreatePermanentBindCode,
+  bindDeviceByHardware,
+  pairingEventBus,
   isDeliveryExpired,
-  previewChildQr,
   retireExpiredUnacknowledgedSession,
 } from '../../services/enrollment.service';
 import { createParentRateLimiter } from '../../middleware/parent-rate-limiter';
 import { db } from '../../db/index';
-import { childDevices, pairingSessions, parentConsents, childDeviceTokens } from '../../db/schema/parental-control';
+import { childDevices, pairingSessions, consents, childDeviceTokens, parentUsers } from '../../db/schema/parental-control';
 import { requireParentAuth } from '../../middleware/parent-auth.guard';
 
 const deviceQuerySchema = z.object({
@@ -35,8 +33,7 @@ const deviceQuerySchema = z.object({
   }, z.number().int().min(1).max(50).default(20)),
 });
 
-const approvalLimiter = createParentRateLimiter({windowSeconds:900,maxRequests:30,prefix:'rl:parent_enrollment'});
-const parentPairStatusRateLimiter = createParentRateLimiter({windowSeconds:60,maxRequests:60,prefix:'rl:parent_pair_status'});
+const approvalLimiter = createParentRateLimiter({windowSeconds:60,maxRequests:5,cooldownSeconds:120,prefix:'rl:parent_enrollment'});
 const setupInput = z.object({
   setupStep: z.union([z.literal(3),z.literal(4)]),
   nickname: z.string().trim().min(1).max(100).nullable().optional(),
@@ -46,8 +43,20 @@ const setupInput = z.object({
 }).strict();
 
 export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
-  app.setErrorHandler((err: any, _request, reply) => {
+  app.setErrorHandler((err: any, request, reply) => {
     const statusCode = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+    if (statusCode >= 500) {
+      // Avoid exposing database internals while preserving existing HTTP failure semantics.
+      const dbCode = err.code ?? err.cause?.code;
+      request.log.error({ code: dbCode, route: request.routeOptions.url }, 'Enrollment request failed');
+      const unavailable = dbCode === '42703' || dbCode === '42P01';
+      return reply.status(unavailable ? 503 : statusCode).send({
+        statusCode: unavailable ? 503 : statusCode,
+        error: unavailable ? 'Service Unavailable' : 'Internal Server Error',
+        message: 'Pairing service temporarily unavailable. Please try again.',
+        ...(unavailable ? { code: 'PAIRING_SCHEMA_UNAVAILABLE' } : {}),
+      });
+    }
     return reply.status(statusCode).send({
       statusCode,
       error: statusCode === 404 ? 'Not Found' : statusCode === 409 ? 'Conflict' : statusCode === 410 ? 'Gone' : statusCode === 403 ? 'Forbidden' : statusCode === 400 ? 'Bad Request' : 'Error',
@@ -68,9 +77,11 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     const page = parsedQuery.page;
     const pageSize = parsedQuery.pageSize;
 
-    const visibleDevices = and(eq(childDevices.parentId, parent.id), eq(childDevices.isUnpaired, false),
-      or(isNull(childDevices.installationId),sql`EXISTS (SELECT 1 FROM ${pairingSessions}
-        WHERE ${pairingSessions.childDeviceId} = ${childDevices.id} AND ${pairingSessions.acknowledgedAt} IS NOT NULL)`));
+    const visibleDevices = and(
+      eq(childDevices.parentId, parent.id),
+      eq(childDevices.isUnpaired, false),
+      isNotNull(childDevices.bindingCompletedAt)
+    );
 
     const [totalRes] = await db
       .select({ total: count() })
@@ -95,7 +106,6 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         isCharging: childDevices.isCharging,
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
-        knoxActive: childDevices.knoxActive,
         lastSeenAt: childDevices.lastSeenAt,
       })
       .from(childDevices)
@@ -121,45 +131,139 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     });
   });
 
-  app.post('/pair-code', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
+  app.get('/guards/bind-code', { preHandler: [requireParentAuth] }, async (request) => {
     const parentId = request.parentUser!.id;
-    const rawBody = request.body ?? {};
-    if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
-      return reply.code(400).send({ message: 'Invalid pair-code request' });
+    const { code, sessionId } = await getOrCreatePermanentBindCode(parentId);
+    return {
+      code: 200,
+      message: 'success',
+      data: {
+        bindCode: code,
+        code,
+        sessionId,
+      },
+    };
+  });
+
+  app.get<{ Params: { sessionId: string } }>(
+    '/guards/pairing-event/:sessionId',
+    { preHandler: [requireParentAuth] },
+    async (request, reply) => {
+      const parentId = request.parentUser!.id;
+      const { sessionId } = request.params;
+      if (!z.string().uuid().safeParse(sessionId).success) {
+        return reply.code(400).send({ statusCode: 400, message: 'Invalid session ID' });
+      }
+
+      const [session] = await db
+        .select()
+        .from(pairingSessions)
+        .where(and(eq(pairingSessions.id, sessionId), eq(pairingSessions.parentId, parentId)))
+        .limit(1);
+
+      if (!session) {
+        return reply.code(404).send({ statusCode: 404, message: 'Pairing session not found' });
+      }
+
+      if (session.status === 'paired' && session.acknowledgedAt !== null && session.childDeviceId) {
+        const name = session.deviceModel || 'Child Device';
+        return {
+          status: 'paired',
+          deviceId: session.childDeviceId,
+          deviceName: name,
+          childName: name,
+        };
+      }
+
+      if (session.status === 'expired' || session.status === 'canceled' || isDeliveryExpired(session)) {
+        return { status: session.status === 'canceled' ? 'canceled' : 'expired' };
+      }
+
+      return new Promise((resolve) => {
+        let timer: NodeJS.Timeout | null = null;
+
+        const onPaired = (data: { deviceId: string; childName?: string }) => {
+          if (timer) clearTimeout(timer);
+          reply.raw.removeListener('close', onClose);
+          const name = data.childName || 'Child Device';
+          resolve({
+            status: 'paired',
+            deviceId: data.deviceId,
+            deviceName: name,
+            childName: name,
+          });
+        };
+
+        const onClose = () => {
+          if (timer) clearTimeout(timer);
+          pairingEventBus.removeListener(eventName, onPaired);
+          resolve({ status: 'waiting' });
+        };
+
+        const eventName = `paired:${sessionId}`;
+        pairingEventBus.once(eventName, onPaired);
+        reply.raw.once('close', onClose);
+
+        timer = setTimeout(() => {
+          pairingEventBus.removeListener(eventName, onPaired);
+          reply.raw.removeListener('close', onClose);
+          resolve({
+            status: 'waiting',
+          });
+        }, 30000);
+      });
     }
-    const body = z.object({ regenerate: z.boolean().optional() }).safeParse(rawBody);
-    if (!body.success) return reply.code(400).send({ message: 'Invalid pair-code request' });
-    return getOrCreateParentPairCode(parentId, body.data.regenerate === true);
+  );
+
+  const parentGuardActiveSchema = z.object({
+    SN: z.string().optional(),
+    sn: z.string().optional(),
+    Model: z.string().optional(),
+    model: z.string().optional(),
+    Brand: z.string().optional(),
+    brand: z.string().optional(),
+    MAC: z.string().optional(),
+    mac: z.string().optional(),
+    GuardUserId: z.string().optional(),
+    guardUserId: z.string().optional(),
+    claimToken: z.string().optional(),
+    claim: z.string().optional(),
   });
 
-  app.post('/qr-preview', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid(), code: bindingCode }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session or code' });
-    return previewChildQr(request.parentUser!.id, parsed.data.sessionId, parsed.data.code);
-  });
+  const handleParentGuardActive = async (request: any, reply: any) => {
+    const parsed = parentGuardActiveSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ statusCode: 400, message: 'Invalid active payload' });
+    }
+    const b = parsed.data;
+    const sn = b.SN || b.sn;
+    const guardUserId = request.parentUser!.id;
+    if (!sn) {
+      return reply.code(400).send({ statusCode: 400, message: 'SN is required' });
+    }
+    return bindDeviceByHardware({
+      sn,
+      guardUserId,
+      brand: b.Brand || b.brand,
+      model: b.Model || b.model,
+      mac: b.MAC || b.mac,
+      claimToken: b.claimToken || b.claim,
+    });
+  };
 
-  app.post('/pair-cancel', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid() }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session' });
-    return cancelParentEnrollment(request.parentUser!.id, parsed.data.sessionId, false);
-  });
+  app.post('/guards/active', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
+  app.post('/bind-hardware', { preHandler: [requireParentAuth, approvalLimiter] }, handleParentGuardActive);
 
-  app.post('/pair-reject', {preHandler:[requireParentAuth,approvalLimiter]}, async (request, reply) => {
-    const parsed = z.object({ sessionId: z.string().uuid(), code: bindingCode.optional() }).strict().safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: 'ENROLLMENT_INVALID_SESSION', message: 'Invalid session' });
-    return cancelParentEnrollment(request.parentUser!.id, parsed.data.sessionId, true, parsed.data.code);
-  });
-
-  app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth,parentPairStatusRateLimiter]},async (request,reply) => {
+  app.get<{Params:{sessionId:string}}>('/pair-status/:sessionId',{preHandler:[requireParentAuth]},async (request,reply) => {
     if (!z.string().uuid().safeParse(request.params.sessionId).success) return reply.code(400).send({message:'Invalid session'});
     return db.transaction(async tx => {
+      const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, request.parentUser!.id), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!activeParent) return reply.code(403).send({ message: 'Guardian account is inactive' });
       let [s] = await tx.select().from(pairingSessions).where(and(eq(pairingSessions.id,request.params.sessionId),
         eq(pairingSessions.parentId,request.parentUser!.id))).for('update');
       if (!s) return reply.code(404).send({message:'Enrollment unavailable'});
-      if (s.status === 'pending' && s.expiresAt.getTime() <= Date.now()) {
-        const [expired] = await tx.update(pairingSessions).set({ status: 'expired' }).where(eq(pairingSessions.id, s.id)).returning();
-        if (expired) s = expired;
-      } else if (isDeliveryExpired(s)) {
+      if (isDeliveryExpired(s)) {
         s = await retireExpiredUnacknowledgedSession(tx, s);
       }
       return {
@@ -167,35 +271,26 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         sessionId: s.id,
         deviceId: s.status === 'paired' ? s.childDeviceId : null,
         deviceModel: s.deviceModel,
-        childConfirmed: s.childConfirmed,
-        parentApproved: s.parentApproved,
-        expiresAt: s.expiresAt,
+        expiresAt: null,
         deliveryExpiresAt: s.claimedAt ? new Date(s.claimedAt.getTime() + deliveryWindow) : null,
       };
     });
   });
 
-  app.post('/pair-confirm',{preHandler:[requireParentAuth,approvalLimiter]},async (request,reply) => {
-    const parsed = z.object({sessionId:z.string().uuid(),code:bindingCode}).safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({message:'Invalid session or code'});
-    return approveParent(request.parentUser!.id,parsed.data.sessionId,parsed.data.code);
-  });
-
   app.get('/onboarding',{preHandler:[requireParentAuth]},async request => {
     const parentId = request.parentUser!.id;
-    const [consent] = await db.select({id:parentConsents.id}).from(parentConsents).where(consentFor(parentId)).limit(1);
-    const [s] = await db.select().from(pairingSessions).where(and(eq(pairingSessions.parentId,parentId),or(
-      and(eq(pairingSessions.status,'pending'),gt(pairingSessions.expiresAt,new Date())),
-      and(eq(pairingSessions.status,'paired'),isNull(pairingSessions.acknowledgedAt),gt(pairingSessions.claimedAt,new Date(Date.now()-deliveryWindow)),
-          sql`${pairingSessions.installationId} IS NOT NULL`))))
-      .orderBy(sql`CASE WHEN ${pairingSessions.status} = 'paired' THEN 0 WHEN ${pairingSessions.installationId} IS NOT NULL THEN 1 ELSE 2 END`,desc(pairingSessions.createdAt)).limit(1);
+    const [consent] = await db.select({id:consents.id}).from(consents).where(consentFor(parentId)).limit(1);
+    const [parent] = await db.select({bindingCode:parentUsers.bindingCode}).from(parentUsers).where(eq(parentUsers.id,parentId)).limit(1);
+    const [s] = await db.select().from(pairingSessions).where(and(eq(pairingSessions.parentId,parentId),
+      inArray(pairingSessions.status, ['pending', 'connecting'])))
+      .orderBy(desc(pairingSessions.createdAt)).limit(1);
     return {
       consentAccepted: Boolean(consent),
       pendingSessionId: s?.id ?? null,
-      pendingCode: s?.pairingCode ?? null,
+      pendingCode: parent?.bindingCode ?? null,
       pendingStatus: s ? enrollmentStatus(s, true) : null,
       pendingDeviceModel: s?.deviceModel ?? null,
-      expiresAt: s?.expiresAt ?? null,
+      expiresAt: null,
     };
   });
 
@@ -209,9 +304,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
       const data = input.data;
       if (data.setupStep > d.setupStep + 1) return reply.code(409).send({message:'Complete the preceding step first'});
       if (d.setupStep < data.setupStep) {
-        const [ack] = await tx.select({at:pairingSessions.acknowledgedAt}).from(pairingSessions)
-          .where(and(eq(pairingSessions.childDeviceId,d.id),eq(pairingSessions.status,'paired'))).limit(1);
-        if (!ack?.at) return reply.code(409).send({message:'Waiting for child credential receipt'});
+        if (!d.bindingCompletedAt) return reply.code(409).send({ message: 'Waiting for child credential receipt' });
       }
       const profile: Record<string, any> = {};
       if (data.setupStep === 4 || d.setupStep >= 4) {
@@ -280,7 +373,6 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         isCharging: device.isCharging,
         accessibilityHealthy: device.accessibilityHealthy,
         deviceAdminActive: device.deviceAdminActive,
-        knoxActive: device.knoxActive,
         lastSeenAt: device.lastSeenAt,
       },
     });
@@ -335,30 +427,47 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
     const { deviceId } = request.params as { deviceId: string };
     const parent = request.parentUser!;
 
-    const [device] = await db
-      .select({ id: childDevices.id, parentId: childDevices.parentId })
-      .from(childDevices)
-      .where(eq(childDevices.id, deviceId))
-      .limit(1);
+    const result = await db.transaction(async (tx) => {
+      const respond = <T>(statusCode: number, body: T) => ({ statusCode, body });
+      const [activeParent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, parent.id), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!activeParent) return respond(403, { statusCode: 403, error: 'Forbidden', message: 'Guardian account is inactive' });
+      const [deviceSnapshot] = await tx
+        .select({ id: childDevices.id, parentId: childDevices.parentId })
+        .from(childDevices)
+        .where(eq(childDevices.id, deviceId))
+        .limit(1);
 
-    if (!device) {
-      return reply.status(404).send({
-        statusCode: 404,
-        error: 'Not Found',
-        message: 'Device not found',
-      });
-    }
+      if (!deviceSnapshot) {
+        return respond(404, {
+          statusCode: 404,
+          error: 'Not Found',
+          message: 'Device not found',
+        });
+      }
 
-    if (device.parentId !== parent.id) {
-      return reply.status(403).send({
-        statusCode: 403,
-        error: 'Forbidden',
-        message: 'Access denied: you do not own this device',
-      });
-    }
+      if (deviceSnapshot.parentId !== parent.id) {
+        return respond(403, {
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'Access denied: you do not own this device',
+        });
+      }
 
-    await db.transaction(async (tx) => {
-      // 1. Revoke all credentials for device
+      // Pairing and retirement lock sessions before device rows; keep the same order here.
+      await tx.select({ id: pairingSessions.id }).from(pairingSessions)
+        .where(and(eq(pairingSessions.childDeviceId, deviceSnapshot.id), inArray(pairingSessions.status, ['pending', 'connecting'])))
+        .orderBy(desc(pairingSessions.createdAt)).for('update');
+      const [device] = await tx.select({ id: childDevices.id, parentId: childDevices.parentId, isUnpaired: childDevices.isUnpaired })
+        .from(childDevices).where(eq(childDevices.id, deviceSnapshot.id)).for('update').limit(1);
+      if (!device || device.parentId !== parent.id) {
+        return respond(409, { statusCode: 409, error: 'Conflict', message: 'Device association changed during removal.' });
+      }
+      if (device.isUnpaired) {
+        return respond(200, { statusCode: 200, status: 'unpaired', message: 'Device already removed', deviceId: device.id });
+      }
+
+      // 1. Revoke all active credentials for device (preserving historical revocation reasons)
       await tx
         .update(childDeviceTokens)
         .set({
@@ -366,7 +475,7 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
           revokedAt: new Date(),
           revocationReason: 'parent_removed',
         })
-        .where(eq(childDeviceTokens.deviceId, device.id));
+        .where(and(eq(childDeviceTokens.deviceId, device.id), eq(childDeviceTokens.isRevoked, false)));
 
       // 2. Mark device as unpaired
       await tx
@@ -377,19 +486,25 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         })
         .where(eq(childDevices.id, device.id));
 
-      // 3. Clear active pairing sessions
+      // 3. Clear active unfinished pairing sessions (preserve historical paired sessions)
       await tx
         .update(pairingSessions)
-        .set({ status: 'expired', pollingToken: null, issuedDeviceToken: null })
-        .where(eq(pairingSessions.childDeviceId, device.id));
-    });
+        .set({ status: 'canceled', qrClaimHash: null })
+        .where(
+          and(
+            eq(pairingSessions.childDeviceId, device.id),
+            inArray(pairingSessions.status, ['pending', 'connecting'])
+          )
+        );
 
-    return reply.status(200).send({
-      statusCode: 200,
-      status: 'unpaired',
-      message: 'Device removed and credentials revoked successfully',
-      deviceId: device.id,
+      return respond(200, {
+        statusCode: 200,
+        status: 'unpaired',
+        message: 'Device removed and credentials revoked successfully',
+        deviceId: device.id,
+      });
     });
+    return reply.status(result.statusCode).send(result.body);
   };
 
   app.delete('/:deviceId', { preHandler: [requireParentAuth] }, removeDeviceHandler);

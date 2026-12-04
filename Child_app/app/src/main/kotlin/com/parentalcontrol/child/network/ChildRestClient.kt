@@ -24,7 +24,9 @@ data class PairResult(
     val refreshToken: String? = null,
     val parentId: String? = null,
     val childName: String? = null,
-    val message: String? = null
+    val message: String? = null,
+    val sessionId: String? = null,
+    val alreadyConnected: Boolean = false
 )
 
 data class PairSessionResult(
@@ -72,19 +74,31 @@ sealed class AckOutcome {
 sealed class AssociationCheckOutcome {
     data object Associated : AssociationCheckOutcome()
     data class TransientError(val statusCode: Int?, val message: String) : AssociationCheckOutcome()
-    data class RevokedOrInvalid(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class AssociationUnbound(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class CredentialsInvalid(val statusCode: Int, val message: String) : AssociationCheckOutcome()
+    data class ParentInactive(val statusCode: Int, val message: String) : AssociationCheckOutcome()
 }
 
 sealed class HeartbeatOutcome {
     data object Success : HeartbeatOutcome()
-    data class TokenExpiredOrRevoked(val statusCode: Int, val message: String) : HeartbeatOutcome()
+    data class TokenExpiredOrRevoked(val statusCode: Int, val message: String, val errorCode: String? = null) : HeartbeatOutcome()
     data class TransientError(val statusCode: Int?, val message: String) : HeartbeatOutcome()
 }
 
-sealed class UnpairOutcome {
-    data object Success : UnpairOutcome()
-    data class AlreadyUnpairedOrRejected(val statusCode: Int, val message: String) : UnpairOutcome()
-    data class TransientError(val statusCode: Int?, val message: String) : UnpairOutcome()
+sealed class QrWaitOutcome {
+    data class Ready(val sessionId: String) : QrWaitOutcome()
+    data object Waiting : QrWaitOutcome()
+    data class Error(val statusCode: Int?, val message: String) : QrWaitOutcome()
+}
+
+sealed class ChildStartupClassification {
+    data class Connected(val restored: ChildRestClient.RestoredBindingResult? = null) : ChildStartupClassification()
+    data object NewDevice : ChildStartupClassification()
+    data object UnboundDevice : ChildStartupClassification()
+    data object IncompleteEnrollment : ChildStartupClassification()
+    data object ParentInactive : ChildStartupClassification()
+    data class NetworkFailure(val message: String) : ChildStartupClassification()
+    data class InvalidResponse(val message: String) : ChildStartupClassification()
 }
 
 class ChildRestClient(
@@ -93,10 +107,28 @@ class ChildRestClient(
     companion object {
         const val TAG = "ChildRestClient"
         val DEFAULT_BASE_URL = com.parentalcontrol.child.BuildConfig.API_ORIGIN
+        private val DEBUG_ALLOWED_HOSTS = setOf(
+            "127.0.0.1", "localhost", "10.0.2.2", "100.86.72.5", "192.168.31.178"
+        )
+
         internal fun isAllowedOrigin(url: URL, debug: Boolean): Boolean {
             if (url.host.isBlank() || url.userInfo != null || url.query != null ||
                 url.ref != null || url.path.trim('/').isNotEmpty()) return false
-            return url.protocol == "https" || debug && url.protocol == "http" && url.host == "127.0.0.1"
+            if (url.protocol == "https") return true
+            if (!debug || url.protocol != "http") return false
+            val host = url.host
+            return host in DEBUG_ALLOWED_HOSTS || host.startsWith("100.")
+        }
+
+        fun resolveCountryCode(context: android.content.Context? = null): String {
+            if (context != null) {
+                val tm = context.getSystemService(android.content.Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+                val networkIso = tm?.networkCountryIso?.trim()?.uppercase()
+                if (!networkIso.isNullOrBlank() && networkIso.length == 2) return networkIso
+                val simIso = tm?.simCountryIso?.trim()?.uppercase()
+                if (!simIso.isNullOrBlank() && simIso.length == 2) return simIso
+            }
+            return java.util.Locale.getDefault().country.trim().uppercase()
         }
 
         val instance: ChildRestClient by lazy { ChildRestClient() }
@@ -143,9 +175,7 @@ class ChildRestClient(
 
     private fun JSONObject.optionalText(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 
-    private fun HttpResponse.backendCode(): String? = runCatching {
-        JSONObject(body).optionalText("code")
-    }.getOrNull()
+    private fun HttpResponse.backendCode(): String? = backendErrorCode()
 
     private fun enrollmentMessage(status: Int) = when (status) {
         400, 404 -> "Check the code in the Parent App and try again."
@@ -156,15 +186,265 @@ class ChildRestClient(
         else -> "Could not reach the pairing service. Please try again."
     }
 
-    suspend fun decideEnrollment(session: Enrollment, confirm: Boolean) = withContext(Dispatchers.IO) {
-        val action = if (confirm) "pair-confirm" else "pair-cancel"
-        val response = executeRequest("/api/v1/child/$action/${session.sessionId}", "POST", "{}",
-            extraHeaders = mapOf("x-polling-token" to requireNotNull(session.pollingToken)))
-        if (response.code !in 200..299) throw EnrollmentException(response.code, enrollmentMessage(response.code))
-        val json = JSONObject(response.body)
-        if (confirm) {
-            check(json.optBoolean("childConfirmed") || json.optString("status") == "paired")
-        } else check(json.optString("status") == "canceled")
+    data class RestoredBindingResult(
+        val restored: Boolean,
+        val state: String? = null,
+        val deviceId: String? = null,
+        val parentId: String? = null,
+        val childName: String? = null,
+        val setupStep: Int? = null,
+        val parentEmail: String? = null,
+        val deviceToken: String? = null,
+        val refreshToken: String? = null,
+        val consentVerified: Boolean = false,
+        val policyVersion: String? = null,
+        val consentedAt: String? = null,
+        val sessionId: String? = null,
+        val message: String? = null
+    )
+
+    data class ProbeResult(
+        val valid: Boolean,
+        val parentEmail: String? = null,
+        val parentName: String? = null,
+        val message: String? = null
+    )
+
+    suspend fun probeHardwareCode(cdkey: String): ProbeResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("Cdkey", cdkey.trim())
+        }
+        val res = executeRequest("/api/v1/child/systems/probe", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val data = json.optJSONObject("data") ?: json
+            ProbeResult(
+                valid = true,
+                parentEmail = data.optionalText("parentEmail"),
+                parentName = data.optionalText("parentName")
+            )
+        } else {
+            val msg = try {
+                JSONObject(res.body).optString("message", "Invalid binding code")
+            } catch (_: Exception) {
+                "Invalid binding code (HTTP ${res.code})"
+            }
+            ProbeResult(valid = false, message = msg)
+        }
+    }
+
+    suspend fun activateHardwareCode(
+        cdkey: String,
+        sn: String,
+        brand: String = Build.BRAND,
+        model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        operationToken: String? = null,
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
+    ): PairResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("SN", sn)
+            put("Cdkey", cdkey)
+            put("Brand", brand)
+            put("Model", model)
+            put("Manufacturer", Build.MANUFACTURER)
+            put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
+            put("IsGuardUserActive", true)
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
+            if (!operationToken.isNullOrBlank()) put("operationToken", operationToken)
+        }
+        val res = executeRequest("/api/v1/child/systems/active", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val data = json.optJSONObject("data") ?: json
+            val isAlready = data.optBoolean("alreadyConnected", data.optBoolean("isAlreadyBound", false))
+            PairResult(
+                success = true,
+                deviceId = data.optionalText("childDeviceId") ?: data.optionalText("deviceId"),
+                deviceToken = data.optionalText("token") ?: data.optionalText("deviceToken"),
+                refreshToken = data.optionalText("refreshToken"),
+                parentId = data.optionalText("parentId"),
+                childName = data.optionalText("parentName") ?: "Guardian",
+                sessionId = data.optionalText("sessionId"),
+                alreadyConnected = isAlready
+            )
+        } else {
+            PairResult(
+                success = false,
+                message = try { JSONObject(res.body).optString("message", "Activation failed") } catch (_: Exception) { "Activation failed (HTTP ${res.code})" },
+                alreadyConnected = res.code == 409 && res.backendCode() in setOf("DEVICE_ALREADY_ENROLLED", "DEVICE_ALREADY_BOUND")
+            )
+        }
+    }
+
+    internal fun signChildRequest(sn: String, widevineId: String?, timestamp: Long): String {
+        val secret = com.parentalcontrol.child.BuildConfig.CHILD_REQUEST_SIGNING_SECRET
+        val canonical = "${sn.trim()}|${(widevineId ?: "").trim()}|$timestamp"
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(canonical.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun restoreBinding(
+        hardwareId: String,
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
+    ): RestoredBindingResult = withContext(Dispatchers.IO) {
+        val ts = System.currentTimeMillis()
+        val body = JSONObject().apply {
+            put("SN", hardwareId)
+            put("Brand", Build.BRAND)
+            put("Model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("Manufacturer", Build.MANUFACTURER)
+            put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
+            put("Timestamp", ts)
+            put("Sign", signChildRequest(hardwareId, widevineId, ts))
+            put("hardwareId", hardwareId)
+            put("installationId", java.util.UUID.nameUUIDFromBytes(hardwareId.toByteArray(Charsets.UTF_8)).toString())
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
+            put("deviceBrand", Build.BRAND)
+            put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+        }
+        val result = executeRequest("/api/v1/child/device-users/signin", "POST", body.toString())
+        if (result.code in 200..299) {
+            val json = JSONObject(result.body)
+            val data = json.optJSONObject("data") ?: json
+            val state = data.optionalText("state")
+            val isBound = data.optBoolean("IsGuardBind", data.optBoolean("restored", false))
+            val deviceToken = data.optionalText("UserToken") ?: data.optionalText("deviceToken")
+            val refreshToken = data.optionalText("RefreshToken") ?: data.optionalText("refreshToken")
+            if (isBound && !deviceToken.isNullOrBlank() && !refreshToken.isNullOrBlank()) {
+                return@withContext RestoredBindingResult(
+                    restored = true,
+                    state = state ?: "connected",
+                    deviceId = data.optionalText("deviceId") ?: data.optionalText("DeviceId") ?: data.optionalText("UserId"),
+                    parentId = data.optionalText("parentId") ?: data.optionalText("GuardUserId"),
+                    childName = data.optionalText("childName") ?: data.optionalText("Name") ?: data.optionalText("GuardUserName"),
+                    setupStep = 4,
+                    parentEmail = data.optionalText("GuardUserName") ?: data.optionalText("parentEmail"),
+                    deviceToken = deviceToken,
+                    refreshToken = refreshToken,
+                    sessionId = data.optionalText("SessionId") ?: data.optionalText("sessionId")
+                )
+            } else {
+                return@withContext RestoredBindingResult(
+                    restored = false,
+                    state = state,
+                    message = data.optionalText("message") ?: "Device recognized"
+                )
+            }
+        } else if (result.code >= 500 || result.code == 429) {
+            throw IOException("Server unavailable (HTTP ${result.code})")
+        }
+        throw IOException("Unexpected recognition response (HTTP ${result.code})")
+    }
+
+    suspend fun waitForQrClaim(
+        sn: String,
+        claimToken: String,
+        installationId: String? = null
+    ): QrWaitOutcome = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sn", sn.trim())
+            put("claimToken", claimToken.trim())
+            if (!installationId.isNullOrBlank()) put("installationId", installationId)
+        }
+        val res = executeRequest("/api/v1/child/qr-claim/wait", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val status = json.optString("status", "waiting")
+            val sessionId = json.optionalText("sessionId")
+            if (status == "ready" && !sessionId.isNullOrBlank()) {
+                QrWaitOutcome.Ready(sessionId)
+            } else {
+                QrWaitOutcome.Waiting
+            }
+        } else {
+            QrWaitOutcome.Error(res.code, "QR wait failed (HTTP ${res.code})")
+        }
+    }
+
+    suspend fun claimQrEnrollment(
+        sn: String,
+        claimToken: String,
+        installationId: String? = null,
+        widevineId: String? = null,
+        countryCode: String = resolveCountryCode()
+    ): PairResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sn", sn.trim())
+            put("claimToken", claimToken.trim())
+            put("Brand", Build.BRAND)
+            put("Model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("Manufacturer", Build.MANUFACTURER)
+            put("MAC", "")
+            put("OS", "Android ${Build.VERSION.RELEASE}")
+            put("APP", com.parentalcontrol.child.BuildConfig.VERSION_NAME)
+            put("MdmType", "GENERAL")
+            put("Channel", "DIRECT")
+            put("CN", countryCode)
+            if (!installationId.isNullOrBlank()) put("installationId", installationId)
+            if (!widevineId.isNullOrBlank()) put("widevineId", widevineId)
+        }
+        val res = executeRequest("/api/v1/child/qr-claim", "POST", body.toString())
+        if (res.code in 200..299) {
+            val json = JSONObject(res.body)
+            val data = json.optJSONObject("data") ?: json
+            PairResult(
+                success = true,
+                deviceId = data.optionalText("childDeviceId") ?: data.optionalText("deviceId"),
+                deviceToken = data.optionalText("token") ?: data.optionalText("deviceToken"),
+                refreshToken = data.optionalText("refreshToken"),
+                parentId = data.optionalText("parentId"),
+                childName = data.optionalText("parentName") ?: "Guardian",
+                sessionId = data.optionalText("sessionId"),
+                alreadyConnected = false
+            )
+        } else {
+            PairResult(
+                success = false,
+                message = try {
+                    JSONObject(res.body).optString("message", "QR claim failed (HTTP ${res.code})")
+                } catch (_: Exception) {
+                    "QR claim failed (HTTP ${res.code})"
+                }
+            )
+        }
+    }
+
+    suspend fun classifyStartupDevice(
+        hardwareId: String,
+        countryCode: String = resolveCountryCode(),
+        widevineId: String? = null
+    ): ChildStartupClassification {
+        return try {
+            val res = restoreBinding(hardwareId, countryCode = countryCode, widevineId = widevineId)
+            when (res.state) {
+                "connected" -> ChildStartupClassification.Connected(res)
+                "new_device" -> ChildStartupClassification.NewDevice
+                "unbound" -> ChildStartupClassification.UnboundDevice
+                "pairing_incomplete" -> ChildStartupClassification.IncompleteEnrollment
+                "parent_inactive" -> ChildStartupClassification.ParentInactive
+                null -> ChildStartupClassification.InvalidResponse("Missing authoritative device state")
+                else -> ChildStartupClassification.InvalidResponse("Unknown device state: ${res.state}")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: org.json.JSONException) {
+            ChildStartupClassification.InvalidResponse(e.localizedMessage ?: "Malformed backend response")
+        } catch (e: Exception) {
+            ChildStartupClassification.NetworkFailure(e.localizedMessage ?: "Connection unavailable")
+        }
     }
 
     suspend fun parentDownloadUrl(): String? = withContext(Dispatchers.IO) {
@@ -187,8 +467,9 @@ class ChildRestClient(
             val refresh = session.refreshToken?.takeIf { it.isNotBlank() } ?: return@withLock response
             val tokens = refreshDeviceToken(refresh, session.deviceId)
             if (!tokens.success) {
+                val preservedCode = if (tokens.statusCode in listOf(401, 403)) tokens.statusCode else 503
                 return@withLock HttpResponse(
-                    if (tokens.errorCode == "ASSOCIATION_REVOKED") tokens.statusCode else 503,
+                    preservedCode,
                     tokens.message ?: "Token refresh temporarily unavailable",
                     errorCode = tokens.errorCode
                 )
@@ -200,12 +481,13 @@ class ChildRestClient(
     suspend fun verifyAssociation(storage: DeviceStorage): AssociationCheckOutcome = withContext(Dispatchers.IO) {
         val session = storage.getSession()
         if (session.deviceToken.isNullOrBlank() || session.deviceId.isNullOrBlank() || session.parentId.isNullOrBlank()) {
-            return@withContext AssociationCheckOutcome.RevokedOrInvalid(401, "Missing device credentials.")
+            return@withContext AssociationCheckOutcome.CredentialsInvalid(401, "Missing device credentials.")
         }
         try {
             val response = authenticated(storage, "/api/v1/child/setup")
-            when (response.code) {
-                200 -> {
+            val code = response.backendCode()
+            when {
+                response.code == 200 -> {
                     val json = JSONObject(response.body)
                     if (json.optString("status") == "associated" &&
                         json.optString("deviceId") == session.deviceId &&
@@ -213,13 +495,35 @@ class ChildRestClient(
                     ) {
                         AssociationCheckOutcome.Associated
                     } else {
-                        AssociationCheckOutcome.RevokedOrInvalid(200, "Device association is no longer valid.")
+                        AssociationCheckOutcome.TransientError(200, "Unexpected association verification response.")
                     }
                 }
-                else -> if (response.backendCode() == "ASSOCIATION_REVOKED") AssociationCheckOutcome.RevokedOrInvalid(
-                    response.code,
-                    "Device pairing was revoked or removed."
-                ) else AssociationCheckOutcome.TransientError(
+                response.code in setOf(401, 403, 404) && code == "ASSOCIATION_REVOKED" -> {
+                    AssociationCheckOutcome.AssociationUnbound(
+                        response.code,
+                        "Device pairing was revoked or removed."
+                    )
+                }
+                response.code == 403 && code == "PARENT_INACTIVE" -> {
+                    AssociationCheckOutcome.ParentInactive(
+                        403,
+                        "Guardian account is inactive or suspended."
+                    )
+                }
+                code in setOf(
+                    "CHILD_TOKEN_REVOKED",
+                    "CHILD_TOKEN_EXPIRED",
+                    "INVALID_CHILD_TOKEN",
+                    "INVALID_DEVICE",
+                    "REFRESH_TOKEN_REVOKED",
+                    "REFRESH_TOKEN_INVALID"
+                ) -> {
+                    AssociationCheckOutcome.CredentialsInvalid(
+                        response.code,
+                        "Device authentication credentials are invalid or revoked."
+                    )
+                }
+                else -> AssociationCheckOutcome.TransientError(
                     response.code,
                     if (response.code == 429) "Rate limited while verifying setup. Please wait and retry."
                     else "Could not verify association right now (HTTP ${response.code})."
@@ -228,6 +532,20 @@ class ChildRestClient(
         } catch (e: Exception) {
             AssociationCheckOutcome.TransientError(null, e.localizedMessage ?: "Network unavailable.")
         }
+    }
+
+    suspend fun recordChildConsent(storage: DeviceStorage): Boolean = withContext(Dispatchers.IO) {
+        check(storage.hasConsent) { "Child must accept the policy before recording consent" }
+        val response = authenticated(
+            storage,
+            "/api/v1/child/consent",
+            JSONObject().put("policyVersion", DeviceStorage.POLICY_VERSION).toString()
+        )
+        if (response.code !in 200..299) return@withContext false
+        val json = JSONObject(response.body)
+        json.optBoolean("consentVerified") &&
+            json.optionalText("policyVersion") == DeviceStorage.POLICY_VERSION &&
+            !json.optionalText("consentedAt").isNullOrBlank()
     }
 
     suspend fun checkAssociation(storage: DeviceStorage): Boolean =
@@ -290,54 +608,32 @@ class ChildRestClient(
      */
     suspend fun acknowledgePairReceipt(
         sessionId: String,
-        pollingToken: String,
+        pollingToken: String? = null,
         storage: DeviceStorage
     ): AckOutcome = withContext(Dispatchers.IO) {
-        val path = "/api/v1/child/pair-ack/$sessionId"
         try {
-            val extraHeaders = mapOf("x-polling-token" to pollingToken)
-            val first = executeRequest(path, "POST", "{}", extraHeaders = extraHeaders)
-            when (first.code) {
-                200 -> parseAckSuccess(first, storage)
+            val recovery = authenticated(
+                storage,
+                "/api/v1/child/setup/ack",
+                JSONObject().put("sessionId", sessionId).toString()
+            )
+            when (recovery.code) {
+                200 -> parseAckSuccess(recovery, storage)
                 429 -> AckOutcome.TransientFailure(
                     429,
-                    "Rate limited while confirming connection.",
-                    first.retryAfterSeconds
+                    "Rate limited during credential recovery.",
+                    recovery.retryAfterSeconds
                 )
                 408, in 500..599 -> AckOutcome.TransientFailure(
-                    first.code,
-                    "Temporary server error (HTTP ${first.code})."
+                    recovery.code,
+                    "Temporary server error during recovery (HTTP ${recovery.code})."
                 )
-                in listOf(401, 403, 404, 409, 410) -> {
-                    // Ephemeral enrollment may be expired/already completed; attempt authenticated recovery
-                    val recovery = authenticated(
-                        storage,
-                        "/api/v1/child/setup/ack",
-                        JSONObject().put("sessionId", sessionId).toString()
-                    )
-                    when (recovery.code) {
-                        200 -> parseAckSuccess(recovery, storage)
-                        429 -> AckOutcome.TransientFailure(
-                            429,
-                            "Rate limited during credential recovery.",
-                            recovery.retryAfterSeconds
-                        )
-                        408, in 500..599 -> AckOutcome.TransientFailure(
-                            recovery.code,
-                            "Temporary server error during recovery (HTTP ${recovery.code})."
-                        )
-                        else -> if (recovery.backendCode() in setOf("ASSOCIATION_REVOKED", "ENROLLMENT_DELIVERY_EXPIRED")) AckOutcome.PermanentFailure(
-                            recovery.code,
-                            "Association revoked or enrollment delivery expired."
-                        ) else AckOutcome.TransientFailure(
-                            recovery.code,
-                            "Could not confirm enrollment recovery (HTTP ${recovery.code})."
-                        )
-                    }
-                }
-                else -> AckOutcome.TransientFailure(
-                    first.code,
-                    "Unclassified enrollment response (HTTP ${first.code}); stored credentials are retained."
+                else -> if (recovery.backendCode() in setOf("ASSOCIATION_REVOKED", "ENROLLMENT_DELIVERY_EXPIRED", "GUARDIAN_NOT_FOUND")) AckOutcome.PermanentFailure(
+                    recovery.code,
+                    "Association revoked or enrollment delivery expired."
+                ) else AckOutcome.TransientFailure(
+                    recovery.code,
+                    "Could not confirm enrollment recovery (HTTP ${recovery.code})."
                 )
             }
         } catch (e: Exception) {
@@ -347,6 +643,9 @@ class ChildRestClient(
             )
         }
     }
+
+    suspend fun sendSetupAck(sessionId: String, storage: DeviceStorage): AckOutcome =
+        acknowledgePairReceipt(sessionId, "", storage)
 
     private fun parseAckSuccess(response: HttpResponse, storage: DeviceStorage): AckOutcome {
         val json = JSONObject(response.body)
@@ -395,7 +694,8 @@ class ChildRestClient(
                 in 200..299 -> HeartbeatOutcome.Success
                 401, 403 -> HeartbeatOutcome.TokenExpiredOrRevoked(
                     response.code,
-                    "Device token rejected or expired (HTTP ${response.code})"
+                    "Device token rejected or expired (HTTP ${response.code})",
+                    response.backendCode()
                 )
                 else -> HeartbeatOutcome.TransientError(
                     response.code,
@@ -461,53 +761,6 @@ class ChildRestClient(
         }
     }
 
-    /**
-     * Server-side unpair and credential revocation.
-     * Calls POST /api/v1/child/unpair with optional Bearer access JWT and body { refreshToken, reason }.
-     * Does NOT treat generic HTTP 401/403 as success/already-unpaired.
-     * Only explicit 2xx or 404/410 confirms server-side revocation.
-     */
-    suspend fun unpairFromServer(
-        deviceToken: String?,
-        refreshToken: String? = null,
-        reason: String = "child_user_unpair"
-    ): UnpairOutcome = withContext(Dispatchers.IO) {
-        val path = "/api/v1/child/unpair"
-        try {
-            val jsonBody = JSONObject().apply {
-                put("reason", reason)
-                if (!refreshToken.isNullOrBlank()) {
-                    put("refreshToken", refreshToken)
-                }
-            }.toString()
-
-            val response = executeRequest(
-                path,
-                "POST",
-                jsonBody,
-                bearerToken = deviceToken?.takeIf { it.isNotBlank() }
-            )
-            when (response.code) {
-                200 -> if (JSONObject(response.body).optString("status") == "unpaired") UnpairOutcome.Success
-                    else UnpairOutcome.TransientError(response.code, "Could not verify device removal")
-                404, 410 -> UnpairOutcome.TransientError(
-                    response.code,
-                    "Server could not confirm device removal (HTTP ${response.code})"
-                )
-                401, 403 -> UnpairOutcome.TransientError(
-                    response.code,
-                    "Server unpair rejected with HTTP ${response.code} (unauthorized/forbidden)"
-                )
-                else -> UnpairOutcome.TransientError(
-                    response.code,
-                    "Transient server error during unpair (HTTP ${response.code})"
-                )
-            }
-        } catch (e: Exception) {
-            UnpairOutcome.TransientError(null, e.localizedMessage ?: "Network transport error during unpair")
-        }
-    }
-
     internal data class HttpResponse(
         val code: Int,
         val body: String,
@@ -530,7 +783,9 @@ class ChildRestClient(
     ): HttpResponse {
         requestOverride?.let { return it(path, method, jsonBody, bearerToken, extraHeaders) }
         val endpoint = URL(baseUrl)
-        require(isAllowedOrigin(endpoint, com.parentalcontrol.child.BuildConfig.DEBUG))
+        require(isAllowedOrigin(endpoint, com.parentalcontrol.child.BuildConfig.DEBUG)) {
+            "Origin not permitted: $baseUrl"
+        }
         return executeHttpRequest(baseUrl.trimEnd('/') + path, method, jsonBody, bearerToken, extraHeaders)
     }
 

@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -105,21 +106,6 @@ class ChildRestClientTest {
     }
 
     @Test
-    fun testUnpairOutcomeVariants() {
-        val success = UnpairOutcome.Success
-        assertTrue(success is UnpairOutcome.Success)
-
-        val alreadyUnpaired = UnpairOutcome.AlreadyUnpairedOrRejected(404, "Device not found")
-        assertEquals(404, alreadyUnpaired.statusCode)
-
-        val transient = UnpairOutcome.TransientError(null, "Network down")
-        assertNull(transient.statusCode)
-
-        val transientAuth = UnpairOutcome.TransientError(401, "Unauthorized")
-        assertEquals(401, transientAuth.statusCode)
-    }
-
-    @Test
     fun testAckOutcomeTypedVariants() {
         val success: AckOutcome = AckOutcome.Success
         assertTrue(success is AckOutcome.Success)
@@ -173,7 +159,7 @@ class ChildRestClientTest {
         var callCount = 0
         client.requestOverride = { path, _, _, _, _ ->
             callCount++
-            if (path.startsWith("/api/v1/child/pair-ack/")) {
+            if (path.startsWith("/api/v1/child/pair-ack/") || path == "/api/v1/child/setup/ack") {
                 if (callCount == 1) throw IOException("Connection reset before response read")
                 ChildRestClient.HttpResponse(
                     200,
@@ -326,6 +312,14 @@ class ChildRestClientTest {
         assertEquals(12L, rl.retryAfterSeconds)
 
         // Generic authorization failures remain ambiguous; only the explicit revocation code is terminal.
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(404, "{}") }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
+        assertTrue(storage.isPaired())
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(200, "{}") }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
+        assertTrue(storage.isPaired())
+
         client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(503, "{}") }
         assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.TransientError)
         assertTrue(storage.isPaired()) // MUST NOT erase pairing on transient error!
@@ -337,7 +331,91 @@ class ChildRestClientTest {
         client.requestOverride = { _, _, _, _, _ ->
             ChildRestClient.HttpResponse(401, """{"code":"ASSOCIATION_REVOKED"}""")
         }
-        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.RevokedOrInvalid)
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.AssociationUnbound)
+
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_REVOKED"}""")
+        }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.CredentialsInvalid)
+
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(403, """{"code":"PARENT_INACTIVE"}""")
+        }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.ParentInactive)
+    }
+
+    @Test
+    fun verifyAssociation_expiredAccessTokenRefreshesAndHandlesRevocation() = runBlocking {
+        val (storage, _) = newPairedStorage()
+        val client = ChildRestClient("https://test.invalid")
+
+        // Case 1: Token expired, refresh returns ASSOCIATION_REVOKED -> must return AssociationUnbound
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(401, """{"code":"ASSOCIATION_REVOKED","error":"association revoked"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val revokedOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected AssociationUnbound but got $revokedOutcome", revokedOutcome is AssociationCheckOutcome.AssociationUnbound)
+        assertEquals(401, (revokedOutcome as AssociationCheckOutcome.AssociationUnbound).statusCode)
+
+        // Case 2: Token expired, refresh succeeds, setup returns associated -> must return Associated
+        client.requestOverride = { path, _, _, bearerToken, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> {
+                    if (bearerToken == "new_access_token") {
+                        ChildRestClient.HttpResponse(200, """{"status":"associated","deviceId":"11111111-1111-4111-8111-111111111111","parentId":"22222222-2222-4222-8222-222222222222"}""")
+                    } else {
+                        ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                    }
+                }
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(200, """{"deviceToken":"new_access_token","refreshToken":"new_refresh_token"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val successOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected Associated but got $successOutcome", successOutcome is AssociationCheckOutcome.Associated)
+
+        // Case 3: Token expired, refresh returns 403 PARENT_INACTIVE -> must return ParentInactive (not TransientError)
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(403, """{"code":"PARENT_INACTIVE","error":"parent suspended"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val parentInactiveOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected ParentInactive but got $parentInactiveOutcome", parentInactiveOutcome is AssociationCheckOutcome.ParentInactive)
+
+        // Case 4: Token expired, refresh returns 401 REFRESH_TOKEN_REVOKED -> must return CredentialsInvalid
+        client.requestOverride = { path, _, _, _, _ ->
+            when (path) {
+                "/api/v1/child/setup" -> ChildRestClient.HttpResponse(401, """{"code":"CHILD_TOKEN_EXPIRED","error":"jwt expired"}""")
+                "/api/v1/child/refresh-token" -> ChildRestClient.HttpResponse(401, """{"code":"REFRESH_TOKEN_REVOKED","error":"refresh revoked"}""")
+                else -> ChildRestClient.HttpResponse(404, "{}")
+            }
+        }
+        val refreshRevokedOutcome = client.verifyAssociation(storage)
+        assertTrue("Expected CredentialsInvalid but got $refreshRevokedOutcome", refreshRevokedOutcome is AssociationCheckOutcome.CredentialsInvalid)
+    }
+
+    @Test
+    fun restoreBinding_throwsOnServerOutage500Or429() = runBlocking {
+        val client = ChildRestClient("https://test.invalid")
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(500, """{"error":"Internal Error"}""") }
+        try {
+            client.restoreBinding("hardware-123")
+            fail("Expected IOException on 500 server error")
+        } catch (_: java.io.IOException) {}
+
+        client.requestOverride = { _, _, _, _, _ -> ChildRestClient.HttpResponse(429, """{"error":"Too Many Requests"}""") }
+        try {
+            client.restoreBinding("hardware-123")
+            fail("Expected IOException on 429 rate limit")
+        } catch (_: java.io.IOException) {}
     }
 
     private class InMemoryPrefs : SharedPreferences {

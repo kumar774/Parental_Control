@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   pgTable,
   uuid,
@@ -25,21 +26,23 @@ export const parentUsers = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     email: varchar('email', { length: 255 }).notNull().unique(),
+    bindingCode: varchar('binding_code', { length: 9 }).notNull().unique().$defaultFn(() => crypto.randomInt(100000000, 1000000000).toString()),
     fullName: text('full_name'),
     emailVerified: boolean('email_verified').notNull().default(false),
-    phone: varchar('phone', { length: 32 }),
     passwordHash: text('password_hash'),
     googleId: varchar('google_id', { length: 255 }).unique(),
     authProvider: varchar('auth_provider', { length: 32 }).notNull().default('local'),
-    familyPinHash: text('family_pin_hash'),
-    avatarR2Key: text('avatar_r2_key'),
     status: varchar('status', { length: 20 }).notNull().default('active'),
+    passwordLoginLockedAt: timestamp('password_login_locked_at', { withTimezone: true }),
+    passwordLoginLockReason: varchar('password_login_lock_reason', { length: 64 }),
+    passwordLoginUnlockedAt: timestamp('password_login_unlocked_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
   },
   (table) => [
     index('idx_users_status_created').on(table.status, table.createdAt),
     check('users_status_check', sql`${table.status} IN ('active', 'suspended')`),
+    check('users_binding_code_format_check', sql`${table.bindingCode} ~ '^[0-9]{9}$'`),
   ]
 );
 
@@ -59,28 +62,36 @@ export const childDevices = pgTable(
     childAvatarId: integer('child_avatar_id'),
     age: integer('age'),
     gender: varchar('gender', { length: 16 }),
-    setupStep: integer('setup_step').notNull().default(4),
+    setupStep: integer('setup_step').notNull().default(2),
     installationId: uuid('installation_id'),
     pairedAt: timestamp('paired_at', { withTimezone: true }),
     deviceModel: varchar('device_model', { length: 255 }),
+    deviceBrand: varchar('device_brand', { length: 100 }),
+    manufacturer: varchar('manufacturer', { length: 100 }),
+    macAddress: varchar('mac_address', { length: 64 }),
+    mdmType: varchar('mdm_type', { length: 50 }),
+    channel: varchar('channel', { length: 50 }),
+    countryCode: varchar('country_code', { length: 16 }),
     osVersion: varchar('os_version', { length: 100 }),
     appVersion: varchar('app_version', { length: 100 }),
-    oaidFingerprint: varchar('oaid_fingerprint', { length: 128 }),
+    androidDeviceId: varchar('android_device_id', { length: 128 }),
+    widevineId: varchar('widevine_id', { length: 128 }),
     isLocked: boolean('is_locked').notNull().default(false),
     batteryPct: integer('battery_pct'),
     isCharging: boolean('is_charging').notNull().default(false),
     accessibilityHealthy: boolean('accessibility_healthy').notNull().default(false),
     deviceAdminActive: boolean('device_admin_active').notNull().default(false),
-    knoxActive: boolean('knox_active').notNull().default(false),
     isUnpaired: boolean('is_unpaired').notNull().default(false),
     unpairedAt: timestamp('unpaired_at', { withTimezone: true }),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    bindingCompletedAt: timestamp('binding_completed_at', { withTimezone: true }),
   },
   (table) => [
     uniqueIndex('child_devices_active_installation').on(table.installationId).where(sql`${table.isUnpaired} = false`),
     index('idx_child_devices_parent').on(table.parentId),
     index('idx_child_devices_last_seen').on(table.lastSeenAt),
     index('idx_child_devices_unpaired').on(table.isUnpaired),
+    index('idx_child_devices_binding_completed').on(table.bindingCompletedAt),
     check(
       'child_devices_battery_pct_check',
       sql`${table.batteryPct} IS NULL OR (${table.batteryPct} >= 0 AND ${table.batteryPct} <= 100)`
@@ -91,6 +102,40 @@ export const childDevices = pgTable(
     ),
   ]
 );
+
+/**
+ * Unified Consent Records (Parent Supervision & Child Device Policy).
+ * Consolidates parent and child device consent audit trails into a single table
+ * with strict subject_type + foreign key cascade integrity.
+ */
+export const consents = pgTable(
+  'consents',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    subjectType: varchar('subject_type', { length: 24 }).notNull(),
+    parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
+    childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'cascade' }),
+    consentType: varchar('consent_type', { length: 64 }).notNull().default('parental_supervision'),
+    policyVersion: varchar('policy_version', { length: 32 }).notNull().default('v1.0'),
+    ipAddress: varchar('ip_address', { length: 45 }),
+    consentedAt: timestamp('consented_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_consents_parent').on(table.parentId).where(sql`${table.parentId} IS NOT NULL`),
+    index('idx_consents_child_device').on(table.childDeviceId).where(sql`${table.childDeviceId} IS NOT NULL`),
+    uniqueIndex('consents_child_device_policy_unique')
+      .on(table.childDeviceId, table.policyVersion)
+      .where(sql`${table.subjectType} = 'child_device'`),
+    check('consents_subject_type_check', sql`${table.subjectType} IN ('parent', 'child_device')`),
+    check(
+      'consents_subject_target_check',
+      sql`(${table.subjectType} = 'parent' AND ${table.parentId} IS NOT NULL AND ${table.childDeviceId} IS NULL) OR (${table.subjectType} = 'child_device' AND ${table.childDeviceId} IS NOT NULL AND ${table.parentId} IS NULL)`
+    ),
+  ]
+);
+
+export type Consent = typeof consents.$inferSelect;
+export type NewConsent = typeof consents.$inferInsert;
 
 /**
  * Child Device Tokens.
@@ -105,6 +150,7 @@ export const childDeviceTokens = pgTable(
     deviceId: uuid('device_id')
       .notNull()
       .references(() => childDevices.id, { onDelete: 'cascade' }),
+    pairingSessionId: uuid('pairing_session_id'),
     parentId: uuid('parent_id')
       .notNull()
       .references(() => parentUsers.id, { onDelete: 'cascade' }),
@@ -114,12 +160,12 @@ export const childDeviceTokens = pgTable(
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revocationReason: varchar('revocation_reason', { length: 64 }),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_child_device_tokens_device').on(table.deviceId),
+    index('idx_child_device_tokens_pairing_session').on(table.pairingSessionId),
     index('idx_child_device_tokens_hash').on(table.refreshTokenHash),
     index('idx_child_device_tokens_jti').on(table.currentJti),
   ]
@@ -165,17 +211,16 @@ export const parentRefreshTokens = pgTable(
       .notNull()
       .references(() => parentUsers.id, { onDelete: 'cascade' }),
     tokenHash: varchar('token_hash', { length: 64 }).notNull().unique(),
-    familyCardNo: varchar('family_card_no', { length: 64 }),
     deviceInfo: varchar('device_info', { length: 255 }),
     ipAddress: varchar('ip_address', { length: 45 }),
     isRevoked: boolean('is_revoked').notNull().default(false),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    sessionFamilyId: uuid('session_family_id'),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_parent_refresh_tokens_hash').on(table.tokenHash),
     index('idx_parent_refresh_tokens_parent').on(table.parentId),
     index('idx_parent_refresh_tokens_expires').on(table.expiresAt),
   ]
@@ -208,7 +253,7 @@ export const parentVerificationTokens = pgTable(
     index('idx_parent_verification_tokens_lookup').on(table.email, table.type, table.isUsed),
     index('idx_parent_verification_tokens_parent').on(table.parentId),
     index('idx_parent_verification_tokens_expires').on(table.expiresAt),
-    check('parent_verification_tokens_type_check', sql`${table.type} IN ('password_reset', 'email_verification')`),
+    check('parent_verification_tokens_type_v2_check', sql`${table.type} IN ('password_reset', 'password_reset_grant', 'email_verification')`),
   ]
 );
 
@@ -239,7 +284,28 @@ export const parentRateLimits = pgTable(
     count: integer('count').notNull().default(1),
     windowStartedAt: bigint('window_started_at', { mode: 'number' }).notNull(),
     expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-  }
+    blockedUntil: bigint('blocked_until', { mode: 'number' }).notNull().default(0),
+    lastFailedAt: bigint('last_failed_at', { mode: 'number' }),
+    stateGeneration: bigint('state_generation', { mode: 'number' }),
+    recordType: varchar('record_type', { length: 32 }).notNull().default('counter'),
+    reservationOwnerKey: varchar('reservation_owner_key', { length: 255 }),
+    bindingFingerprint: varchar('binding_fingerprint', { length: 128 }),
+  },
+  (table) => [
+    index('idx_parent_rate_limits_type_expires').on(table.recordType, table.expiresAt),
+    index('idx_parent_rate_limits_res_owner_exp')
+      .on(table.reservationOwnerKey, table.expiresAt)
+      .where(sql`${table.recordType} = 'login_reservation'`),
+    check(
+      'parent_rate_limits_record_type_check',
+      sql`${table.recordType} IN ('counter', 'login_account', 'login_reservation', 'installation_binding', 'challenge_replay')`
+    ),
+    check('parent_rate_limits_count_nonneg_check', sql`${table.count} >= 0`),
+    check(
+      'parent_rate_limits_reservation_owner_check',
+      sql`${table.recordType} <> 'login_reservation' OR ${table.reservationOwnerKey} IS NOT NULL`
+    ),
+  ]
 );
 
 export type ParentRateLimit = typeof parentRateLimits.$inferSelect;
@@ -258,7 +324,6 @@ export const systemAppSettings = pgTable(
     childAppDownloadUrl: text('child_app_download_url'),
     parentAppDownloadUrl: text('parent_app_download_url'),
     registrationEnabled: boolean('registration_enabled').notNull().default(true),
-    pairingCodeExpirySeconds: integer('pairing_code_expiry_seconds').notNull().default(900),
     childAppLatestVersion: text('child_app_latest_version').notNull().default('1.0.0'),
     childAppMinVersion: text('child_app_min_version').notNull().default('1.0.0'),
     updatedBy: uuid('updated_by').references(() => adminUsers.id, { onDelete: 'set null' }),
@@ -271,69 +336,31 @@ export type NewSystemAppSettings = typeof systemAppSettings.$inferInsert;
 
 /**
  * Device Pairing Sessions.
- * Tracks ephemeral 6/9-digit pairing codes and QR pairing payloads generated by parent or child.
+ * Tracks ephemeral enrollment sessions for parent and child.
  */
 export const pairingSessions = pgTable(
   'pairing_sessions',
   {
     id: uuid('id').defaultRandom().primaryKey(),
     parentId: uuid('parent_id').references(() => parentUsers.id, { onDelete: 'cascade' }),
-    pairingCode: varchar('pairing_code', { length: 16 }).notNull().unique(),
-    qrPayload: text('qr_payload').notNull(),
-    pollingToken: varchar('polling_token', { length: 64 }),
-    issuedDeviceToken: text('issued_device_token'),
     installationId: uuid('installation_id'),
-    requestHash: varchar('request_hash', { length: 64 }).unique(),
-    policyVersion: varchar('child_policy_version', { length: 32 }),
-    consentedAt: timestamp('child_consented_at', { withTimezone: true }),
-    childConfirmed: boolean('child_confirmed').notNull().default(false),
-    parentApproved: boolean('parent_approved').notNull().default(false),
-    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
-    ackHash: varchar('ack_hash', { length: 64 }),
-    claimedAt: timestamp('claimed_at', { withTimezone: true }),
     status: varchar('status', { length: 20 }).notNull().default('pending'),
     childDeviceId: uuid('child_device_id').references(() => childDevices.id, { onDelete: 'set null' }),
-    childName: text('child_name'),
     deviceModel: text('device_model'),
-    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    qrClaimHash: varchar('qr_claim_hash', { length: 64 }),
+    claimedAt: timestamp('claimed_at', { withTimezone: true }),
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex('pairing_sessions_one_active_manual_code_per_parent')
+    uniqueIndex('pairing_sessions_one_active_per_parent')
       .on(table.parentId)
-      .where(sql`${table.parentId} IS NOT NULL AND ${table.installationId} IS NULL AND ${table.status} = 'pending'`),
-    index('idx_pairing_sessions_code').on(table.pairingCode),
+      .where(sql`${table.parentId} IS NOT NULL AND ${table.status} IN ('pending', 'connecting')`),
     index('idx_pairing_sessions_parent').on(table.parentId),
-    index('idx_pairing_sessions_expires').on(table.expiresAt),
-    index('idx_pairing_sessions_polling_token').on(table.pollingToken),
-    check('pairing_sessions_status_check', sql`${table.status} IN ('pending', 'paired', 'expired', 'canceled')`),
+    check('pairing_sessions_status_check', sql`${table.status} IN ('pending', 'connecting', 'paired', 'canceled', 'expired')`),
   ]
 );
 
 export type PairingSession = typeof pairingSessions.$inferSelect;
 export type NewPairingSession = typeof pairingSessions.$inferInsert;
-
-/**
- * Parental Consent Records.
- * Tracks explicit parental consent acceptance with timestamp, policy version, and IP.
- */
-export const parentConsents = pgTable(
-  'parent_consents',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    parentId: uuid('parent_id')
-      .notNull()
-      .references(() => parentUsers.id, { onDelete: 'cascade' }),
-    consentType: varchar('consent_type', { length: 64 }).notNull().default('parental_supervision'),
-    policyVersion: varchar('policy_version', { length: 32 }).notNull().default('v1.0'),
-    ipAddress: varchar('ip_address', { length: 45 }),
-    consentedAt: timestamp('consented_at', { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index('idx_parent_consents_parent').on(table.parentId),
-  ]
-);
-
-export type ParentConsent = typeof parentConsents.$inferSelect;
-export type NewParentConsent = typeof parentConsents.$inferInsert;
 

@@ -33,10 +33,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.parentalcontrol.child.network.AckOutcome
+import com.parentalcontrol.child.network.AckRetryResult
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.network.PairAckRetryManager
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.Enrollment
+import com.parentalcontrol.child.storage.PairingStatus
+import com.parentalcontrol.child.storage.SetupStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -45,7 +49,12 @@ import java.util.Date
 import java.util.UUID
 
 @Composable
-fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () -> Unit) {
+fun ConnectToParentScreen(
+    onNavigateBack: () -> Unit,
+    onCredentialsStored: () -> Unit,
+    onAlreadyConnected: () -> Unit = {},
+    resumeIncompleteEnrollment: Boolean = false
+) {
     val context = LocalContext.current
     val storage = remember { DeviceStorage.getInstance(context) }
     val client = ChildRestClient.instance
@@ -55,120 +64,280 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
-    var cancelPrompt by remember { mutableStateOf(false) }
     var showAcquireHelp by remember { mutableStateOf(false) }
+    var showConfirmDialog by remember { mutableStateOf(false) }
+    var pendingParentEmail by remember { mutableStateOf("") }
+    var qrClaimToken by remember { mutableStateOf(storage.getOrCreateQrClaimToken()) }
+    var qrWaitRetry by remember { mutableIntStateOf(0) }
 
     fun clear() {
         storage.clearEnrollment()
         attempt = null
         message = ""
+        showConfirmDialog = false
     }
     fun start(parentCode: String?) {
-        if (busy || attempt?.sessionId != null) return
-        val current = attempt ?: Enrollment(UUID.randomUUID().toString(), parentCode)
+        if (busy) return
+        if (storage.getPendingPairAck() != null) {
+            message = "Connection awaiting confirmation. Retrying in background..."
+            return
+        }
+        val currentCode = parentCode?.trim().orEmpty()
+        if (currentCode.length != 9) return
         busy = true
         error = ""
         scope.launch {
             try {
-                storage.saveEnrollment(current)
-                attempt = current
-                val issued = client.startEnrollment(current, storage)
-                storage.saveEnrollment(issued)
-                attempt = issued
+                val probe = client.probeHardwareCode(currentCode)
+                if (probe.valid) {
+                    pendingParentEmail = probe.parentEmail ?: "Parent Account"
+                    showConfirmDialog = true
+                } else {
+                    error = probe.message ?: "Invalid binding code. Please check and retry."
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: ChildRestClient.EnrollmentException) {
-                if (e.status in listOf(400, 403, 404, 409, 410, 422)) clear()
-                error = e.message.orEmpty()
-            } catch (_: Exception) {
-                error = "Could not start pairing. Check the connection and retry."
-            } finally { busy = false }
+            } catch (e: Exception) {
+                android.util.Log.e("ConnectToParent", "Probe failed", e)
+                error = e.localizedMessage ?: "Could not verify binding code. Check network connection."
+            } finally {
+                busy = false
+            }
         }
     }
-    fun decide(confirm: Boolean) {
-        val current = attempt ?: return
+
+    fun confirmBinding() {
         if (busy) return
+        if (storage.getPendingPairAck() != null) {
+            message = "Connection awaiting confirmation. Retrying in background..."
+            return
+        }
+        val currentCode = code.trim()
+        if (currentCode.length != 9) return
         busy = true
         error = ""
         scope.launch {
             try {
-                client.decideEnrollment(current, confirm)
-                if (confirm) {
-                    val approved = current.copy(confirmed = true)
-                    storage.saveEnrollment(approved)
-                    attempt = approved
-                } else clear()
+                val hid = storage.getHardwareId()
+                val operation = storage.enrollment()?.takeIf {
+                    it.code == currentCode && it.confirmed && it.requestId.matches(Regex("[a-f0-9]{64}"))
+                } ?: Enrollment(
+                    requestId = ("${UUID.randomUUID()}${UUID.randomUUID()}").replace("-", ""),
+                    code = currentCode, confirmed = true
+                ).also { storage.saveEnrollment(it) }
+                attempt = operation
+                val result = client.activateHardwareCode(
+                currentCode,
+                hid,
+                operationToken = operation.requestId,
+                countryCode = ChildRestClient.resolveCountryCode(context),
+                widevineId = storage.getWidevineDeviceId()
+            )
+                val isValidNewEnrollment = result.success &&
+                    !result.deviceId.isNullOrBlank() &&
+                    !result.parentId.isNullOrBlank() &&
+                    !result.deviceToken.isNullOrBlank() &&
+                    !result.refreshToken.isNullOrBlank() &&
+                    !result.sessionId.isNullOrBlank() &&
+                    runCatching { java.util.UUID.fromString(result.deviceId) }.isSuccess &&
+                    runCatching { java.util.UUID.fromString(result.parentId) }.isSuccess &&
+                    runCatching { java.util.UUID.fromString(result.sessionId) }.isSuccess
+
+                if (isValidNewEnrollment) {
+                    showConfirmDialog = false
+
+                    // Atomic storage of pairing session + pending ACK
+                    storage.savePairingSessionWithPendingAck(
+                        deviceId = result.deviceId!!,
+                        deviceToken = result.deviceToken!!,
+                        parentId = result.parentId!!,
+                        childName = result.childName ?: "Child",
+                        sessionId = result.sessionId!!,
+                        refreshToken = result.refreshToken
+                    )
+                    val targetSessionId = result.sessionId!!
+                    when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
+                        is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                            if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                storage.setupStage = SetupStage.STARTED
+                                if (storage.hasConsent) {
+                                    runCatching { client.recordChildConsent(storage) }
+                                }
+                                onCredentialsStored()
+                            }
+                        }
+                        is AckOutcome.TransientFailure -> {
+                            if (storage.isPendingAckSession(targetSessionId)) {
+                                PairAckRetryManager.scheduleBackgroundRetry(context)
+                                // Keep in connecting state awaiting background acknowledgment; DO NOT finalize prematurely
+                                message = "Connection awaiting confirmation. Retrying in background..."
+                            }
+                        }
+                        is AckOutcome.PermanentFailure -> {
+                            if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected by server." }
+                                onAlreadyConnected()
+                            }
+                        }
+                    }
+                } else if (result.alreadyConnected) {
+                    if (storage.isPairingFinalized() && !storage.getSession().deviceToken.isNullOrBlank()) {
+                        storage.setupStage = SetupStage.STARTED
+                        onCredentialsStored()
+                    } else {
+                        onAlreadyConnected()
+                    }
+                } else {
+                    error = result.message ?: "Invalid binding code. Please check and retry."
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                error = "Could not verify the decision. Reconnect and try again."
-            } finally { busy = false }
+            } catch (e: Exception) {
+                android.util.Log.e("ConnectToParent", "Activation failed", e)
+                error = e.localizedMessage ?: "Could not complete pairing. Check network connection."
+            } finally {
+                busy = false
+            }
         }
     }
     fun back() {
-        if (attempt == null) onNavigateBack() else cancelPrompt = true
+        onNavigateBack()
     }
     BackHandler { back() }
 
-    LaunchedEffect(attempt, busy) {
-        val current = attempt ?: return@LaunchedEffect
-        val sid = current.sessionId ?: return@LaunchedEffect
-        val token = current.pollingToken ?: return@LaunchedEffect
-        if (busy) return@LaunchedEffect
-        while (true) {
-            val status = client.checkPairStatus(sid, token)
-            if (busy || current != attempt) return@LaunchedEffect
-            when (status.status) {
-                "paired" -> {
-                    if (!storage.isValidUuid(status.deviceId) || !storage.isValidUuid(status.parentId) ||
-                        status.deviceToken.isNullOrBlank() || status.refreshToken.isNullOrBlank()) {
-                        error = "The server could not deliver a complete device session. Reconnecting…"
-                    } else {
-                        try {
-                            storage.savePairingSessionWithPendingAck(status.deviceId!!, status.deviceToken,
-                                status.parentId!!, status.childName.orEmpty(), sid, token, status.refreshToken)
-                            PairAckRetryManager.scheduleBackgroundRetry(context)
-                            PairAckRetryManager.retryPendingAckIfNeeded(context, storage)
-                            onCredentialsStored()
-                            return@LaunchedEffect
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            error = "Could not safely save the device session. Retrying…"
-                        }
+    LaunchedEffect(resumeIncompleteEnrollment) {
+        if (resumeIncompleteEnrollment && attempt?.confirmed == true &&
+            attempt?.requestId?.matches(Regex("[a-f0-9]{64}")) == true &&
+            storage.getPendingPairAck() == null
+        ) confirmBinding()
+    }
+
+    LaunchedEffect(Unit) {
+        PairAckRetryManager.ackCompletionFlow.collect { completion ->
+            if (storage.activeSessionId() != completion.sessionId) return@collect
+            when (val outcome = completion.result) {
+                AckRetryResult.Confirmed, AckRetryResult.NonePending -> {
+                    if (storage.isPairingFinalized()) {
+                        storage.setupStage = SetupStage.STARTED
+                        onCredentialsStored()
                     }
                 }
-                "expired", "canceled", "not_found", "unauthorized" -> {
-                    clear()
-                    error = when (status.status) {
-                        "expired" -> "This pairing attempt expired. Start again."
-                        "canceled" -> "Pairing was canceled."
-                        "unauthorized" -> "Pairing session authorization failed. Start again."
-                        else -> "Pairing session is no longer available. Start again."
-                    }
-                    return@LaunchedEffect
+                is AckRetryResult.StaleDiscarded -> {
+                    // Stale retry result from obsolete session; ignore
                 }
-                "rate_limited" -> {
-                    message = "Too many checks. Waiting before retrying…"
-                    delay(((status.retryAfterSeconds ?: 10L).coerceIn(3L, 60L)) * 1000L)
-                    continue
+                is AckRetryResult.TerminalFailure -> {
+                    // The retry manager has already applied its session-scoped terminal mutation.
+                    // Reclassify the association instead of clearing unrelated local state.
+                    busy = false
+                    onAlreadyConnected()
                 }
-                "error" -> message = "Reconnecting to the pairing service…"
-                else -> {
-                    val email = status.maskedParentEmail
-                    if (!email.isNullOrBlank() && (current.maskedEmail != email || current.confirmed != status.childConfirmed)) {
-                        val updated = current.copy(maskedEmail = email, confirmed = status.childConfirmed)
-                        storage.saveEnrollment(updated)
-                        attempt = updated
-                    }
-                    message = when {
-                        current.confirmed -> "Waiting for the parent to approve this device."
-                        current.maskedEmail != null -> "Confirm the parent account to continue."
-                        else -> "Waiting for the Parent App."
-                    }
+                is AckRetryResult.TransientPending -> {
+                    message = "Connection awaiting confirmation. Retrying in background..."
                 }
             }
-            delay(3500)
+        }
+    }
+
+    // Event-driven QR enrollment completion listener (replaces generic 3s restoreBinding polling).
+    // Scoped strictly to qrClaimToken; stops on success, cancellation, expiry, or leaving screen.
+    LaunchedEffect(qrClaimToken, qrWaitRetry) {
+        val hid = storage.getHardwareId()
+        var waitAttempts = 0
+        var claimWasReady = false
+        while (waitAttempts < 24 && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            if (busy || showConfirmDialog) {
+                delay(500)
+                continue
+            }
+            waitAttempts++
+            val waitOutcome = runCatching {
+                client.waitForQrClaim(hid, qrClaimToken, storage.installationId)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                com.parentalcontrol.child.network.QrWaitOutcome.Error(null, e.localizedMessage ?: "Network error")
+            }
+
+            when (waitOutcome) {
+                is com.parentalcontrol.child.network.QrWaitOutcome.Ready -> {
+                    claimWasReady = true
+                    if (storage.isPairingFinalized() || storage.getPendingPairAck() != null) return@LaunchedEffect
+                    if (busy || showConfirmDialog) { delay(500); continue }
+                    busy = true
+                    error = ""
+                    try {
+                        val claimResult = client.claimQrEnrollment(
+                            hid,
+                            qrClaimToken,
+                            storage.installationId,
+                            storage.getWidevineDeviceId()
+                        )
+                        val validClaim = claimResult.success &&
+                            !claimResult.deviceId.isNullOrBlank() &&
+                            !claimResult.parentId.isNullOrBlank() &&
+                            !claimResult.deviceToken.isNullOrBlank() &&
+                            !claimResult.refreshToken.isNullOrBlank() &&
+                            !claimResult.sessionId.isNullOrBlank()
+                        if (validClaim) {
+                            storage.savePairingSessionWithPendingAck(
+                                deviceId = claimResult.deviceId!!,
+                                deviceToken = claimResult.deviceToken!!,
+                                parentId = claimResult.parentId!!,
+                                childName = claimResult.childName ?: "Child",
+                                sessionId = claimResult.sessionId!!,
+                                refreshToken = claimResult.refreshToken
+                            )
+                            val targetSessionId = claimResult.sessionId!!
+                            when (val ackOutcome = client.sendSetupAck(targetSessionId, storage)) {
+                                is AckOutcome.Success, is AckOutcome.AlreadyAcknowledged -> {
+                                    if (storage.clearPendingPairAckIfSessionMatches(targetSessionId)) {
+                                        storage.setupStage = SetupStage.STARTED
+                                        if (storage.hasConsent) {
+                                            runCatching { client.recordChildConsent(storage) }
+                                        }
+                                        onCredentialsStored()
+                                        return@LaunchedEffect
+                                    }
+                                }
+                                is AckOutcome.TransientFailure -> {
+                                    if (storage.isPendingAckSession(targetSessionId)) {
+                                        PairAckRetryManager.scheduleBackgroundRetry(context)
+                                        message = "Connection awaiting confirmation. Retrying in background..."
+                                        return@LaunchedEffect
+                                    }
+                                }
+                                is AckOutcome.PermanentFailure -> {
+                                    if (storage.markPairingRequiresRepairIfPendingSessionMatches(targetSessionId)) {
+                                        error = ackOutcome.message.ifBlank { "Pairing acknowledgment rejected." }
+                                        onAlreadyConnected()
+                                        return@LaunchedEffect
+                                    }
+                                }
+                            }
+                        } else {
+                            error = claimResult.message ?: "Failed to complete QR enrollment."
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        error = e.localizedMessage ?: "QR enrollment claim failed."
+                    } finally {
+                        busy = false
+                    }
+                    delay(1000)
+                }
+                is com.parentalcontrol.child.network.QrWaitOutcome.Waiting -> {
+                    // Long-poll returned after 25s without scan; continue bounded wait
+                }
+                is com.parentalcontrol.child.network.QrWaitOutcome.Error -> {
+                    delay(2000)
+                }
+            }
+        }
+        // Coordinate QR expiry with listener: rotate to a fresh QR claim token if still unpaired
+        if (!claimWasReady && !busy && !showConfirmDialog && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            qrClaimToken = storage.rotateQrClaimToken()
+        } else if (claimWasReady && !storage.isPairingFinalized() && storage.getPendingPairAck() == null) {
+            error = "Connection confirmation is unavailable. Check the connection and retry."
         }
     }
 
@@ -220,7 +389,20 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
             lineHeight = 20.sp
         )
 
-        // Card 1: Generate QR Code
+        // Card 1: Static Hardware QR Code with ephemeral installation-bound claim token
+        val staticQrUrl = remember(qrClaimToken) {
+            val apiOrigin = com.parentalcontrol.child.BuildConfig.API_ORIGIN.trimEnd('/')
+            "$apiOrigin/#/parentactivate?type=licence" +
+                "&brand=${android.net.Uri.encode(android.os.Build.BRAND)}" +
+                "&model=${android.net.Uri.encode(android.os.Build.MODEL)}" +
+                "&sn=${android.net.Uri.encode(storage.getHardwareId())}" +
+                "&mac=" +
+                "&claim=${android.net.Uri.encode(qrClaimToken)}"
+        }
+        val qrBitmap = remember(staticQrUrl) {
+            QrCodeGenerator.generateQrBitmap(staticQrUrl)
+        }
+
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
@@ -238,39 +420,20 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                 ) {
                     Icon(Icons.Default.QrCode, null, tint = BrandPurple, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Generate QR code", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("QR Code Binding", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 Text(
-                    text = "Ask your parent to scan this code with the Parent App.",
+                    text = "Scan this QR code using the Parent App camera scanner.",
                     fontSize = 13.sp,
                     color = Color(0xFF64748B),
                     modifier = Modifier.fillMaxWidth()
                 )
-                val qr = attempt?.qr
-                if (qr != null) {
-                    val bitmap = remember(qr) { QrCodeGenerator.generateQrBitmap(qr) }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = "Child enrollment QR code",
-                            modifier = Modifier.size(200.dp)
-                        )
-                    }
-                    Text(
-                        text = "Expires at " + DateFormat.getTimeInstance().format(Date(attempt!!.expiresAt)),
-                        fontSize = 12.sp,
-                        color = Color(0xFF94A3B8)
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "Child QR code",
+                        modifier = Modifier.size(200.dp)
                     )
-                } else {
-                    Button(
-                        onClick = { start(null) },
-                        enabled = !busy && attempt?.code == null,
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(23.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-                    ) {
-                        Text(if (attempt == null) "Generate QR code" else "Retry", fontWeight = FontWeight.SemiBold)
-                    }
                 }
             }
         }
@@ -306,7 +469,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                         val normalized = raw.filter { c -> c in '0'..'9' }.take(9)
                         code = normalized
                     },
-                    enabled = !busy && attempt == null,
+                    enabled = !busy,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
@@ -369,7 +532,7 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
 
                 Button(
                     onClick = { start(code) },
-                    enabled = !busy && code.length == 9 && (attempt == null || attempt?.code == code && attempt?.sessionId == null),
+                    enabled = !busy && code.length == 9,
                     modifier = Modifier.fillMaxWidth().height(50.dp),
                     shape = RoundedCornerShape(25.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -385,11 +548,9 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
 
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (message.isNotBlank()) Text(message, fontSize = 13.sp, color = Color(0xFF475569))
-        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
-        if (attempt != null) {
-            TextButton(onClick = { cancelPrompt = true }, enabled = !busy) {
-                Text("Cancel pairing", color = Color(0xFFE53935))
-            }
+        if (error.isNotBlank()) {
+            Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+            TextButton(onClick = { error = ""; qrWaitRetry++ }, enabled = !busy) { Text("Retry connection") }
         }
     }
 
@@ -406,105 +567,97 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
             },
             confirmButton = {
                 TextButton(onClick = { showAcquireHelp = false }) {
-                    Text("Got it", color = FlashGetPurple)
+                    Text("Got it", color = BrandPurple)
                 }
             }
         )
     }
 
-    val current = attempt
-    if (!cancelPrompt && current?.maskedEmail != null && !current.confirmed) {
-        Dialog(onDismissRequest = { if (!busy) cancelPrompt = true }) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color.White,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
+    if (showConfirmDialog) {
+        Dialog(onDismissRequest = { if (!busy) showConfirmDialog = false }) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
             ) {
                 Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        IconButton(
-                            onClick = { if (!busy) cancelPrompt = true },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B))
-                        }
-                    }
-
-                    // Linking Illustration matching 3rd screen2
                     Box(
-                        modifier = Modifier.size(130.dp, 100.dp),
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(BrandPurple.copy(alpha = 0.12f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp, 90.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(BrandPurple.copy(alpha = 0.12f))
-                                .border(2.dp, BrandPurple, RoundedCornerShape(12.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Link,
-                                contentDescription = null,
-                                tint = BrandPurple,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Link,
+                            contentDescription = null,
+                            tint = BrandPurple,
+                            modifier = Modifier.size(32.dp)
+                        )
                     }
 
-                    Spacer(Modifier.height(12.dp))
-
                     Text(
-                        text = "Binding Confirmation",
-                        fontSize = 20.sp,
+                        text = "Bind device",
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF1E293B)
                     )
 
-                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Confirm to bind with the parent account?",
+                        fontSize = 14.sp,
+                        color = Color(0xFF64748B),
+                        textAlign = TextAlign.Center
+                    )
 
                     Text(
-                        text = "Your device will be bound to:",
-                        fontSize = 14.sp,
-                        color = Color(0xFF64748B)
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = current.maskedEmail ?: "",
+                        text = pendingParentEmail,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = BrandPurple
+                        color = BrandPurple,
+                        textAlign = TextAlign.Center
                     )
 
                     if (error.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                        Text(
+                            text = error,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
                     }
 
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(4.dp))
 
                     Button(
-                        onClick = { decide(true) },
+                        onClick = ::confirmBinding,
                         enabled = !busy,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
                         shape = RoundedCornerShape(24.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BrandPurple,
+                            disabledContainerColor = BrandPurple.copy(alpha = 0.45f)
+                        )
                     ) {
-                        Text("Confirm", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        if (busy) {
+                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Confirm", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
 
-                    Spacer(Modifier.height(6.dp))
-
                     TextButton(
-                        onClick = { decide(false) },
+                        onClick = { if (!busy) showConfirmDialog = false },
                         enabled = !busy
                     ) {
                         Text("Cancel", color = Color(0xFF64748B), fontSize = 14.sp)
@@ -512,35 +665,6 @@ fun ConnectToParentScreen(onNavigateBack: () -> Unit, onCredentialsStored: () ->
                 }
             }
         }
-    }
-    if (cancelPrompt) {
-        AlertDialog(
-            onDismissRequest = { cancelPrompt = false },
-            title = { Text("Cancel pairing?") },
-            text = { Text("You can start a new pairing attempt later.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        cancelPrompt = false
-                        if (current?.sessionId != null) {
-                            decide(false)
-                        } else if (current != null) {
-                            start(current.code)
-                        } else {
-                            onNavigateBack()
-                        }
-                    },
-                    enabled = !busy
-                ) {
-                    Text(if (current != null && current.sessionId == null) "Recover attempt" else "Cancel pairing")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { cancelPrompt = false }) {
-                    Text("Keep pairing")
-                }
-            }
-        )
     }
 }
 

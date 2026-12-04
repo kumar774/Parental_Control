@@ -28,6 +28,8 @@ if (!isExplicitRealPostgresTest) {
 export const KNOWN_DEV_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 export const KNOWN_DEV_RATE_LIMIT_KEY = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
 export const KNOWN_DEV_JWT_SECRET = 'access_secret_super_secure_random_key_min_64_characters_for_parental_control_2026';
+export const KNOWN_DEV_OTP_HMAC_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+export const KNOWN_DEV_CHILD_SIGNING_SECRET = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
 
 export const envSchema = z
   .object({
@@ -54,6 +56,11 @@ export const envSchema = z
       .length(64, 'IDENTIFIER_RATE_LIMIT_KEY must be exactly 64 hex characters (32 bytes)')
       .regex(/^[0-9a-fA-F]+$/, 'IDENTIFIER_RATE_LIMIT_KEY must be a valid hex string')
       .optional(),
+    IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY: z
+      .string()
+      .length(64, 'IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]+$/, 'IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY must be a valid hex string')
+      .optional(),
 
     MOBILE_DOWNLOAD_ORIGINS: z.string().default('https://github.com,https://releases.parentalcontrol.local'),
 
@@ -64,6 +71,17 @@ export const envSchema = z
     JWT_ACCESS_SECRET: z
       .string()
       .min(32, 'JWT_ACCESS_SECRET must be at least 32 characters')
+      .optional(),
+    VERIFICATION_OTP_HMAC_KEY: z.string().length(64).regex(/^[0-9a-fA-F]{64}$/).optional(),
+    VERIFICATION_OTP_PREVIOUS_KEY: z
+      .string()
+      .length(64, 'VERIFICATION_OTP_PREVIOUS_KEY must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]{64}$/, 'VERIFICATION_OTP_PREVIOUS_KEY must be a valid hex string')
+      .optional(),
+    CHILD_REQUEST_SIGNING_SECRET: z
+      .string()
+      .length(64, 'CHILD_REQUEST_SIGNING_SECRET must be exactly 64 hex characters (32 bytes)')
+      .regex(/^[0-9a-fA-F]{64}$/, 'CHILD_REQUEST_SIGNING_SECRET must be a valid hex string')
       .optional(),
   })
   .superRefine((data, ctx) => {
@@ -83,6 +101,22 @@ export const envSchema = z
           message:
             'Production security violation: ENCRYPTION_MASTER_KEY cannot use known development default key.',
           path: ['ENCRYPTION_MASTER_KEY'],
+        });
+      }
+      if (data.IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY?.toLowerCase() === KNOWN_DEV_RATE_LIMIT_KEY.toLowerCase()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Production security violation: IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY cannot use known development default key.',
+          path: ['IDENTIFIER_RATE_LIMIT_PREVIOUS_KEY'],
+        });
+      }
+      if (data.VERIFICATION_OTP_PREVIOUS_KEY?.toLowerCase() === KNOWN_DEV_OTP_HMAC_KEY.toLowerCase()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Production security violation: VERIFICATION_OTP_PREVIOUS_KEY cannot use known development default key.',
+          path: ['VERIFICATION_OTP_PREVIOUS_KEY'],
         });
       }
     }
@@ -122,6 +156,22 @@ export const envSchema = z
         });
       }
     }
+
+    if (isProd) {
+      if (!data.VERIFICATION_OTP_HMAC_KEY) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: VERIFICATION_OTP_HMAC_KEY is mandatory.', path: ['VERIFICATION_OTP_HMAC_KEY'] });
+      } else if (data.VERIFICATION_OTP_HMAC_KEY.toLowerCase() === KNOWN_DEV_OTP_HMAC_KEY) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: VERIFICATION_OTP_HMAC_KEY cannot use the known development key.', path: ['VERIFICATION_OTP_HMAC_KEY'] });
+      } else if ([data.ENCRYPTION_MASTER_KEY, data.JWT_ACCESS_SECRET, data.IDENTIFIER_RATE_LIMIT_KEY]
+        .some((key) => key && key.toLowerCase() === data.VERIFICATION_OTP_HMAC_KEY!.toLowerCase())) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'VERIFICATION_OTP_HMAC_KEY must be distinct from other application secrets.', path: ['VERIFICATION_OTP_HMAC_KEY'] });
+      }
+      if (!data.CHILD_REQUEST_SIGNING_SECRET) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_REQUEST_SIGNING_SECRET is mandatory.', path: ['CHILD_REQUEST_SIGNING_SECRET'] });
+      } else if (data.CHILD_REQUEST_SIGNING_SECRET.toLowerCase() === KNOWN_DEV_CHILD_SIGNING_SECRET) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Production security violation: CHILD_REQUEST_SIGNING_SECRET cannot use the known development key.', path: ['CHILD_REQUEST_SIGNING_SECRET'] });
+      }
+    }
   })
   .transform((data) => {
     // Provide safe fallbacks only for development and test environments
@@ -134,6 +184,10 @@ export const envSchema = z
         data.IDENTIFIER_RATE_LIMIT_KEY || (isProd ? '' : KNOWN_DEV_RATE_LIMIT_KEY),
       JWT_ACCESS_SECRET:
         data.JWT_ACCESS_SECRET || (isProd ? '' : KNOWN_DEV_JWT_SECRET),
+      VERIFICATION_OTP_HMAC_KEY:
+        data.VERIFICATION_OTP_HMAC_KEY || (isProd ? '' : KNOWN_DEV_OTP_HMAC_KEY),
+      CHILD_REQUEST_SIGNING_SECRET:
+        data.CHILD_REQUEST_SIGNING_SECRET || (isProd ? '' : KNOWN_DEV_CHILD_SIGNING_SECRET),
     };
   });
 

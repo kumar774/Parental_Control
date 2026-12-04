@@ -58,8 +58,6 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
     });
   }
 
-  const isUnpairRoute = request.url.endsWith('/unpair');
-
   // 1. Verify child device exists
   const [device] = await db
     .select()
@@ -77,11 +75,6 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
   }
 
   if (device.isUnpaired) {
-    if (isUnpairRoute) {
-      // Idempotent unpair: pass through to unpair handler
-      request.childDevice = device;
-      return;
-    }
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
@@ -102,26 +95,20 @@ export async function requireChildDeviceAuth(request: FastifyRequest, reply: Fas
     )
     .limit(1);
 
-  if (!tokenRecord) {
+  if (!tokenRecord || tokenRecord.parentId !== device.parentId || decoded.parentId !== device.parentId) {
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
-      code: 'ASSOCIATION_REVOKED',
+      code: 'CHILD_TOKEN_REVOKED',
       message: 'Device credentials have been revoked or rotated',
     });
   }
 
   if (tokenRecord.isRevoked) {
-    if (isUnpairRoute && tokenRecord.revocationReason === 'child_unpair') {
-      // Idempotent unpair retry: pass through to unpair handler
-      request.childDevice = device;
-      request.childTokenRecord = tokenRecord;
-      return;
-    }
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
-      code: 'ASSOCIATION_REVOKED',
+      code: 'CHILD_TOKEN_REVOKED',
       message: 'Device credentials have been revoked or rotated',
     });
   }

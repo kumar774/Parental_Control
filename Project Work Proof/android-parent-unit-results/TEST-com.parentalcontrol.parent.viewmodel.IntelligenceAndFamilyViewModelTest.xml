@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.viewmodel.IntelligenceAndFamilyViewModelTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:20.170Z" hostname="KUMAR-SHIVA" time="0.07">
+  <properties/>
+  <testcase name="sendChatMessage_dispatchesSuccessfully" classname="com.parentalcontrol.parent.viewmodel.IntelligenceAndFamilyViewModelTest" time="0.017"/>
+  <testcase name="addEmergencyContact_savesContact" classname="com.parentalcontrol.parent.viewmodel.IntelligenceAndFamilyViewModelTest" time="0.021"/>
+  <testcase name="loadIntelligence_populatesUsageSummary" classname="com.parentalcontrol.parent.viewmodel.IntelligenceAndFamilyViewModelTest" time="0.019"/>
+  <testcase name="addKeyword_dispatchesWithoutError" classname="com.parentalcontrol.parent.viewmodel.IntelligenceAndFamilyViewModelTest" time="0.012"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

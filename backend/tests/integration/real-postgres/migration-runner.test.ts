@@ -33,7 +33,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     return name;
   }
 
-  function runMigrationCli(databaseUrl: string, options: { encoding: BufferEncoding; stdio?: 'pipe' } = { encoding: 'utf8' }): string | Buffer {
+  function runMigrationCli(databaseUrl: string, options: { encoding: BufferEncoding; stdio?: 'pipe'; repairMissingQrClaimColumn?: boolean } = { encoding: 'utf8' }): string | Buffer {
     const target = new URL(databaseUrl);
     const targetDb = decodeURIComponent(target.pathname.slice(1));
     const targetRole = decodeURIComponent(target.username);
@@ -56,6 +56,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       '--import', 'tsx',
       '--import', './tests/integration/real-postgres/preflight-entry.mjs',
       './src/db/migrate.ts',
+      ...(options.repairMissingQrClaimColumn ? ['--repair-missing-qr-claim-column'] : []),
     ], { cwd: backendDir, env, encoding: options.encoding, stdio: options.stdio });
   }
 
@@ -104,6 +105,40 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     return createTestDbUrl(dbName);
   }
 
+  async function applyRecordedMigrationsBefore(pool: pg.Pool, targetMigration: string) {
+    const client = await pool.connect();
+    try {
+      await client.query('GRANT CREATE ON SCHEMA public TO parental_migrator;');
+      await client.query('ALTER SCHEMA public OWNER TO parental_migrator;');
+      await client.query('SET ROLE parental_migrator;');
+      await client.query(`
+        CREATE TABLE public.schema_migrations (
+          id SERIAL PRIMARY KEY,
+          name VARCHAR(255) NOT NULL UNIQUE,
+          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+        );
+      `);
+      const priorFiles = fs.readdirSync(drizzleDir)
+        .filter((name) => /^\d{4}_.*\.sql$/.test(name) && name < targetMigration)
+        .sort();
+      for (const name of priorFiles) {
+        await client.query('BEGIN;');
+        try {
+          const migrationSql = fs.readFileSync(path.join(drizzleDir, name), 'utf8');
+          await client.query(migrationSql);
+          await client.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
+          await client.query('COMMIT;');
+        } catch (error) {
+          await client.query('ROLLBACK;').catch(() => {});
+          throw error;
+        }
+      }
+    } finally {
+      await client.query('RESET ROLE;').catch(() => {});
+      client.release();
+    }
+  }
+
   async function dropDisposableDatabase(dbName: string) {
     if (!createdTestDbs.includes(dbName)) throw new Error('Refusing cleanup for a database not created by this test run.');
     const identity = await mainConn.pool.query(`
@@ -116,7 +151,31 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       || identity.rows[0].comment !== `codex-test-run:${runId}`) {
       throw new Error('Refusing to clean up a database whose owner or run marker does not match this test run.');
     }
-    await mainConn.pool.query(`DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`);
+    let dropped = false;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      try {
+        // Prefer plain DROP DATABASE on retry after 42501 so transient autovacuum/exiting backends can detach
+        const sqlDrop = attempt === 1
+          ? `DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`
+          : `DROP DATABASE ${quoteIdentifier(dbName)};`;
+        await mainConn.pool.query(sqlDrop);
+        dropped = true;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.code === '42501' || err?.code === '55006') {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!dropped) {
+      await mainConn.pool.query(`DROP DATABASE ${quoteIdentifier(dbName)} WITH (FORCE);`).catch(() => {
+        throw lastErr;
+      });
+    }
     const idx = createdTestDbs.indexOf(dbName);
     if (idx !== -1) {
       createdTestDbs.splice(idx, 1);
@@ -131,8 +190,8 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       // Execute the actual CLI command as required by PR instructions
       const output = runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
-      assert.ok(output.includes('[Migration Runner] Discovered 14 versioned migration scripts'));
-      assert.ok(output.includes('[Migration Runner] Complete: 14 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Discovered 29 versioned migration scripts'));
+      assert.ok(output.includes('[Migration Runner] Complete: 29 migration(s) applied successfully'));
 
       // Verify migration tracking in schema_migrations
       const client = createTestPool(testDbUrl);
@@ -140,7 +199,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         const migrationsRes = await client.query('SELECT name FROM public.schema_migrations ORDER BY name ASC;');
         const recordedNames = migrationsRes.rows.map((r: { name: string }) => r.name);
 
-        assert.equal(recordedNames.length, 14, 'All 14 versioned migrations must be tracked');
+        assert.equal(recordedNames.length, 29, 'All 29 versioned migrations must be tracked');
         assert.ok(recordedNames.includes('0000_fast_yellow_claw.sql'));
         assert.ok(recordedNames.includes('0008_system_smtp_settings.sql'));
         assert.ok(recordedNames.includes('0009_pairing_and_app_settings.sql'));
@@ -148,19 +207,22 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         assert.ok(recordedNames.includes('0011_child_device_tokens_and_lifecycle.sql'));
         assert.ok(recordedNames.includes('0012_mutual_enrollment.sql'));
         assert.ok(recordedNames.includes('0013_enrollment_lifecycle_and_concurrency.sql'));
+        assert.ok(recordedNames.includes('0014_permanent_binding_code_and_association.sql'));
+        assert.ok(recordedNames.includes('0015_pairing_architecture_and_cleanup.sql'));
+        assert.ok(recordedNames.includes('0016_complete_pairing_lifecycle_and_cleanup.sql'));
 
         // Verify key tables exist
         const tablesRes = await client.query(`
           SELECT table_name 
           FROM information_schema.tables 
           WHERE table_schema = 'public' 
-            AND table_name IN ('system_app_settings', 'pairing_sessions', 'parent_consents', 'users', 'child_devices')
+            AND table_name IN ('system_app_settings', 'pairing_sessions', 'consents', 'users', 'child_devices')
           ORDER BY table_name ASC;
         `);
         const tables = tablesRes.rows.map((r: { table_name: string }) => r.table_name);
         assert.ok(tables.includes('system_app_settings'));
         assert.ok(tables.includes('pairing_sessions'));
-        assert.ok(tables.includes('parent_consents'));
+        assert.ok(tables.includes('consents'));
         assert.ok(tables.includes('users'));
         assert.ok(tables.includes('child_devices'));
 
@@ -170,14 +232,13 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
           FROM information_schema.columns 
           WHERE table_schema = 'public' 
             AND table_name = 'pairing_sessions' 
-            AND column_name IN ('polling_token', 'issued_device_token', 'claimed_at', 'expires_at', 'pairing_code');
+            AND column_name IN ('status', 'parent_id', 'child_device_id', 'claimed_at');
         `);
         const pairCols = pairColsRes.rows.map((r: { column_name: string }) => r.column_name);
-        assert.ok(pairCols.includes('polling_token'));
-        assert.ok(pairCols.includes('issued_device_token'));
+        assert.ok(pairCols.includes('status'));
+        assert.ok(pairCols.includes('parent_id'));
+        assert.ok(pairCols.includes('child_device_id'));
         assert.ok(pairCols.includes('claimed_at'));
-        assert.ok(pairCols.includes('expires_at'));
-        assert.ok(pairCols.includes('pairing_code'));
 
         // Verify columns on users
         const userColsRes = await client.query(`
@@ -207,14 +268,14 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       const output = runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
       assert.ok(output.includes("as user: 'parental_migrator'"));
-      assert.ok(output.includes('[Migration Runner] Complete: 14 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Complete: 29 migration(s) applied successfully'));
 
       // Verify tracking
       const migratorClient = await mainConn.pool.connect();
       try {
         await migratorClient.query('SET ROLE parental_migrator;');
         const res = await migratorClient.query('SELECT count(*)::int AS count FROM public.schema_migrations;');
-        assert.equal(res.rows[0].count, 14);
+        assert.equal(res.rows[0].count, 29);
       } finally {
         await migratorClient.query('RESET ROLE;').catch(() => {});
         migratorClient.release();
@@ -284,26 +345,29 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
       assert.ok(output.includes('Applying migration: 0009_pairing_and_app_settings.sql'));
       assert.ok(output.includes('Applying migration: 0010_pairing_security_and_consent.sql'));
       assert.ok(output.includes('Applying migration: 0011_child_device_tokens_and_lifecycle.sql'));
-      assert.ok(output.includes('[Migration Runner] Complete: 5 migration(s) applied successfully'));
+      assert.ok(output.includes('[Migration Runner] Complete: 20 migration(s) applied successfully'));
 
-      // 3. Verify all 14 migrations are now recorded in schema_migrations
+      // 3. Verify all 29 migrations are now recorded in schema_migrations
       const verifyPool = createTestPool(testDbUrl);
       try {
         const postMigRes = await verifyPool.query('SELECT name FROM public.schema_migrations ORDER BY name ASC;');
         const names = postMigRes.rows.map((r: { name: string }) => r.name);
-        assert.equal(names.length, 14);
+        assert.equal(names.length, 29);
         assert.ok(names.includes('0009_pairing_and_app_settings.sql'));
         assert.ok(names.includes('0010_pairing_security_and_consent.sql'));
         assert.ok(names.includes('0011_child_device_tokens_and_lifecycle.sql'));
         assert.ok(names.includes('0012_mutual_enrollment.sql'));
         assert.ok(names.includes('0013_enrollment_lifecycle_and_concurrency.sql'));
+        assert.ok(names.includes('0014_permanent_binding_code_and_association.sql'));
+        assert.ok(names.includes('0015_pairing_architecture_and_cleanup.sql'));
+        assert.ok(names.includes('0016_complete_pairing_lifecycle_and_cleanup.sql'));
 
         // 4. Verify upgraded tables and columns exist
         const postCheck = await verifyPool.query(`
           SELECT table_name 
           FROM information_schema.tables 
           WHERE table_schema = 'public' 
-            AND table_name IN ('system_app_settings', 'pairing_sessions', 'parent_consents');
+            AND table_name IN ('system_app_settings', 'pairing_sessions', 'consents');
         `);
         assert.equal(postCheck.rows.length, 3);
       } finally {
@@ -321,14 +385,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     const testPool = createTestPool(testDbUrl);
     try {
       // 0000 is applied
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-        INSERT INTO public.schema_migrations (name) VALUES ('0000_fast_yellow_claw.sql');
-      `);
+      await applyRecordedMigrationsBefore(testPool, '0001_audit_prune_function.sql');
 
       // Create function WITHOUT security definer (insecure/partial state)
       await testPool.query(`
@@ -382,14 +439,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-        INSERT INTO public.schema_migrations (name) VALUES ('0000_fast_yellow_claw.sql');
-      `);
+      await applyRecordedMigrationsBefore(testPool, '0001_audit_prune_function.sql');
 
       // Create function with wrong argument types (integer instead of uuid)
       await testPool.query(`
@@ -444,32 +494,12 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      const pre0005Files = [
-        '0000_fast_yellow_claw.sql',
-        '0001_audit_prune_function.sql',
-        '0002_admin_dashboard_hybrid.sql',
-        '0003_admin_control_audit_severity.sql',
-        '0004_parental_admin_user_status_update.sql',
-      ];
-      for (const name of pre0005Files) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      await applyRecordedMigrationsBefore(testPool, '0005_protected_superadmin.sql');
 
       // Partially create 0005: create admin_users with is_protected column, function, and index,
       // but omit the critical invariant trigger trg_protect_superadmin
       await testPool.query(`
-        CREATE TABLE IF NOT EXISTS public.admin_users (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          email VARCHAR(255) NOT NULL,
-          is_protected BOOLEAN DEFAULT false NOT NULL
-        );
+        ALTER TABLE public.admin_users ADD COLUMN is_protected BOOLEAN DEFAULT false NOT NULL;
         CREATE UNIQUE INDEX idx_admin_users_single_protected ON public.admin_users (is_protected) WHERE is_protected = true;
         CREATE OR REPLACE FUNCTION protect_superadmin_invariant() RETURNS TRIGGER AS $$
         BEGIN
@@ -514,28 +544,8 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      // Setup schema_migrations with 0000..0008 recorded
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      const pre0009Files = [
-        '0000_fast_yellow_claw.sql',
-        '0001_audit_prune_function.sql',
-        '0002_admin_dashboard_hybrid.sql',
-        '0003_admin_control_audit_severity.sql',
-        '0004_parental_admin_user_status_update.sql',
-        '0005_protected_superadmin.sql',
-        '0006_parent_full_name.sql',
-        '0007_parent_verification_tokens.sql',
-        '0008_system_smtp_settings.sql',
-      ];
-      for (const name of pre0009Files) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      // Apply all complete prior migrations before simulating partial 0009.
+      await applyRecordedMigrationsBefore(testPool, '0009_pairing_and_app_settings.sql');
 
       // Partially create 0009 schema: create system_app_settings table, but omit pairing_sessions table
       const partialClient = await testPool.connect();
@@ -595,29 +605,8 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      // Setup schema_migrations with 0000..0009 recorded
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      const pre0010Files = [
-        '0000_fast_yellow_claw.sql',
-        '0001_audit_prune_function.sql',
-        '0002_admin_dashboard_hybrid.sql',
-        '0003_admin_control_audit_severity.sql',
-        '0004_parental_admin_user_status_update.sql',
-        '0005_protected_superadmin.sql',
-        '0006_parent_full_name.sql',
-        '0007_parent_verification_tokens.sql',
-        '0008_system_smtp_settings.sql',
-        '0009_pairing_and_app_settings.sql',
-      ];
-      for (const name of pre0010Files) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      // Apply all complete prior migrations before simulating partial 0010.
+      await applyRecordedMigrationsBefore(testPool, '0010_pairing_security_and_consent.sql');
 
       // Partially create 0010 schema: create parent_consents table, but omit pairing_sessions.polling_token column
       await testPool.query(`
@@ -668,34 +657,17 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      // Setup schema_migrations with 0000..0002 recorded
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      const pre0003Files = [
-        '0000_fast_yellow_claw.sql',
-        '0001_audit_prune_function.sql',
-        '0002_admin_dashboard_hybrid.sql',
-      ];
-      for (const name of pre0003Files) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      // Apply all complete prior migrations before simulating partial 0003.
+      await applyRecordedMigrationsBefore(testPool, '0003_admin_control_audit_severity.sql');
 
-      // Partially create 0003 schema: create admin_control_audit_logs with severity column,
+      // Partially create 0003 schema: add severity to the table from migration 0002,
       // but omit constraint admin_control_audit_severity_check and index idx_admin_control_audit_severity_created
       const fixtureClient = await testPool.connect();
       try {
         await fixtureClient.query('GRANT CREATE ON SCHEMA public TO parental_migrator;');
         await fixtureClient.query('SET ROLE parental_migrator;');
         await fixtureClient.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32)
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32);
       `);
         await fixtureClient.query('RESET ROLE;');
       } finally {
@@ -739,23 +711,11 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      for (const name of ['0000_fast_yellow_claw.sql', '0001_audit_prune_function.sql', '0002_admin_dashboard_hybrid.sql']) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      await applyRecordedMigrationsBefore(testPool, '0003_admin_control_audit_severity.sql');
 
-      // Create admin_control_audit_logs table WITHOUT the constraint
+      // Add the 0003 column/index to the 0002 table, then put the required constraint on the wrong table.
       await testPool.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32)
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32);
         CREATE INDEX idx_admin_control_audit_severity_created ON public.admin_control_audit_logs(severity);
       `);
 
@@ -804,16 +764,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
 
     const testPool = createTestPool(testDbUrl);
     try {
-      await testPool.query(`
-        CREATE TABLE public.schema_migrations (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL UNIQUE,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
-        );
-      `);
-      for (const name of ['0000_fast_yellow_claw.sql', '0001_audit_prune_function.sql', '0002_admin_dashboard_hybrid.sql']) {
-        await testPool.query('INSERT INTO public.schema_migrations (name) VALUES ($1);', [name]);
-      }
+      await applyRecordedMigrationsBefore(testPool, '0003_admin_control_audit_severity.sql');
 
       // Create tables and constraint/index for 0003, then intentionally GRANT DELETE to parental_admin
       const fixtureClient = await testPool.connect();
@@ -821,17 +772,10 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         await fixtureClient.query('GRANT CREATE ON SCHEMA public TO parental_migrator;');
         await fixtureClient.query('SET ROLE parental_migrator;');
         await fixtureClient.query(`
-        CREATE TABLE public.admin_control_audit_logs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          severity VARCHAR(32) NOT NULL DEFAULT 'info',
-          created_at TIMESTAMPTZ DEFAULT NOW(),
-          CONSTRAINT admin_control_audit_severity_check CHECK (severity IN ('info', 'warning', 'critical'))
-        );
+        ALTER TABLE public.admin_control_audit_logs ADD COLUMN severity VARCHAR(32) NOT NULL DEFAULT 'info';
+        ALTER TABLE public.admin_control_audit_logs ADD CONSTRAINT admin_control_audit_severity_check
+          CHECK (severity IN ('info', 'warning', 'critical'));
         CREATE INDEX idx_admin_control_audit_severity_created ON public.admin_control_audit_logs(severity, created_at);
-
-        CREATE TABLE IF NOT EXISTS public.admin_auth_audit_logs (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
-        CREATE TABLE IF NOT EXISTS public.users (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
-        CREATE TABLE IF NOT EXISTS public.child_devices (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
 
       `);
         await fixtureClient.query('RESET ROLE;');
@@ -875,7 +819,7 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
     const testDbUrl = await createDisposableDatabase(testDbName);
 
     try {
-      // First run: applies 14 migrations
+      // First run: applies all discovered migrations
       runMigrationCli(testDbUrl, { encoding: 'utf8' });
 
       // Second run: should be a clean no-op
@@ -886,6 +830,93 @@ describe('Genuine PostgreSQL Clean-Install, Upgrade & Migration Runner Integrati
         output.includes('Finished successfully (0 applied).'),
         `Expected 0 migrations on second run, got: ${output}`
       );
+    } finally {
+      await dropDisposableDatabase(testDbName);
+    }
+  });
+  it('8. Explicit repair of the existing 0021 QR claim column preserves the migration record', async () => {
+    const testDbName = newTestDatabaseName('qr_repair');
+    const testDbUrl = await createDisposableDatabase(testDbName);
+    try {
+      runMigrationCli(testDbUrl);
+      const clientPool = createTestPool(testDbUrl);
+      try {
+        const client = await clientPool.connect();
+        try {
+          await client.query('SET ROLE parental_migrator');
+          await client.query('ALTER TABLE public.pairing_sessions DROP COLUMN qr_claim_hash');
+        } finally {
+          await client.query('RESET ROLE');
+          client.release();
+        }
+        assert.throws(() => runMigrationCli(testDbUrl, { encoding: 'utf8', stdio: 'pipe' }),
+          /Recorded migration schema drift/);
+        runMigrationCli(testDbUrl, { encoding: 'utf8', repairMissingQrClaimColumn: true });
+        const column = await clientPool.query("SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pairing_sessions' AND column_name = 'qr_claim_hash'");
+        assert.equal(column.rows[0]?.character_maximum_length, 64);
+        const record = await clientPool.query("SELECT name FROM public.schema_migrations WHERE name = '0021_pairing_session_qr_claim.sql'");
+        assert.equal(record.rows.length, 1);
+      } finally {
+        await clientPool.end();
+      }
+    } finally {
+      await dropDisposableDatabase(testDbName);
+    }
+  });
+
+  it('9. Upgrade from 0026 with duplicate parent_id HMAC rows in parent_login_security_states succeeds and preserves state', async () => {
+    const testDbName = newTestDatabaseName('mig_0027_dup');
+    const testDbUrl = await createDisposableDatabase(testDbName);
+    try {
+      const clientPool = createTestPool(testDbUrl);
+      try {
+        await applyRecordedMigrationsBefore(clientPool, '0027_consolidate_parent_login_security.sql');
+        const parentId = '00000000-0000-4000-8000-000000000027';
+        const futureCooldown = Date.now() + 300_000;
+        const lockTs = Date.now() - 10_000;
+        await clientPool.query(
+          `INSERT INTO public.users (id, email, password_hash, status, binding_code)
+           VALUES ($1, 'dup-0027@example.test', 'hash', 'active', '123456789')`,
+          [parentId],
+        );
+        await clientPool.query(
+          `INSERT INTO public.parent_login_security_states (
+             email_hmac, parent_id, failed_attempts, last_failed_at, blocked_until,
+             retention_expires_at, terminal_locked_at, terminal_lock_reason, state_version, reset_generation
+           ) VALUES
+             ('hmac_old_alias', $1, 4, $2, 0, $3, NULL, NULL, 1, 1),
+             ('hmac_new_alias', $1, 7, $2, $4, $3, $5, 'CONSECUTIVE_FAILED_LOGINS', 2, 3)`,
+          [parentId, Date.now(), Date.now() + 86_400_000, futureCooldown, lockTs],
+        );
+
+        runMigrationCli(testDbUrl);
+
+        const userRes = await clientPool.query(
+          `SELECT password_login_locked_at, password_login_lock_reason FROM public.users WHERE id = $1`,
+          [parentId],
+        );
+        assert.ok(userRes.rows[0]?.password_login_locked_at, 'Durable lock must be preserved in users');
+        assert.equal(userRes.rows[0]?.password_login_lock_reason, 'CONSECUTIVE_FAILED_LOGINS');
+
+        const rlRes = await clientPool.query(
+          `SELECT count, blocked_until, state_generation, record_type FROM public.parent_rate_limits WHERE "key" = $1`,
+          [`rl:login:acct:uid:${parentId}`],
+        );
+        assert.equal(rlRes.rows.length, 1);
+        assert.equal(Number(rlRes.rows[0]?.count), 7);
+        assert.equal(Number(rlRes.rows[0]?.blocked_until), futureCooldown);
+        assert.equal(Number(rlRes.rows[0]?.state_generation), 3);
+        assert.equal(rlRes.rows[0]?.record_type, 'login_account');
+
+        const retired = await clientPool.query(
+          `SELECT table_name FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name IN ('parent_login_security_states', 'parent_login_reservations')`,
+        );
+        assert.equal(retired.rows.length, 0);
+      } finally {
+        await clientPool.end();
+      }
     } finally {
       await dropDisposableDatabase(testDbName);
     }

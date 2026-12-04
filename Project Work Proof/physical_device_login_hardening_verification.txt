@@ -1,0 +1,28 @@
+Physical Device Verification Log — Parent Login Security Hardening
+Device: Vivo I2220 (Android, Tailscale Wireless ADB 100.80.27.76:5555)
+Package: com.parentalcontrol.parent.debug
+Date: 2026-12-03
+
+Verified Scenarios on Physical Hardware:
+1. App Launch & Sign-In Method Sheet:
+   - Screenshot: 01_parent_app_launch.png
+   - Result: PASS (Sign in with Google & Sign in with Email rendered cleanly)
+2. Email Login Sheet:
+   - Screenshot: 02_parent_login_screen.png
+   - Result: PASS
+3. 5 Consecutive Wrong Password Attempts -> Server-Enforced 30s Cooldown:
+   - Synthetic test email: phone-test-c@example.com
+   - Server response: HTTP 429 LOGIN_COOLDOWN_ACTIVE, retryAfterSeconds=30, cooldownCategory="account"
+   - UI verified via uiautomator: "Too many incorrect attempts. Please try again in 30 seconds." and "Try again in 00:26"
+   - Screenshot: 03_parent_cooldown_30s.png
+   - Result: PASS
+4. Per-Account Cooldown Isolation (Switching from Cooldown Account to Clean Account):
+   - Switched email to: phone-test-d@example.com
+   - UI verified via uiautomator: Cooldown countdown immediately cleared and "Sign in" button re-enabled
+   - Screenshot: 04_parent_per_account_isolation.png
+   - Result: PASS
+
+Concurrency & CGNAT Load Benchmark (login-security.service.ts):
+- 100 concurrent same-account attempts: 5 admitted, 95 blocked, p50=16.73ms, p95=25.06ms
+- 1,000 CGNAT users sharing single IP: 1000/1000 allowed (100% success), p50=0.36ms, p95=2.71ms
+- Total duration: 824.7ms, RSS delta: 8.77 MB

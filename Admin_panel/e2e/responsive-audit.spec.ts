@@ -307,7 +307,7 @@ test.describe('Responsive Multi-Viewport Audit & Visual Validation', () => {
         const sessionsTab = drawer.getByRole('button', { name: 'Active Sessions' });
         await sessionsTab.click();
         await expect(drawer).not.toBeVisible();
-        await expect(page.getByText('Active Administrator Sessions')).toBeVisible();
+        await expect(page.getByRole('heading', { name: /Active Administrator Sessions/i })).toBeVisible();
         await checkOverflow('Active Sessions');
         await page.screenshot({ path: path.join(screenshotDir, `audit-${vp.name}-sessions.png`) });
       }

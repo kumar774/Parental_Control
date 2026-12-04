@@ -60,7 +60,6 @@ class DashboardOnboardingNavigationTest {
         assertTrue(decision is DashboardRouteDecision.ShowDashboard)
         val shown = decision as DashboardRouteDecision.ShowDashboard
         assertEquals(existingDevice.id, shown.selectedDeviceId)
-        assertNotNull(shown.pendingEnrollment)
     }
 
     @Test
@@ -72,8 +71,7 @@ class DashboardOnboardingNavigationTest {
             allowAutoResumeOnboarding = false
         ) as DashboardRouteDecision.ShowDashboard
 
-        assertEquals(pendingOnboarding.pendingSessionId, decision.pendingEnrollment?.pendingSessionId)
-        assertEquals(pendingOnboarding.pendingCode, decision.pendingEnrollment?.pendingCode)
+        assertEquals(existingDevice.id, decision.selectedDeviceId)
 
         val nav = AppNavigationManager()
         nav.navigateToAuthenticatedRoot()
@@ -97,7 +95,6 @@ class DashboardOnboardingNavigationTest {
             allowAutoResumeOnboarding = false
         ) as DashboardRouteDecision.ShowDashboard
 
-        assertNull(decision.pendingEnrollment)
         assertEquals(1, decision.devices.size)
         assertEquals(existingDevice.id, decision.selectedDeviceId)
     }
@@ -203,18 +200,20 @@ class DashboardOnboardingNavigationTest {
     }
 
     @Test
-    fun scenario11_appRestart_restoresUnfinishedSetupOnNewAccount_withoutBypassingConsent() {
+    fun scenario11_appRestart_showsDashboardForExistingDevice_withoutBypassingConsent() {
         val unfinishedDevice = existingDevice.copy(setupStep = 2, nickname = null)
 
-        // New account with unfinished Step 2 resumes setup with real device ID
+        // An acknowledged device opens Dashboard even when profile setup is unfinished
         val setupDecision = resolveDashboardState(
             devices = listOf(unfinishedDevice),
             enrollment = OnboardingDto(true, null, null, null),
             selectedDeviceId = null,
             allowAutoResumeOnboarding = true
         )
-        assertTrue(setupDecision is DashboardRouteDecision.OpenDeviceSetup)
-        assertEquals(unfinishedDevice.id, (setupDecision as DashboardRouteDecision.OpenDeviceSetup).device.id)
+        assertTrue(setupDecision is DashboardRouteDecision.ShowDashboard)
+        val dashboard = setupDecision as DashboardRouteDecision.ShowDashboard
+        assertEquals(unfinishedDevice.id, dashboard.selectedDeviceId)
+        assertEquals(unfinishedDevice.id, dashboard.pendingSetupDevice?.id)
 
         // New account without consent goes to Device Type Selection, never bypassing consent
         val noConsentDecision = resolveDashboardState(
@@ -225,4 +224,38 @@ class DashboardOnboardingNavigationTest {
         )
         assertEquals(DashboardRouteDecision.OpenDeviceTypeSelection, noConsentDecision)
     }
+    @Test
+    fun pendingEnrollmentAndConsumedResumeDoNotOpenDashboardWithoutAChild() {
+        val decision = resolveDashboardState(
+            devices = emptyList(),
+            enrollment = pendingOnboarding,
+            selectedDeviceId = null,
+            allowAutoResumeOnboarding = false
+        )
+        assertEquals(DashboardRouteDecision.OpenDeviceTypeSelection, decision)
+    }
+
+    @Test
+    fun connectedDeviceDoesNotDependOnOnboardingMetadata() {
+        val decision = resolveDashboardState(
+            devices = listOf(existingDevice),
+            enrollment = null,
+            selectedDeviceId = null,
+            allowAutoResumeOnboarding = true
+        )
+        assertTrue(decision is DashboardRouteDecision.ShowDashboard)
+        assertEquals(existingDevice.id, (decision as DashboardRouteDecision.ShowDashboard).selectedDeviceId)
+    }
+
+    @Test
+    fun emptyListWithoutOnboardingMetadataStillRequiresInitialSetup() {
+        val decision = resolveDashboardState(
+            devices = emptyList(),
+            enrollment = null,
+            selectedDeviceId = null,
+            allowAutoResumeOnboarding = true
+        )
+        assertEquals(DashboardRouteDecision.OpenDeviceTypeSelection, decision)
+    }
+
 }

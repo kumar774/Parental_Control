@@ -58,7 +58,6 @@ export interface AppSettingsResponse {
   childAppDownloadUrl: string | null;
   parentAppDownloadUrl: string | null;
   registrationEnabled: boolean;
-  pairingCodeExpirySeconds: number;
   childAppLatestVersion: string;
   childAppMinVersion: string;
   updatedBy: string | null;
@@ -71,7 +70,6 @@ export interface UpdateAppSettingsPayload {
   childAppDownloadUrl?: string | null;
   parentAppDownloadUrl?: string | null;
   registrationEnabled?: boolean;
-  pairingCodeExpirySeconds?: number;
   childAppLatestVersion?: string;
   childAppMinVersion?: string;
 }
@@ -144,7 +142,7 @@ export interface DashboardDevice {
   isCharging: boolean;
   accessibilityHealthy: boolean;
   deviceAdminActive: boolean;
-  knoxActive: boolean;
+  knoxActive?: boolean;
   lastSeenAt: string | null;
   isOnline: boolean;
 }
@@ -155,6 +153,10 @@ export interface DashboardParentDetails extends DashboardParent {
   totalDevices?: number;
   devicePage?: number;
   devicePageSize?: number;
+  passwordLoginLocked?: boolean;
+  passwordLoginLockedAt?: string | null;
+  passwordLoginLockReason?: string | null;
+  failedPasswordAttempts?: number;
 }
 
 export interface DashboardAuditLog {
@@ -469,6 +471,23 @@ export const adminApi = {
   },
 
   /**
+   * Clears a terminal password-login lock after support identity verification (Super Admin only).
+   */
+  async unlockPasswordLogin(
+    id: string,
+    payload: { reason: string; identityVerified: true; verificationReference?: string }
+  ): Promise<{ success: boolean; parent: { id: string; email: string }; message: string }> {
+    return request<{ success: boolean; parent: { id: string; email: string }; message: string }>(
+      `/parents/${encodeURIComponent(id)}/unlock-password-login`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      DASHBOARD_BASE_URL
+    );
+  },
+
+  /**
    * Fetches paginated child devices for a specific parent
    */
   async getParentDevices(
@@ -515,6 +534,20 @@ export const adminApi = {
    */
   async getDevice(id: string): Promise<DashboardDevice> {
     return request<DashboardDevice>(`/devices/${encodeURIComponent(id)}`, { method: 'GET' }, DASHBOARD_BASE_URL);
+  },
+
+  /**
+   * Explicitly revokes a child device association (sets isUnpaired = true and revokes device tokens)
+   */
+  async revokeDeviceAssociation(id: string, reason?: string, expectedParentId?: string): Promise<{ success: boolean; deviceId: string; status: string; message: string }> {
+    return request(
+      `/devices/${encodeURIComponent(id)}/revoke`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...(reason ? { reason } : {}), ...(expectedParentId ? { expectedParentId } : {}) }),
+      },
+      DASHBOARD_BASE_URL
+    );
   },
 
   /**

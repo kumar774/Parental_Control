@@ -22,8 +22,8 @@ class PairAckWorker(
 
         return try {
             when (val result = PairAckRetryManager.retryPendingAckIfNeeded(applicationContext, storage)) {
-                is AckRetryResult.NonePending, is AckRetryResult.Confirmed -> {
-                    Log.i(TAG, "Background ACK delivered and cleared")
+                is AckRetryResult.NonePending, is AckRetryResult.Confirmed, is AckRetryResult.StaleDiscarded -> {
+                    Log.i(TAG, "Background ACK finished or obsolete (${result.javaClass.simpleName})")
                     Result.success()
                 }
                 is AckRetryResult.TransientPending -> {

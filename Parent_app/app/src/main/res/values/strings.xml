@@ -90,7 +90,7 @@
     <string name="action_copy_pin">Copy PIN</string>
     <string name="pin_copied_toast">PIN copied to clipboard</string>
     <string name="pairing_timer_label">Code expires in: %1$02d:%2$02d</string>
-    <string name="pairing_step1">1. Install KidsLink Child App on child\'s phone</string>
+    <string name="pairing_step1">1. Install Child App on child\'s phone</string>
     <string name="pairing_step2">2. Open app and choose \"Scan Parent QR Code\"</string>
     <string name="pairing_step3">3. Scan this QR or enter the 6-digit PIN above</string>
     <string name="action_scan_child_qr">Scan Child\'s QR Instead</string>
@@ -742,7 +742,7 @@
     <!-- Phase 10 - Final Screens & Modals (Completion of all 66 Screens + 26 Modals) -->
     <!-- Screen 07: PairingSuccessScreen -->
     <string name="pairing_success_title">Child Device Paired!</string>
-    <string name="pairing_success_desc">KidsLink security shield is now active on your child\'s phone</string>
+    <string name="pairing_success_desc">Parental Control security shield is now active on your child\'s phone</string>
     <string name="device_connected_as">Connected Device: %1$s</string>
     <string name="action_go_to_dashboard">Enter Command Center</string>
 
@@ -756,7 +756,7 @@
 
     <!-- Screen 09: ChildUninstallGuideScreen -->
     <string name="uninstall_guide_title">Child App Uninstall Guide</string>
-    <string name="uninstall_guide_desc">How to cleanly unbind and uninstall KidsLink on child device</string>
+    <string name="uninstall_guide_desc">How to cleanly unbind and uninstall Child App on child device</string>
     <string name="uninstall_step1">1. Enter Master Family PIN inside Child App settings</string>
     <string name="uninstall_step2">2. Deactivate Device Administrator &amp; Accessibility Services</string>
     <string name="uninstall_step3">3. Proceed with standard Android system app uninstallation</string>
@@ -800,7 +800,7 @@
     <string name="action_gdpr_delete_account">Delete Family Account &amp; All Data (GDPR)</string>
 
     <!-- Screen 44: SubscriptionPlansScreen (Dual Paywall) -->
-    <string name="paywall_title">Unlock KidsLink Family VIP</string>
+    <string name="paywall_title">Unlock Parental Control Family VIP</string>
     <string name="paywall_subtitle">Comprehensive real-time parental protection without compromises</string>
     <string name="plan_monthly">Monthly Pass</string>
     <string name="plan_monthly_price">$4.99 / month</string>
@@ -822,7 +822,7 @@
     <string name="brand_oppo">Oppo &amp; Realme (ColorOS)</string>
     <string name="oem_step_battery">Set Battery Saver to \'No Restrictions\'</string>
     <string name="oem_step_autostart">Enable \'Autostart\' permission in App Info</string>
-    <string name="oem_step_lock_recents">Lock KidsLink in Recent Apps task manager</string>
+    <string name="oem_step_lock_recents">Lock Child App in Recent Apps task manager</string>
 
     <!-- Screen 46: NativeLegalScreen (100% Native Cached Reader) -->
     <string name="legal_reader_title">Legal &amp; Privacy Disclosures</string>
@@ -830,8 +830,8 @@
     <string name="tab_terms">Terms of Service</string>
     <string name="tab_coppa">COPPA &amp; GDPR-K</string>
     <string name="legal_privacy_text">We take child privacy seriously. All video streams, audio feeds, and location coordinates are encrypted with 256-bit AES end-to-end encryption. No third-party ad networks or data brokers ever have access to child device telemetry.</string>
-    <string name="legal_terms_text">By using KidsLink Parental Control, you confirm you are the legal parent or guardian of the child whose device is being supervised. Monitoring devices without legal parental consent is strictly prohibited.</string>
-    <string name="legal_coppa_text">KidsLink complies strictly with the Children\'s Online Privacy Protection Act (COPPA) and GDPR for Kids. Parents retain absolute ownership and deletion rights over all gathered media and location logs.</string>
+    <string name="legal_terms_text">By using Parental Control, you confirm you are the legal parent or guardian of the child whose device is being supervised. Monitoring devices without legal parental consent is strictly prohibited.</string>
+    <string name="legal_coppa_text">Parental Control complies strictly with the Children\'s Online Privacy Protection Act (COPPA) and GDPR for Kids. Parents retain absolute ownership and deletion rights over all gathered media and location logs.</string>
 
     <!-- Screen 56: NetworkDiagnosticsScreen -->
     <string name="network_diag_title">Network &amp; WebRTC Diagnostics</string>

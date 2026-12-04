@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" tests="18" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:19.706Z" hostname="KUMAR-SHIVA" time="0.297">
+  <properties/>
+  <testcase name="resetPassword_shortPassword_setsError" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.088"/>
+  <testcase name="verifyOtp_invalidLength_setsError" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.006"/>
+  <testcase name="generateQrPairing_populatesPairingCode" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.013"/>
+  <testcase name="otpForAnotherAccountDoesNotUsePendingCredentials" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.042"/>
+  <testcase name="login_success_setsCurrentAccount" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.008"/>
+  <testcase name="register_shortPassword_setsError" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.013"/>
+  <testcase name="login_unverifiedEmail_triggersNavigateToEmailVerification" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.017"/>
+  <testcase name="verifyOtp_validLength_succeeds" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.006"/>
+  <testcase name="resetPassword_validCredentials_succeeds" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.012"/>
+  <testcase name="login_accountSuspended_setsAccountSuspendedErrorMessage" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.01"/>
+  <testcase name="toggleBiometrics_updatesBiometricSetting" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.012"/>
+  <testcase name="redeemVoucher_dispatchesSuccessfully" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.012"/>
+  <testcase name="register_success_setsCurrentAccount" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.013"/>
+  <testcase name="requestPasswordReset_dispatchesOtp" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.009"/>
+  <testcase name="login_invalidEmail_setsError" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.005"/>
+  <testcase name="verifiedOtpAutomaticallySignsInTheSamePendingAccount" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.015"/>
+  <testcase name="register_emptyFullName_setsError" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.006"/>
+  <testcase name="clearError_resetsErrorMessage" classname="com.parentalcontrol.parent.viewmodel.AuthAndSettingsViewModelTest" time="0.008"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -36,8 +36,8 @@ class HeartbeatWorker(
 
     override suspend fun doWork(): Result {
         val storage = DeviceStorage.getInstance(applicationContext)
-        if (!storage.isPaired()) {
-            Log.d(TAG, "Device is not paired; cancelling periodic heartbeat worker")
+        if (!storage.isPairingFinalized()) {
+            Log.d(TAG, "Device pairing is not finalized; cancelling periodic heartbeat worker")
             cancelPeriodic(applicationContext)
             MonitoringStateManager.updateState(MonitoringState.Offline("Device not paired"))
             return Result.success()
@@ -73,6 +73,17 @@ class HeartbeatWorker(
                     Result.success()
                 }
                 is HeartbeatOutcome.TokenExpiredOrRevoked -> {
+                    if (outcome.errorCode == "ASSOCIATION_REVOKED") {
+                        Log.w(TAG, "Association revoked by guardian during heartbeat. Clearing local session.")
+                        storage.clearPairingSession()
+                        storage.setupStage = com.parentalcontrol.child.storage.SetupStage.NOT_STARTED
+                        MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked(outcome.message))
+                        cancelPeriodic(applicationContext)
+                        try {
+                            applicationContext.stopService(Intent(applicationContext, ChildMonitoringService::class.java))
+                        } catch (_: Exception) {}
+                        return Result.failure()
+                    }
                     Log.w(TAG, "Token expired during background heartbeat sync: ${outcome.message}. Attempting refresh.")
                     val refreshToken = session.refreshToken
                     if (!refreshToken.isNullOrBlank()) {
@@ -84,6 +95,17 @@ class HeartbeatWorker(
                             MonitoringStateManager.updateState(MonitoringState.Online)
                             MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
                             return Result.success()
+                        }
+                        if (refreshResult.errorCode == "ASSOCIATION_REVOKED") {
+                            Log.w(TAG, "Association revoked during token refresh. Clearing local session.")
+                            storage.clearPairingSession()
+                            storage.setupStage = com.parentalcontrol.child.storage.SetupStage.NOT_STARTED
+                            MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked("Association revoked"))
+                            cancelPeriodic(applicationContext)
+                            try {
+                                applicationContext.stopService(Intent(applicationContext, ChildMonitoringService::class.java))
+                            } catch (_: Exception) {}
+                            return Result.failure()
                         }
                     }
                     // Terminal revocation: refresh failed or token absent

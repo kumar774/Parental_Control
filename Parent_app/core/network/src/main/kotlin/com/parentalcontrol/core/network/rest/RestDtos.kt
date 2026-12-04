@@ -5,21 +5,23 @@ package com.parentalcontrol.core.network.rest
  */
 data class LoginRequestDto(
     val email: String,
-    val password: String
+    val password: String,
+    val installationId: String? = null,
+    val installationPublicKeyPem: String? = null,
+    val challenge: String? = null,
+    val challengeSignature: String? = null
 )
 
 data class RegisterRequestDto(
     val fullName: String,
     val email: String,
-    val password: String,
-    val familyCardNo: String? = null
+    val password: String
 )
 
 data class AuthUserDto(
     val id: String,
     val email: String,
     val fullName: String,
-    val familyCardNo: String,
     val isGuest: Boolean
 )
 
@@ -69,6 +71,12 @@ data class PairingCodeResponseDto(
     val pairingCode: String,
     val sessionId: String,
     val expiresAtEpochMs: Long
+)
+
+data class HardwareBindResultDto(
+    val deviceId: String,
+    val sessionId: String?,
+    val alreadyConnected: Boolean
 )
 
 data class PairingStatusDto(
@@ -445,3 +453,29 @@ data class OnboardingDto(
     val pendingStatus: String? = null,
     val pendingDeviceModel: String? = null
 )
+
+data class ForgotPasswordResultDto(
+    val code: String = "PASSWORD_RESET_REQUEST_ACCEPTED",
+    val resendCooldownSeconds: Int = 60,
+    val serverTime: String? = null,
+    val message: String
+)
+
+data class VerifyResetOtpResultDto(
+    val verified: Boolean = true,
+    val resetToken: String? = null,
+    val resetTokenExpiresAt: String? = null,
+    val serverTime: String? = null,
+    val message: String
+)
+
+class RecoveryHttpException(
+    val statusCode: Int,
+    val code: String? = null,
+    val cooldownCategory: String? = null,
+    val retryAfterSeconds: Long? = null,
+    val retryAtEpochMs: Long? = null,
+    val serverTimeEpochMs: Long? = null,
+    val challenge: String? = null,
+    override val message: String
+) : Exception(message)

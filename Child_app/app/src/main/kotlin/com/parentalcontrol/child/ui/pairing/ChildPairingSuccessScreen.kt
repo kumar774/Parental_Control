@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.parentalcontrol.child.network.AssociationCheckOutcome
 import com.parentalcontrol.child.network.ChildRestClient
+import com.parentalcontrol.child.network.ChildStartupClassification
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.SetupStage
 import kotlinx.coroutines.CancellationException
@@ -42,7 +43,7 @@ fun ChildPairingSuccessScreen(onSetup: () -> Unit) {
             imageVector = Icons.Default.CheckCircle,
             contentDescription = null,
             modifier = Modifier.size(96.dp),
-            tint = FlashGetPurple
+            tint = BrandPurple
         )
         Text(
             text = "Connected Successfully!",
@@ -69,7 +70,7 @@ fun ChildPairingSuccessScreen(onSetup: () -> Unit) {
                 .fillMaxWidth()
                 .height(52.dp),
             shape = RoundedCornerShape(26.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = FlashGetPurple)
+            colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
         ) {
             Text("Setup", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
@@ -89,6 +90,7 @@ fun ChildPairingSuccessScreen(onSetup: () -> Unit) {
 fun InitialSetupScreen(
     storage: DeviceStorage,
     initialStage: SetupStage = SetupStage.STARTED,
+    allowUnauthenticatedRecognized: Boolean = false,
     onStageChanged: (SetupStage) -> Unit = { storage.setupStage = it },
     onRevoked: (String) -> Unit = {}
 ) {
@@ -97,8 +99,8 @@ fun InitialSetupScreen(
     var passed by remember { mutableStateOf<Boolean?>(if (initialStage == SetupStage.COMPLETED) true else null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(retry, initialStage) {
-        if (initialStage == SetupStage.COMPLETED && retry == 0) {
+    LaunchedEffect(retry, initialStage, allowUnauthenticatedRecognized) {
+        if (initialStage == SetupStage.COMPLETED && retry == 0 && !allowUnauthenticatedRecognized) {
             passed = true
             return@LaunchedEffect
         }
@@ -106,7 +108,19 @@ fun InitialSetupScreen(
         errorMessage = null
         val internet = ContextCompat.checkSelfPermission(context, Manifest.permission.INTERNET) ==
             PackageManager.PERMISSION_GRANTED
-        if (!internet || !storage.isPaired() || storage.getPendingPairAck() != null) {
+        if (!internet) {
+            onStageChanged(SetupStage.TEMPORARY_FAILURE)
+            errorMessage = "Internet permission is required to verify device association."
+            passed = false
+            return@LaunchedEffect
+        }
+        if (allowUnauthenticatedRecognized) {
+            // Splash already classified this device as Connected via ANDROID_ID.
+            // Render the completed Permission Check screen directly without fabricating tokens.
+            passed = true
+            return@LaunchedEffect
+        }
+        if (!storage.isPaired() || storage.getPendingPairAck() != null) {
             onStageChanged(SetupStage.TEMPORARY_FAILURE)
             errorMessage = "Check your internet connection and ask your guardian to verify the device association."
             passed = false
@@ -117,12 +131,22 @@ fun InitialSetupScreen(
                 onStageChanged(SetupStage.COMPLETED)
                 passed = true
             }
-            is AssociationCheckOutcome.TransientError -> {
+            is AssociationCheckOutcome.TransientError,
+            is AssociationCheckOutcome.ParentInactive -> {
                 onStageChanged(SetupStage.TEMPORARY_FAILURE)
-                errorMessage = outcome.message
+                errorMessage = when (outcome) {
+                    is AssociationCheckOutcome.TransientError -> outcome.message
+                    is AssociationCheckOutcome.ParentInactive -> outcome.message
+                    else -> "Temporary verification error."
+                }
                 passed = false
             }
-            is AssociationCheckOutcome.RevokedOrInvalid -> {
+            is AssociationCheckOutcome.CredentialsInvalid -> {
+                onStageChanged(SetupStage.TEMPORARY_FAILURE)
+                errorMessage = "Device association is active, but local authentication credentials are invalid or revoked. Protected operations remain paused."
+                passed = false
+            }
+            is AssociationCheckOutcome.AssociationUnbound -> {
                 onRevoked(outcome.message)
             }
         }
@@ -181,7 +205,7 @@ fun InitialSetupScreen(
                     onClick = { retry++ },
                     modifier = Modifier.height(48.dp),
                     shape = RoundedCornerShape(24.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = FlashGetPurple)
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
                 ) {
                     Text("Retry check", fontWeight = FontWeight.Bold)
                 }
@@ -202,7 +226,7 @@ private fun PermissionCheckHeroIllustration() {
                 .size(100.dp, 160.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color.White)
-                .border(3.dp, FlashGetPurple, RoundedCornerShape(20.dp)),
+                .border(3.dp, BrandPurple, RoundedCornerShape(20.dp)),
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -211,14 +235,14 @@ private fun PermissionCheckHeroIllustration() {
                     modifier = Modifier
                         .size(24.dp, 4.dp)
                         .clip(RoundedCornerShape(2.dp))
-                        .background(FlashGetPurple.copy(alpha = 0.4f))
+                        .background(BrandPurple.copy(alpha = 0.4f))
                 )
                 Spacer(Modifier.height(24.dp))
                 // Gears inside phone
                 Icon(
                     imageVector = Icons.Default.Settings,
                     contentDescription = null,
-                    tint = FlashGetPurple.copy(alpha = 0.5f),
+                    tint = BrandPurple.copy(alpha = 0.5f),
                     modifier = Modifier.size(36.dp)
                 )
             }
@@ -231,7 +255,7 @@ private fun PermissionCheckHeroIllustration() {
                 .size(54.dp)
                 .clip(CircleShape)
                 .background(Color.White)
-                .border(3.dp, FlashGetPurple, CircleShape),
+                .border(3.dp, BrandPurple, CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -271,7 +295,7 @@ private fun StripedProgressBar(modifier: Modifier = Modifier) {
             .background(Color(0xFFE0E7FF))
     ) {
         val stripeWidth = 14.dp.toPx()
-        val stripeColor = FlashGetPurple.copy(alpha = 0.45f)
+        val stripeColor = BrandPurple.copy(alpha = 0.45f)
         var x = -stripeWidth
         while (x < size.width + stripeWidth) {
             drawLine(

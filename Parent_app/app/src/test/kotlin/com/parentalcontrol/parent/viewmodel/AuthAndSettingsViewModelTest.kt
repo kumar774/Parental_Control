@@ -8,6 +8,8 @@ import com.parentalcontrol.core.model.usecase.ManageSubscriptionUseCase
 import com.parentalcontrol.core.model.usecase.VerifyEmailOtpUseCase
 import com.parentalcontrol.parent.fakes.FakeAuthAndSettingsRepository
 import com.parentalcontrol.parent.fakes.FakeChildDeviceRepository
+import com.parentalcontrol.core.network.rest.UnverifiedEmailException
+import com.parentalcontrol.parent.ui.auth.AuthUiEffect
 import com.parentalcontrol.parent.ui.auth.AuthUiIntent
 import com.parentalcontrol.parent.ui.auth.AuthViewModel
 import com.parentalcontrol.parent.ui.settings.SettingsUiIntent
@@ -204,6 +206,43 @@ class AuthAndSettingsViewModelTest {
     }
 
     @Test
+    fun verifiedOtpAutomaticallySignsInTheSamePendingAccount() = runTest(testDispatcher) {
+        val email = "parent@test.com"
+        val effects = mutableListOf<AuthUiEffect>()
+        val job = launch { authViewModel.uiEffect.collect { effects.add(it) } }
+        authAndSettingsRepo.loginResult = Result.failure(UnverifiedEmailException(403, "Email not verified"))
+        authViewModel.handleIntent(AuthUiIntent.Login(email, "password123"))
+        advanceUntilIdle()
+
+        authAndSettingsRepo.loginResult = null
+        authViewModel.handleIntent(AuthUiIntent.VerifyOtp(email, "123456"))
+        advanceUntilIdle()
+
+        assertTrue(effects.contains(AuthUiEffect.NavigateToDashboard))
+        assertFalse(effects.contains(AuthUiEffect.NavigateToLogin))
+        assertNotNull(authViewModel.uiState.value.currentAccount)
+        job.cancel()
+    }
+
+    @Test
+    fun otpForAnotherAccountDoesNotUsePendingCredentials() = runTest(testDispatcher) {
+        val effects = mutableListOf<AuthUiEffect>()
+        val job = launch { authViewModel.uiEffect.collect { effects.add(it) } }
+        authAndSettingsRepo.loginResult = Result.failure(UnverifiedEmailException(403, "Email not verified"))
+        authViewModel.handleIntent(AuthUiIntent.Login("first@test.com", "password123"))
+        advanceUntilIdle()
+
+        authAndSettingsRepo.loginResult = null
+        authViewModel.handleIntent(AuthUiIntent.VerifyOtp("other@test.com", "123456"))
+        advanceUntilIdle()
+
+        assertTrue(effects.contains(AuthUiEffect.NavigateToLogin))
+        assertFalse(effects.contains(AuthUiEffect.NavigateToDashboard))
+        assertNull(authViewModel.uiState.value.currentAccount)
+        job.cancel()
+    }
+
+    @Test
     fun requestPasswordReset_dispatchesOtp() = runTest(testDispatcher) {
         authViewModel.handleIntent(AuthUiIntent.RequestPasswordReset("parent@test.com"))
         advanceUntilIdle()
@@ -241,5 +280,65 @@ class AuthAndSettingsViewModelTest {
         authViewModel.handleIntent(AuthUiIntent.ClearError)
         advanceUntilIdle()
         assertNull(authViewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun accountCooldown_isolatedPerEmail_switchingToSecondEmailClearsCooldown() = runTest(testDispatcher) {
+        authAndSettingsRepo.loginResult = Result.failure(
+            com.parentalcontrol.core.network.rest.RateLimitExceededException(
+                retryAfterSeconds = 30L,
+                limit = 5,
+                message = "Too many attempts",
+                cooldownCategory = "account",
+                terminalLock = false
+            )
+        )
+        authViewModel.handleIntent(AuthUiIntent.Login("first@test.com", "WrongPass123!"))
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue(authViewModel.uiState.value.rateLimitCooldownSeconds > 0)
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        // Switching to another email must immediately clear the cooldown UI for the second account
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("second@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(0, authViewModel.uiState.value.rateLimitCooldownSeconds)
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        // Switching back to the first email restores its active cooldown
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("first@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(authViewModel.uiState.value.rateLimitCooldownSeconds > 0)
+    }
+
+    @Test
+    fun terminalLock_isolatedPerEmail_andClearedOnPasswordReset() = runTest(testDispatcher) {
+        authAndSettingsRepo.loginResult = Result.failure(
+            com.parentalcontrol.core.network.rest.RateLimitExceededException(
+                retryAfterSeconds = 0L,
+                limit = 11,
+                message = "Password sign-in is locked",
+                cooldownCategory = "account",
+                terminalLock = true
+            )
+        )
+        authViewModel.handleIntent(AuthUiIntent.Login("locked@test.com", "WrongPass123!"))
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue(authViewModel.uiState.value.terminalLock)
+        assertEquals(0, authViewModel.uiState.value.rateLimitCooldownSeconds)
+
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("other@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertFalse(authViewModel.uiState.value.terminalLock)
+
+        authViewModel.handleIntent(AuthUiIntent.EmailInputChanged("locked@test.com"))
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(authViewModel.uiState.value.terminalLock)
+
+        authViewModel.handleIntent(AuthUiIntent.ResetPassword("locked@test.com", "123456", "ValidEnterprisePass2026!"))
+        advanceUntilIdle()
+        assertFalse(authViewModel.uiState.value.terminalLock)
+        assertTrue(authViewModel.uiState.value.isPasswordResetSuccess)
     }
 }

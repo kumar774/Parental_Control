@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" tests="31" skipped="0" failures="0" errors="0" timestamp="2026-11-29T07:50:18.458Z" hostname="KUMAR-SHIVA" time="0.094">
+  <properties/>
+  <testcase name="testLogin_Home_Back_TriggersExitConfirmation_NotLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.011"/>
+  <testcase name="testValidSession_BiometricSuccess_EstablishesAuthenticatedRoot" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testMandatory2_InvalidSession_MainShell_Back_RedirectsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testProcessRecreation_WithoutToken_RedirectsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testSessionExpiry_WhileOnNestedScreenWithModalOpen_DismissesModalAndClearsStack" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.003"/>
+  <testcase name="testMandatory3_ValidSession_DevicePairing_Back_ReturnsToMainShell" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.022"/>
+  <testcase name="testMandatory4_ValidSession_Profile_Back_ReturnsToHome" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testMandatory5_Logout_Back_MustNeverReopenDashboard" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.002"/>
+  <testcase name="testLogin_LockModal_Back_DismissesModal" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.007"/>
+  <testcase name="testEmailVerificationBack_FromRegistrationOrigin_ReturnsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testRegistration_Back_ReturnsToWelcomeCarousel" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testBiometricFailure_RedirectsToLoginAndResetsBackstack" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testRegistration_EmailVerification_FlowPreserved" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testEmailVerificationBack_ProcessRecreation_ReturnsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testEmailVerificationBack_NeverExposesMainShellOrIncorrectScreenToLoginUser" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testNestedScreen_FromTab_Back_ReturnsToTab_ThenHome" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testLogin_Limits_Back_ReturnsToHome" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="firstChildSetupBackReturnsThroughConsentWithoutOpeningDashboard" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.002"/>
+  <testcase name="testMandatory1_InvalidSession_DevicePairing_Back_RedirectsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testSessionExpiration_RedirectsToLoginAndResetsBackstack" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testEmailVerificationBack_FromLoginOrigin_ReturnsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testLogin_Profile_Home_Back_TriggersExitConfirmation" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testStaleAuthScreen_PushedInBackstack_SanitizedOnSubscreenBack" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testMandatory6_SessionExpiry_WithModalOpen_DismissesModalAndRedirectsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.002"/>
+  <testcase name="testSessionExpiry_WhileOnMainShell_RedirectsToLoginImmediately" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testAppRestart_WithValidSession_EstablishesAuthenticatedRoot" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.001"/>
+  <testcase name="testProcessRecreation_WithToken_SanitizesStaleAuthScreens" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.002"/>
+  <testcase name="testLogin_ForgotPassword_Back_ReturnsToLogin" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.0"/>
+  <testcase name="testLogin_Map_Back_ReturnsToHome" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.005"/>
+  <testcase name="testNavigationCallback_InvokedOnAllActions" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.002"/>
+  <testcase name="testSessionExpiry_DirectRedirect_DismissesActiveModal" classname="com.parentalcontrol.parent.navigation.AppNavigationManagerTest" time="0.011"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

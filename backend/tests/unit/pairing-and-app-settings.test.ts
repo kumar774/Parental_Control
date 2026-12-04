@@ -35,7 +35,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
     it('returns default public app settings when unconfigured', async () => {
       let mockSettings = {
         ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
         googleAuthEnabled: false,
         googleClientId: null,
@@ -66,7 +65,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
     it('updates app settings and reflects in public response', async () => {
       let mockSettings = {
         ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
         googleAuthEnabled: false,
         googleClientId: null,
@@ -116,7 +114,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
       setAppSettingsMockForTest(
         async () => ({
           ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
           googleAuthEnabled: false,
           googleClientId: null,
@@ -132,7 +129,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
           }
           return {
             ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
             googleAuthEnabled: true,
             googleClientId: data.googleClientId || null,
@@ -165,7 +161,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
     it('redacts googleClientId from public config when googleAuthEnabled is false', async () => {
       setAppSettingsMockForTest(async () => ({
         ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
         googleAuthEnabled: false,
         googleClientId: 'secret-client-id.apps.googleusercontent.com',
@@ -235,7 +230,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
     it('GET /api/v1/config/app-settings returns 200 with public settings payload', async () => {
       setAppSettingsMockForTest(async () => ({
         ...DEFAULT_APP_SETTINGS,
-        pairingCodeExpirySeconds: 900,
         id: 'default',
         googleAuthEnabled: true,
         googleClientId: 'test-client-id.apps.googleusercontent.com',
@@ -380,15 +374,24 @@ describe('Pairing & App Settings Security Unit Tests', () => {
   });
 
   describe('4. Pairing Endpoints Contract & Validation', () => {
-    it('rejects unauthenticated POST /api/v1/devices/pair-code with 401', async () => {
+    it('verifies obsolete routes return 404', async () => {
       const app = await buildApp();
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/devices/pair-code',
-        payload: {},
-      });
-
-      assert.equal(res.statusCode, 401);
+      const r1 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-code', payload: {} });
+      const r2 = await app.inject({ method: 'POST', url: '/api/v1/devices/qr-preview', payload: {} });
+      const r3 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-cancel', payload: {} });
+      const r4 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-reject', payload: {} });
+      const r5 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-confirm', payload: {} });
+      const r6 = await app.inject({ method: 'POST', url: '/api/v1/child/pair-session', payload: {} });
+      const r7 = await app.inject({ method: 'POST', url: '/api/v1/child/pair', payload: {} });
+      const r8 = await app.inject({ method: 'GET', url: '/api/v1/child/pair-status/00000000-0000-0000-0000-000000000000' });
+      assert.equal(r1.statusCode, 404);
+      assert.equal(r2.statusCode, 404);
+      assert.equal(r3.statusCode, 404);
+      assert.equal(r4.statusCode, 404);
+      assert.equal(r5.statusCode, 404);
+      assert.equal(r6.statusCode, 404);
+      assert.equal(r7.statusCode, 404);
+      assert.equal(r8.statusCode, 404);
       await app.close();
     });
 
@@ -403,28 +406,14 @@ describe('Pairing & App Settings Security Unit Tests', () => {
       await app.close();
     });
 
-    it('rejects child pair-status polling without x-polling-token with 401', async () => {
+    it('rejects unauthenticated modern endpoints (/guards/bind-code, /guards/active, child /setup/ack) with 401', async () => {
       const app = await buildApp();
-      const res = await app.inject({
-        method: 'GET',
-        url: '/api/v1/child/pair-status/00000000-0000-0000-0000-000000000000',
-      });
-
-      assert.equal(res.statusCode, 401);
-      await app.close();
-    });
-
-    it('rejects child pairing without pairingCode with 400', async () => {
-      const app = await buildApp();
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/child/pair',
-        payload: {
-          childName: 'Alex',
-        },
-      });
-
-      assert.equal(res.statusCode, 400);
+      const r1 = await app.inject({ method: 'GET', url: '/api/v1/devices/guards/bind-code' });
+      const r2 = await app.inject({ method: 'POST', url: '/api/v1/devices/guards/active', payload: { SN: 'TEST_SN' } });
+      const r3 = await app.inject({ method: 'POST', url: '/api/v1/child/setup/ack', payload: { sessionId: '00000000-0000-0000-0000-000000000000' } });
+      assert.equal(r1.statusCode, 401);
+      assert.equal(r2.statusCode, 401);
+      assert.equal(r3.statusCode, 401);
       await app.close();
     });
 
@@ -440,17 +429,6 @@ describe('Pairing & App Settings Security Unit Tests', () => {
       });
 
       assert.equal(res.statusCode, 401);
-      await app.close();
-    });
-
-    it('rejects unauthenticated pair-cancel, pair-reject, and child setup/ack with 401', async () => {
-      const app = await buildApp();
-      const r1 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-cancel', payload: { sessionId: '00000000-0000-0000-0000-000000000000' } });
-      const r2 = await app.inject({ method: 'POST', url: '/api/v1/devices/pair-reject', payload: { sessionId: '00000000-0000-0000-0000-000000000000' } });
-      const r3 = await app.inject({ method: 'POST', url: '/api/v1/child/setup/ack', payload: { sessionId: '00000000-0000-0000-0000-000000000000' } });
-      assert.equal(r1.statusCode, 401);
-      assert.equal(r2.statusCode, 401);
-      assert.equal(r3.statusCode, 401);
       await app.close();
     });
   });

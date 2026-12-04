@@ -52,6 +52,21 @@ class DeviceStorageTest {
         assertEquals(installation, deviceStorage.installationId)
     }
 
+    @Test
+    fun verifiedConsentRestoreKeepsBackendTimestampAndPolicyVersion() {
+        deviceStorage.acceptPolicy()
+        val backendTimestamp = "2024-04-03T02:01:00Z"
+        deviceStorage.restoreVerifiedPolicy(DeviceStorage.POLICY_VERSION, backendTimestamp)
+        assertEquals(backendTimestamp, deviceStorage.acceptedAt)
+        assertTrue(deviceStorage.hasConsent)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun verifiedConsentRestoreRejectsUnknownPolicyVersion() {
+        deviceStorage.acceptPolicy()
+        deviceStorage.restoreVerifiedPolicy("unknown", "2024-04-03T02:01:00Z")
+    }
+
     @Test(expected = IllegalStateException::class)
     fun enrollmentCannotStartBeforeConsent() {
         deviceStorage.saveEnrollment(Enrollment(UUID.randomUUID().toString(), null))
@@ -191,29 +206,6 @@ class DeviceStorageTest {
     }
 
     @Test
-    fun testClearPairingSessionRetainsPendingUnpairUntilConfirmed() {
-        deviceStorage.savePairingSession(
-            deviceId = validDeviceId,
-            deviceToken = "token_abc",
-            parentId = validParentId,
-            childName = "Kid",
-            refreshToken = "refresh_token_123"
-        )
-        deviceStorage.markPendingUnpair(validDeviceId, "token_abc", "refresh_token_123")
-
-        deviceStorage.clearPairingSession()
-        assertFalse(deviceStorage.isPaired())
-        val pending = deviceStorage.getPendingUnpair()
-        assertNotNull(pending)
-        assertEquals(validDeviceId, pending?.deviceId)
-        assertEquals("token_abc", pending?.deviceToken)
-        assertEquals("refresh_token_123", pending?.refreshToken)
-
-        deviceStorage.clearPendingUnpair()
-        assertNull(deviceStorage.getPendingUnpair())
-    }
-
-    @Test
     fun testUpdateTokensPersistsNewTokens() {
         deviceStorage.savePairingSession(
             deviceId = validDeviceId,
@@ -243,18 +235,59 @@ class DeviceStorageTest {
     }
 
     @Test
-    fun testPendingUnpairPersistenceAndClear() {
-        assertNull(deviceStorage.getPendingUnpair())
+    fun testPendingPairAckPersistenceWithoutPollingToken() {
+        assertNull(deviceStorage.getPendingPairAck())
+        assertNull(deviceStorage.getPendingPairAckSessionId())
 
-        deviceStorage.markPendingUnpair(validDeviceId, "pending-token-123", "pending-refresh-456")
-        val pending = deviceStorage.getPendingUnpair()
+        // Modern ACK protocol does not require polling token
+        deviceStorage.savePendingPairAck("sess-uuid-5678", "")
+        val pending = deviceStorage.getPendingPairAck()
         assertNotNull(pending)
-        assertEquals(validDeviceId, pending?.deviceId)
-        assertEquals("pending-token-123", pending?.deviceToken)
-        assertEquals("pending-refresh-456", pending?.refreshToken)
+        assertEquals("sess-uuid-5678", pending?.first)
+        assertNull(pending?.second)
+        assertEquals("sess-uuid-5678", deviceStorage.getPendingPairAckSessionId())
 
-        deviceStorage.clearPendingUnpair()
-        assertNull(deviceStorage.getPendingUnpair())
+        // Survives simulated restart
+        val restarted = DeviceStorage.createForTesting(mockSharedPreferences)
+        val restartedPending = restarted.getPendingPairAck()
+        assertNotNull(restartedPending)
+        assertEquals("sess-uuid-5678", restartedPending?.first)
+        assertEquals("sess-uuid-5678", restarted.getPendingPairAckSessionId())
+
+        restarted.clearPendingPairAck()
+        assertNull(restarted.getPendingPairAck())
+        assertNull(restarted.getPendingPairAckSessionId())
+    }
+
+    @Test
+    fun testAtomicSavePairingSessionWithPendingAckWithoutPollingToken() {
+        deviceStorage.acceptPolicy()
+        deviceStorage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-xyz",
+            parentId = validParentId,
+            childName = "Test Child",
+            sessionId = "session-atomic-1",
+            pollingToken = null,
+            refreshToken = "refresh-xyz"
+        )
+
+        // Verify credentials and pending ACK are persisted atomically
+        assertTrue(deviceStorage.isPaired())
+        assertEquals("session-atomic-1", deviceStorage.getPendingPairAckSessionId())
+        assertEquals("session-atomic-1", deviceStorage.getPendingPairAck()?.first)
+
+        // Survives process termination
+        val restarted = DeviceStorage.createForTesting(mockSharedPreferences)
+        assertTrue(restarted.isPaired())
+        assertEquals("session-atomic-1", restarted.getPendingPairAckSessionId())
+        assertEquals(validDeviceId, restarted.getSession().deviceId)
+        assertEquals("token-xyz", restarted.getSession().deviceToken)
+
+        // Clearing pending ACK preserves paired credentials
+        restarted.clearPendingPairAck()
+        assertTrue(restarted.isPaired())
+        assertNull(restarted.getPendingPairAck())
     }
 
     @Test

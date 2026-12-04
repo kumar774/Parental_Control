@@ -73,7 +73,7 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
     env.MOBILE_DOWNLOAD_ORIGINS = 'https://distribution.example.test';
     try {
       const policy = {
-        registrationEnabled: false, googleAuthEnabled: false, pairingCodeExpirySeconds: 180,
+        registrationEnabled: false, googleAuthEnabled: false,
         parentAppDownloadUrl: 'https://distribution.example.test/parent.apk',
         childAppDownloadUrl: 'https://distribution.example.test/child.apk',
       };
@@ -84,7 +84,6 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
         assert.equal(config[key], policy[key]);
       }
       assert.equal('updatedBy' in config, false);
-      assert.equal((await db.select().from(systemAppSettings).where(eq(systemAppSettings.id, 'default')))[0]?.pairingCodeExpirySeconds, 180);
       const audit = await db.select().from(adminControlAuditLogs).where(eq(adminControlAuditLogs.action, 'APP_SETTINGS_UPDATE'));
       assert.ok(audit.some(entry => entry.adminId === adminId));
       const invalid = await readyApp!.inject({ method: 'PUT', url: endpoint, headers: authHeaders,
@@ -100,7 +99,7 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
       env.MOBILE_DOWNLOAD_ORIGINS = originalOrigins;
       await db.update(systemAppSettings).set({
         registrationEnabled: saved.registrationEnabled, googleAuthEnabled: saved.googleAuthEnabled,
-        pairingCodeExpirySeconds: saved.pairingCodeExpirySeconds, parentAppDownloadUrl: saved.parentAppDownloadUrl,
+        parentAppDownloadUrl: saved.parentAppDownloadUrl,
         childAppDownloadUrl: saved.childAppDownloadUrl, updatedBy: saved.updatedBy, updatedAt: new Date(saved.updatedAt),
       }).where(eq(systemAppSettings.id, 'default'));
     }
@@ -273,6 +272,24 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
     });
 
     const testParentEmail = `parent-smtp-e2e-${Date.now()}@example.test`;
+    const smtpKp = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const smtpInstallId = `inst-smtp-${Date.now()}`;
+    const smtpRegChallenge = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/challenge',
+      payload: { installationId: smtpInstallId, publicKeyPem: smtpKp.publicKey, operation: 'registration' },
+    });
+    assert.equal(smtpRegChallenge.statusCode, 200);
+    const { challenge: smtpChallenge } = smtpRegChallenge.json() as { challenge: string };
+    const smtpSig = crypto
+      .createSign('SHA256')
+      .update(`registration|${smtpInstallId}|${smtpChallenge}`)
+      .sign(smtpKp.privateKey, 'base64');
+
     await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/register',
@@ -280,6 +297,10 @@ describe('Admin SMTP Settings & Email Control Plane — Real PostgreSQL Integrat
         email: testParentEmail,
         fullName: 'SMTP Test Parent',
         password: 'ValidEnterprisePass2026!',
+        installationId: smtpInstallId,
+        installationPublicKeyPem: smtpKp.publicKey,
+        challenge: smtpChallenge,
+        challengeSignature: smtpSig,
       },
     });
 

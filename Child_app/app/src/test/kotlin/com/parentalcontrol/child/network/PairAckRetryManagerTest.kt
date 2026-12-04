@@ -49,6 +49,35 @@ class PairAckRetryManagerTest {
     }
 
     @Test
+    fun testModernPendingAckWithoutPollingTokenRecoversAndClears() = runBlocking {
+        // Acceptance Test 1 & 4: Modern pending ACK saved with empty/null polling token can be retrieved
+        // and retry successfully finalizes the original session
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-test",
+            parentId = validParentId,
+            childName = "Kiddo",
+            sessionId = "sess-modern-no-polling-token",
+            pollingToken = null,
+            refreshToken = "refresh-test"
+        )
+        assertNotNull(storage.getPendingPairAck())
+        assertEquals("sess-modern-no-polling-token", storage.getPendingPairAck()?.first)
+        assertNull(storage.getPendingPairAck()?.second)
+
+        var requestedSessionId: String? = null
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            requestedSessionId = sid
+            AckOutcome.Success
+        }
+
+        assertEquals("sess-modern-no-polling-token", requestedSessionId)
+        assertEquals(AckRetryResult.Confirmed, result)
+        assertNull(storage.getPendingPairAck())
+        assertTrue(storage.isPaired())
+    }
+
+    @Test
     fun testTransientFailure408RetainsPendingAckAndRetries() = runBlocking {
         storage.savePendingPairAck("sess-trans-408", "token-trans-408")
         assertNotNull(storage.getPendingPairAck())
@@ -249,116 +278,6 @@ class PairAckRetryManagerTest {
     }
 
     @Test
-    fun testUnpairCleanupClearsSessionAndPendingAck() {
-        storage.savePairingSessionWithPendingAck(
-            deviceId = validDeviceId,
-            deviceToken = "tok-123",
-            parentId = validParentId,
-            childName = "Child Phone",
-            sessionId = "sess-unpair-1",
-            pollingToken = "poll-unpair-1",
-            refreshToken = "refresh-unpair-1"
-        )
-        assertTrue(storage.isPaired())
-        assertNotNull(storage.getPendingPairAck())
-
-        // Execute unpair cleanup
-        storage.clearPairingSession()
-        storage.clearPendingPairAck()
-
-        assertFalse(storage.isPaired())
-        assertEquals(PairingStatus.UNPAIRED, storage.getSession().status)
-        assertNull(storage.getSession().deviceId)
-        assertNull(storage.getPendingPairAck())
-    }
-
-    @Test
-    fun testUnpairWith200SuccessClearsPendingUnpair() = runBlocking {
-        storage.savePairingSession(
-            deviceId = validDeviceId,
-            deviceToken = "token-success-unpair",
-            parentId = validParentId,
-            childName = "Child Phone",
-            refreshToken = "refresh-success-unpair"
-        )
-        assertTrue(storage.isPaired())
-
-        // Mock requester simulating HTTP 200 OK
-        var passedToken: String? = null
-        var passedRefresh: String? = null
-        val serverConfirmed = PairAckRetryManager.unpair(
-            context = null,
-            storage = storage,
-            unpairRequester = { t, r ->
-                passedToken = t
-                passedRefresh = r
-                UnpairOutcome.Success
-            }
-        )
-
-        assertTrue(serverConfirmed)
-        assertEquals("token-success-unpair", passedToken)
-        assertEquals("refresh-success-unpair", passedRefresh)
-        assertFalse(storage.isPaired())
-        assertNull(storage.getPendingUnpair())
-    }
-
-    @Test
-    fun testUnpairWith401RetainsPendingUnpairInStorage() = runBlocking {
-        storage.savePairingSession(
-            deviceId = validDeviceId,
-            deviceToken = "expired-access-token",
-            parentId = validParentId,
-            childName = "Child Phone",
-            refreshToken = "valid-offline-refresh-token"
-        )
-        assertTrue(storage.isPaired())
-
-        // Simulating HTTP 401: do NOT treat 401 as success; must retain pending unpair
-        val serverConfirmed = PairAckRetryManager.unpair(
-            context = null,
-            storage = storage,
-            unpairRequester = { _, _ ->
-                UnpairOutcome.TransientError(401, "Unauthorized")
-            }
-        )
-
-        assertFalse(serverConfirmed)
-        // Session cleared locally so child app doesn't remain in false paired state
-        assertFalse(storage.isPaired())
-        // BUT pending unpair is strictly retained in storage for background retry!
-        val pending = storage.getPendingUnpair()
-        assertNotNull(pending)
-        assertEquals(validDeviceId, pending?.deviceId)
-        assertEquals("expired-access-token", pending?.deviceToken)
-        assertEquals("valid-offline-refresh-token", pending?.refreshToken)
-    }
-
-    @Test
-    fun testUnpairWith404AlreadyRemovedClearsPendingUnpair() = runBlocking {
-        storage.savePairingSession(
-            deviceId = validDeviceId,
-            deviceToken = "token-404",
-            parentId = validParentId,
-            childName = "Child Phone",
-            refreshToken = "refresh-404"
-        )
-        assertTrue(storage.isPaired())
-
-        val serverConfirmed = PairAckRetryManager.unpair(
-            context = null,
-            storage = storage,
-            unpairRequester = { _, _ ->
-                UnpairOutcome.AlreadyUnpairedOrRejected(404, "Device record not found")
-            }
-        )
-
-        assertTrue(serverConfirmed)
-        assertFalse(storage.isPaired())
-        assertNull(storage.getPendingUnpair())
-    }
-
-    @Test
     fun testForegroundAckAlreadyAcknowledgedClearsPendingAndPreservesPairing() = runBlocking {
         storage.savePairingSessionWithPendingAck(
             deviceId = validDeviceId,
@@ -432,6 +351,78 @@ class PairAckRetryManagerTest {
         }
         assertEquals(AckRetryResult.Confirmed, confirmed)
         assertTrue(storage.isPaired() && storage.getPendingPairAck() == null)
+    }
+
+    @Test
+    fun testStalePendingAckDiscardedWhenSessionChangedDuringNetworkCall() = runBlocking {
+        // Setup initial pending ACK for old session
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-old",
+            parentId = validParentId,
+            childName = "Child",
+            sessionId = "sess-old-1",
+            pollingToken = "poll-old",
+            refreshToken = "refresh-old"
+        )
+        assertTrue(storage.isPaired())
+
+        // Run retry where during network I/O, a new session replaces the old pending ACK
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            assertEquals("sess-old-1", sid)
+            // Interleaved change: new session replaces old session in storage
+            storage.savePairingSessionWithPendingAck(
+                deviceId = validDeviceId,
+                deviceToken = "token-new",
+                parentId = validParentId,
+                childName = "Child",
+                sessionId = "sess-new-2",
+                pollingToken = "poll-new",
+                refreshToken = "refresh-new"
+            )
+            // Old session returned terminal failure
+            AckOutcome.PermanentFailure(404, "Session Not Found")
+        }
+
+        // Result MUST be StaleDiscarded
+        assertTrue("Expected StaleDiscarded but was $result", result is AckRetryResult.StaleDiscarded)
+        val stale = result as AckRetryResult.StaleDiscarded
+        assertEquals("sess-old-1", stale.obsoleteSessionId)
+        assertEquals("sess-new-2", stale.currentSessionId)
+
+        // Storage MUST NOT be marked requires repair; it should maintain the new session
+        assertTrue(storage.isPaired())
+        assertEquals(PairingStatus.PAIRED, storage.getSession().status)
+        assertEquals("sess-new-2", storage.getPendingPairAck()?.first)
+        assertEquals("sess-new-2", storage.activeSessionId())
+        assertEquals("token-new", storage.getSession().deviceToken)
+    }
+
+    @Test
+    fun testStalePendingAckDiscardedWhenClearedDuringNetworkCall() = runBlocking {
+        // Setup initial pending ACK
+        storage.savePairingSessionWithPendingAck(
+            deviceId = validDeviceId,
+            deviceToken = "token-clear",
+            parentId = validParentId,
+            childName = "Child",
+            sessionId = "sess-to-clear",
+            pollingToken = "poll-clear",
+            refreshToken = "refresh-clear"
+        )
+
+        val result = PairAckRetryManager.retryPendingAckIfNeeded(storage) { sid, _ ->
+            assertEquals("sess-to-clear", sid)
+            // Interleaved cancellation: pending ACK was cleared
+            storage.clearPendingPairAck()
+            AckOutcome.Success
+        }
+
+        assertTrue("Expected StaleDiscarded but was $result", result is AckRetryResult.StaleDiscarded)
+        val stale = result as AckRetryResult.StaleDiscarded
+        assertEquals("sess-to-clear", stale.obsoleteSessionId)
+        assertNull(stale.currentSessionId)
+        assertEquals("sess-to-clear", storage.activeSessionId())
     }
 
     private class MockSharedPreferences : android.content.SharedPreferences {

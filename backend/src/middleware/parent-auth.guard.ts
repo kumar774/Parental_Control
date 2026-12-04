@@ -1,16 +1,17 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import jwt from 'jsonwebtoken';
-import { eq } from 'drizzle-orm';
+import { and, eq, gt } from 'drizzle-orm';
 import { db } from '../db/index';
-import { parentUsers, ParentUser } from '../db/schema/parental-control';
+import { parentUsers, parentRefreshTokens, ParentUser } from '../db/schema/parental-control';
 import { env } from '../config/env';
-import { isParentEmailVerified } from '../routes/parent/email-status';
 
 export interface ParentJwtPayload {
   userId: string;
   email: string;
   role: 'parent';
   emailVerified?: boolean;
+  typ?: string;
+  sid?: string;
 }
 
 declare module 'fastify' {
@@ -20,9 +21,10 @@ declare module 'fastify' {
 }
 
 /**
- * Validates JWT access token for parent mobile application and enforces active account status.
+ * Validates JWT access token for parent mobile application, enforces active account status,
+ * and checks session-family revocation (sid). Unverified email accounts may continue using
+ * approved features until they verify their email via the canonical users.email_verified state.
  * Rejects suspended parents with HTTP 403.
- * Rejects unverified email accounts with HTTP 403 when email verification is configured.
  */
 export async function requireParentAuth(request: FastifyRequest, reply: FastifyReply) {
   const authHeader = request.headers.authorization;
@@ -38,22 +40,19 @@ export async function requireParentAuth(request: FastifyRequest, reply: FastifyR
 
   let decoded: ParentJwtPayload;
   try {
-    decoded = jwt.verify(token, env.JWT_ACCESS_SECRET) as ParentJwtPayload;
+    decoded = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'parental-control-api',
+      audience: 'parental-control-parent',
+    }) as ParentJwtPayload;
+    if (decoded.typ !== 'parent_access' || decoded.role !== 'parent' || !decoded.userId) {
+      throw new Error('Invalid token type or role');
+    }
   } catch {
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
       message: 'Invalid or expired access token',
-    });
-  }
-
-  // Explicit registration-token unverified flag check
-  if (decoded.emailVerified === false) {
-    return reply.status(403).send({
-      statusCode: 403,
-      code: 'EMAIL_NOT_VERIFIED',
-      error: 'Forbidden',
-      message: 'Email not verified. Please verify your email before accessing this resource.',
     });
   }
 
@@ -81,15 +80,29 @@ export async function requireParentAuth(request: FastifyRequest, reply: FastifyR
     });
   }
 
-  // Zero-trust email verification enforcement
-  const isVerified = await isParentEmailVerified(user.id);
-  if (!isVerified) {
-    return reply.status(403).send({
-      statusCode: 403,
-      code: 'EMAIL_NOT_VERIFIED',
-      error: 'Forbidden',
-      message: 'Email not verified. Please verify your email before accessing this resource.',
-    });
+  // Enforce individual session revocation when token carries a session family id (sid)
+  if (decoded.sid) {
+    const [activeSession] = await db
+      .select({ id: parentRefreshTokens.id })
+      .from(parentRefreshTokens)
+      .where(
+        and(
+          eq(parentRefreshTokens.parentId, user.id),
+          eq(parentRefreshTokens.sessionFamilyId, decoded.sid),
+          eq(parentRefreshTokens.isRevoked, false),
+          gt(parentRefreshTokens.expiresAt, new Date()),
+        ),
+      )
+      .limit(1);
+
+    if (!activeSession) {
+      return reply.status(401).send({
+        statusCode: 401,
+        code: 'SESSION_REVOKED',
+        error: 'Unauthorized',
+        message: 'Session has been revoked or expired. Please sign in again.',
+      });
+    }
   }
 
   request.parentUser = user;

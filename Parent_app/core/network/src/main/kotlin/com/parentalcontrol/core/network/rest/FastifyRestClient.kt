@@ -2,6 +2,7 @@ package com.parentalcontrol.core.network.rest
 
 import com.parentalcontrol.core.network.config.AppNetworkConfig
 import com.parentalcontrol.core.network.security.HmacHeaderGenerator
+import com.parentalcontrol.core.network.security.InstallationCredentialManager
 import com.parentalcontrol.core.network.session.SessionEventBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -13,6 +14,25 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+
+data class RateLimitStatus(
+    val limit: Int,
+    val remaining: Int,
+    val retryAfterSeconds: Long? = null
+)
+
+class RateLimitExceededException(
+    val retryAfterSeconds: Long,
+    val limit: Int? = null,
+    override val message: String,
+    val retryAtEpochMs: Long? = null,
+    val serverTimeEpochMs: Long? = null,
+    val cooldownCategory: String? = null,
+    val terminalLock: Boolean = false,
+    val requiresChallenge: Boolean = false,
+    val remainingAttempts: Int? = null,
+    val code: String? = null
+) : Exception(message)
 
 /**
  * Fastify REST Client handling TLS 1.3, Rotating JWT Tokens, and HMAC Anti-Replay headers.
@@ -32,6 +52,10 @@ class FastifyRestClient(
     var onLogout: (() -> Unit)? = null
 
     var customTransport: HttpTransport? = null
+    @Volatile
+    var appContext: android.content.Context? = null
+    @Volatile
+    var lastAuthRateLimit: RateLimitStatus? = null
     private val refreshMutex = Mutex()
 
     private val candidateHosts: List<String>
@@ -55,7 +79,6 @@ class FastifyRestClient(
                     id = userJson.getString("id"),
                     email = userJson.optString("email", ""),
                     fullName = userJson.optString("fullName", "Parent"),
-                    familyCardNo = userJson.optString("familyCardNo", "FAM-0000"),
                     isGuest = userJson.optBoolean("isGuest", false)
                 )
                 Result.success(user)
@@ -98,11 +121,38 @@ class FastifyRestClient(
         }
     }
 
+    suspend fun requestInstallationChallenge(
+        installationId: String,
+        publicKeyPem: String,
+        operation: String = "login"
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        try {
+            val jsonBody = JSONObject().apply {
+                put("installationId", installationId)
+                put("publicKeyPem", publicKeyPem)
+                put("operation", operation)
+            }.toString()
+            val response = executePost("/api/v1/auth/challenge", jsonBody, null)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                Result.success(json.getString("challenge") to json.optString("expiresAt", ""))
+            } else {
+                Result.failure(Exception("Challenge request failed (HTTP ${response.statusCode})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
     suspend fun login(request: LoginRequestDto): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", request.email.trim())
                 put("password", request.password)
+                request.installationId?.let { put("installationId", it) }
+                request.installationPublicKeyPem?.let { put("installationPublicKeyPem", it) }
+                request.challenge?.let { put("challenge", it) }
+                request.challengeSignature?.let { put("challengeSignature", it) }
             }.toString()
 
             val response = executePost("/api/v1/auth/login", jsonBody, accessToken)
@@ -113,7 +163,6 @@ class FastifyRestClient(
                     id = userJson.getString("id"),
                     email = userJson.getString("email"),
                     fullName = userJson.optString("fullName", "Parent"),
-                    familyCardNo = userJson.optString("familyCardNo", "FAM-0000"),
                     isGuest = userJson.optBoolean("isGuest", false)
                 )
                 val token = json.getString("accessToken")
@@ -128,6 +177,36 @@ class FastifyRestClient(
                     ?: "Authentication failed (HTTP ${response.statusCode})"
 
                 when {
+                    response.statusCode == 429 -> {
+                        val retryAfter = errorJson?.optLong("retryAfterSeconds", 0L)
+                            ?: response.rateLimit?.retryAfterSeconds
+                            ?: 0L
+                        val retryAtMs = errorJson?.optString("retryAt", "")?.takeIf { it.isNotBlank() }?.let {
+                            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                        }
+                        val serverTimeMs = errorJson?.optString("serverTime", "")?.takeIf { it.isNotBlank() }?.let {
+                            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+                        }
+                        val category = errorJson?.optString("cooldownCategory", "")?.takeIf { it.isNotBlank() }
+                        val terminalLock = errorJson?.optBoolean("terminalLock", false) ?: false
+                        val requiresChallenge = errorJson?.optBoolean("requiresChallenge", false) ?: false
+                        val remainingAttempts = if (errorJson?.has("remainingAttempts") == true) {
+                            errorJson.optInt("remainingAttempts")
+                        } else null
+                        Result.failure(
+                            RateLimitExceededException(
+                                retryAfterSeconds = retryAfter,
+                                limit = response.rateLimit?.limit,
+                                message = msg,
+                                retryAtEpochMs = retryAtMs,
+                                serverTimeEpochMs = serverTimeMs,
+                                cooldownCategory = category,
+                                terminalLock = terminalLock,
+                                requiresChallenge = requiresChallenge,
+                                remainingAttempts = remainingAttempts
+                            )
+                        )
+                    }
                     code == "EMAIL_NOT_VERIFIED" || code == "UNVERIFIED_EMAIL" -> {
                         Result.failure(UnverifiedEmailException(response.statusCode, msg))
                     }
@@ -140,7 +219,7 @@ class FastifyRestClient(
                 }
             }
         } catch (e: Exception) {
-            if (e is AuthException) {
+            if (e is AuthException || e is RateLimitExceededException) {
                 Result.failure(e)
             } else {
                 Result.failure(Exception(toUserFriendlyError(e)))
@@ -179,7 +258,6 @@ class FastifyRestClient(
                     id = userJson.getString("id"),
                     email = userJson.getString("email"),
                     fullName = userJson.optString("fullName", "Parent"),
-                    familyCardNo = userJson.optString("familyCardNo", "FAM-0000"),
                     isGuest = userJson.optBoolean("isGuest", false)
                 )
 
@@ -197,19 +275,55 @@ class FastifyRestClient(
         }
     }
 
+    private suspend fun executePostWithChallenge(
+        path: String,
+        operation: String,
+        buildBody: (challenge: String?, challengeSignature: String?, installId: String, pubKeyPem: String?) -> String
+    ): HttpResponse {
+        val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
+        val resolvedPubKey = InstallationCredentialManager.getPublicKeyPem(appContext)
+        var response = executePost(path, buildBody(null, null, resolvedInstallId, resolvedPubKey), null)
+        if (response.statusCode == 403 && !resolvedPubKey.isNullOrBlank()) {
+            val errJson = runCatching { JSONObject(response.body) }.getOrNull()
+            val errCode = errJson?.optString("code", "")?.uppercase() ?: ""
+            if (errCode == "CHALLENGE_REQUIRED") {
+                val serverChallenge = errJson?.optString("challenge", "")?.takeIf { it.isNotBlank() }
+                    ?: requestInstallationChallenge(resolvedInstallId, resolvedPubKey, operation).getOrNull()?.first
+                val signature = serverChallenge?.let {
+                    InstallationCredentialManager.signChallenge(appContext, operation, it)
+                }
+                if (!serverChallenge.isNullOrBlank() && !signature.isNullOrBlank()) {
+                    response = executePost(path, buildBody(serverChallenge, signature, resolvedInstallId, resolvedPubKey), null)
+                }
+            }
+        }
+        return response
+    }
+
     suspend fun completeGoogleProfile(
         completionToken: String,
         fullName: String,
         password: String
     ): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
-            val jsonBody = JSONObject().apply {
-                put("completionToken", completionToken)
-                put("fullName", fullName.trim())
-                put("password", password)
-            }.toString()
-
-            val response = executePost("/api/v1/auth/google/complete-profile", jsonBody, null)
+            val response = executePostWithChallenge(
+                path = "/api/v1/auth/google/complete-profile",
+                operation = "registration"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
+                    put("completionToken", completionToken)
+                    put("fullName", fullName.trim())
+                    put("password", password)
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 val userJson = json.getJSONObject("user")
@@ -220,7 +334,6 @@ class FastifyRestClient(
                     id = userJson.getString("id"),
                     email = userJson.getString("email"),
                     fullName = userJson.optString("fullName", "Parent"),
-                    familyCardNo = userJson.optString("familyCardNo", "FAM-0000"),
                     isGuest = userJson.optBoolean("isGuest", false)
                 )
 
@@ -228,10 +341,7 @@ class FastifyRestClient(
                 refreshToken = refToken
                 Result.success(AuthResponseDto(user, token, refToken))
             } else {
-                val errorJson = try { JSONObject(response.body) } catch (_: Exception) { null }
-                val msg = errorJson?.optString("message", "")?.takeIf { it.isNotBlank() }
-                    ?: "Failed to complete Google profile (HTTP ${response.statusCode})"
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Failed to complete Google profile (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -246,35 +356,168 @@ class FastifyRestClient(
         }
     }
 
-    suspend fun requestPasswordReset(email: String): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            val jsonBody = JSONObject().apply {
-                put("email", email.trim().lowercase())
-            }.toString()
+    private fun buildHttpFailure(response: HttpResponse, fallbackMessage: String): Exception {
+        val json = runCatching { JSONObject(response.body) }.getOrNull()
+        val msg = json?.optString("message", "")?.takeIf { it.isNotBlank() } ?: fallbackMessage
+        val retryAfter = json?.optLong("retryAfterSeconds", 0L)?.takeIf { it > 0L }
+            ?: response.rateLimit?.retryAfterSeconds
+        val retryAtMs = json?.optString("retryAt", "")?.takeIf { it.isNotBlank() }?.let {
+            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+        }
+        val serverTimeMs = json?.optString("serverTime", "")?.takeIf { it.isNotBlank() }?.let {
+            try { java.time.Instant.parse(it).toEpochMilli() } catch (_: Exception) { null }
+        }
+        val category = json?.optString("cooldownCategory", "")?.takeIf { it.isNotBlank() }
+        val code = json?.optString("code", "")?.takeIf { it.isNotBlank() }
+        val challenge = json?.optString("challenge", "")?.takeIf { it.isNotBlank() }
 
-            val response = executePost("/api/v1/auth/forgot-password", jsonBody, null)
+        if (response.statusCode == 429) {
+            val effectiveRetry = retryAfter ?: 60L
+            val limit = json?.optInt("limit", -1)?.takeIf { it > 0 } ?: response.rateLimit?.limit
+            lastAuthRateLimit = RateLimitStatus(limit = limit ?: 3, remaining = 0, retryAfterSeconds = effectiveRetry)
+            return RateLimitExceededException(
+                retryAfterSeconds = effectiveRetry,
+                limit = limit,
+                message = msg,
+                retryAtEpochMs = retryAtMs,
+                serverTimeEpochMs = serverTimeMs,
+                cooldownCategory = category,
+                code = code
+            )
+        }
+        return RecoveryHttpException(
+            statusCode = response.statusCode,
+            code = code,
+            cooldownCategory = category,
+            retryAfterSeconds = retryAfter,
+            retryAtEpochMs = retryAtMs,
+            serverTimeEpochMs = serverTimeMs,
+            challenge = challenge,
+            message = msg
+        )
+    }
+
+    suspend fun requestPasswordReset(email: String): Result<String> =
+        requestPasswordResetDetailed(email).map { it.message }
+
+    suspend fun requestPasswordResetDetailed(
+        email: String,
+        installationId: String? = null
+    ): Result<ForgotPasswordResultDto> = withContext(Dispatchers.IO) {
+        try {
+            val normalizedEmail = email.trim().lowercase()
+            val resolvedInstallId = installationId?.takeIf { it.isNotBlank() }
+                ?: InstallationCredentialManager.getInstallationId(appContext)
+            val resolvedPubKey = InstallationCredentialManager.getPublicKeyPem(appContext)
+
+            fun buildPayload(challenge: String? = null, challengeSignature: String? = null): String {
+                return JSONObject().apply {
+                    put("email", normalizedEmail)
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
+
+            var response = executePost("/api/v1/auth/forgot-password", buildPayload(), null)
+            if (response.statusCode == 403 && !resolvedPubKey.isNullOrBlank()) {
+                val errJson = runCatching { JSONObject(response.body) }.getOrNull()
+                val errCode = errJson?.optString("code", "")?.uppercase() ?: ""
+                if (errCode == "CHALLENGE_REQUIRED") {
+                    val serverChallenge = errJson?.optString("challenge", "")?.takeIf { it.isNotBlank() }
+                        ?: requestInstallationChallenge(resolvedInstallId, resolvedPubKey, "recovery").getOrNull()?.first
+                    val signature = serverChallenge?.let {
+                        InstallationCredentialManager.signChallenge(appContext, "recovery", it)
+                    }
+                    if (!serverChallenge.isNullOrBlank() && !signature.isNullOrBlank()) {
+                        // Single bounded retry with signed recovery proof
+                        response = executePost("/api/v1/auth/forgot-password", buildPayload(serverChallenge, signature), null)
+                    }
+                }
+            }
+
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val msg = json.optString("message", "A 6-digit verification code has been dispatched to your email address.")
-                Result.success(msg)
+                val dto = ForgotPasswordResultDto(
+                    code = json.optString("code", "PASSWORD_RESET_REQUEST_ACCEPTED"),
+                    resendCooldownSeconds = json.optInt("resendCooldownSeconds", 60).coerceAtLeast(1),
+                    serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                    message = json.optString(
+                        "message",
+                        "If an eligible guardian account exists for this email address, a verification code will be sent."
+                    )
+                )
+                Result.success(dto)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Unable to request password reset")
-                } catch (_: Exception) {
-                    "Request failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Unable to request password reset (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
         }
     }
 
-    suspend fun resetPassword(email: String, otpCode: String, newPassword: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun verifyResetOtp(email: String, otpCode: String): Result<VerifyResetOtpResultDto> = withContext(Dispatchers.IO) {
         try {
             val jsonBody = JSONObject().apply {
                 put("email", email.trim().lowercase())
                 put("otpCode", otpCode.trim())
+            }.toString()
+
+            val response = executePost("/api/v1/auth/verify-reset-otp", jsonBody, null)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                val resetToken = json.optString("resetToken", "").takeIf { it.isNotBlank() }
+                if (resetToken == null || !Regex("^[0-9a-fA-F]{64}$").matches(resetToken)) {
+                    return@withContext Result.failure(
+                        RecoveryHttpException(
+                            statusCode = 502,
+                            code = "INVALID_SERVER_RESPONSE",
+                            message = "Verification succeeded but server did not issue a valid reset authorization."
+                        )
+                    )
+                }
+                val dto = VerifyResetOtpResultDto(
+                    verified = json.optBoolean("verified", true),
+                    resetToken = resetToken,
+                    resetTokenExpiresAt = json.optString("resetTokenExpiresAt", "").takeIf { it.isNotBlank() },
+                    serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                    message = json.optString("message", "Verification code confirmed.")
+                )
+                Result.success(dto)
+            } else {
+                Result.failure(buildHttpFailure(response, "Verification code check failed (HTTP ${response.statusCode})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
+    suspend fun resetPassword(
+        email: String,
+        otpCode: String,
+        newPassword: String,
+        resetToken: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val trimmedGrant = resetToken?.trim()
+            if (trimmedGrant.isNullOrBlank() || !Regex("^[0-9a-fA-F]{64}$").matches(trimmedGrant)) {
+                return@withContext Result.failure(
+                    RecoveryHttpException(
+                        statusCode = 400,
+                        code = "INVALID_RESET_GRANT",
+                        message = "Please verify your 6-digit verification code first."
+                    )
+                )
+            }
+
+            val jsonBody = JSONObject().apply {
+                put("email", email.trim().lowercase())
+                put("resetToken", trimmedGrant)
                 put("newPassword", newPassword)
             }.toString()
 
@@ -284,12 +527,7 @@ class FastifyRestClient(
                 val msg = json.optString("message", "Your guardian account password has been reset successfully.")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Invalid or expired verification code")
-                } catch (_: Exception) {
-                    "Password reset failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Invalid or expired reset authorization"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -311,54 +549,77 @@ class FastifyRestClient(
                 val msg = json.optString("message", "Email verified successfully")
                 Result.success(msg)
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Invalid or expired verification token")
-                } catch (_: Exception) {
-                    "Email verification failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Email verification failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
         }
     }
 
-    suspend fun resendVerification(email: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun resendVerificationDetailed(email: String): Result<ForgotPasswordResultDto> = withContext(Dispatchers.IO) {
         try {
-            val jsonBody = JSONObject().apply {
-                put("email", email.trim().lowercase())
-            }.toString()
-
-            val response = executePost("/api/v1/auth/resend-verification", jsonBody, null)
+            val response = executePostWithChallenge(
+                path = "/api/v1/auth/resend-verification",
+                operation = "email_verification"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
+                    put("email", email.trim().lowercase())
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val msg = json.optString("message", "A fresh verification code has been dispatched to your email address.")
-                Result.success(msg)
+                Result.success(
+                    ForgotPasswordResultDto(
+                        code = json.optString("code", "EMAIL_VERIFICATION_REQUEST_ACCEPTED"),
+                        resendCooldownSeconds = json.optInt("resendCooldownSeconds", 60).coerceAtLeast(1),
+                        serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                        message = json.optString(
+                            "message",
+                            "If an eligible account requires email verification, a verification code will be sent."
+                        )
+                    )
+                )
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Failed to resend verification code")
-                } catch (_: Exception) {
-                    "Resend verification failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Resend verification failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
         }
+    }
+
+    suspend fun resendVerification(email: String): Result<String> {
+        return resendVerificationDetailed(email).map { it.message }
     }
 
     suspend fun register(request: RegisterRequestDto): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
-            val jsonBody = JSONObject().apply {
-                put("email", request.email.trim())
-                put("password", request.password)
-                put("fullName", request.fullName.trim())
-                if (!request.familyCardNo.isNullOrBlank()) {
-                    put("familyCardNo", request.familyCardNo)
-                }
-            }.toString()
+            var response = executePostWithChallenge(
+                path = "/api/v1/auth/register",
+                operation = "registration"
+            ) { challenge, challengeSignature, resolvedInstallId, resolvedPubKey ->
+                JSONObject().apply {
+                    put("email", request.email.trim())
+                    put("password", request.password)
+                    put("fullName", request.fullName.trim())
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
 
-            val response = executePost("/api/v1/auth/register", jsonBody, null)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 val userJson = json.getJSONObject("user")
@@ -366,13 +627,12 @@ class FastifyRestClient(
                     id = userJson.getString("id"),
                     email = userJson.getString("email"),
                     fullName = userJson.optString("fullName", "Parent"),
-                    familyCardNo = userJson.optString("familyCardNo", "FAM-0000"),
                     isGuest = userJson.optBoolean("isGuest", false)
                 )
                 val token = if (json.has("accessToken")) json.optString("accessToken") else null
                 val refToken = if (json.has("refreshToken")) json.optString("refreshToken") else null
-                val requiresVerification = json.optBoolean("requiresEmailVerification", false)
-                val emailSent = json.optBoolean("verificationEmailSent", true)
+                val requiresVerification = json.optBoolean("requiresEmailVerification", true)
+                val emailSent = json.optBoolean("verificationEmailSent", false)
                 val respMessage = json.optString("message", "")
 
                 if (!requiresVerification && !token.isNullOrBlank()) {
@@ -393,12 +653,7 @@ class FastifyRestClient(
                     )
                 )
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Registration failed")
-                } catch (_: Exception) {
-                    "Registration failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Registration failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -470,7 +725,11 @@ class FastifyRestClient(
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 val code = json.getString("code")
-                val expiresAtEpochMs = java.time.Instant.parse(json.getString("expiresAt")).toEpochMilli()
+                val expiresAtEpochMs = if (json.has("expiresAt") && !json.isNull("expiresAt") && json.optString("expiresAt").isNotBlank()) {
+                    runCatching { java.time.Instant.parse(json.getString("expiresAt")).toEpochMilli() }.getOrDefault(0L)
+                } else {
+                    0L
+                }
                 require(code.matches(Regex("[0-9]{9}"))) { "Invalid binding code from server" }
                 val dto = PairingCodeResponseDto(
                     pairingCode = code,
@@ -600,6 +859,114 @@ class FastifyRestClient(
                     "Unable to cancel pairing (HTTP ${response.statusCode})"
                 }
                 Result.failure(Exception(msg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
+    suspend fun bindHardwareDevice(
+        sn: String,
+        brand: String,
+        model: String,
+        mac: String = "",
+        claimToken: String? = null
+    ): Result<HardwareBindResultDto> = withContext(Dispatchers.IO) {
+        val token = accessToken
+        if (token.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Authentication required to bind device"))
+        }
+        try {
+            val body = JSONObject().apply {
+                put("SN", sn.trim())
+                put("Brand", brand.trim())
+                put("Model", model.trim())
+                put("MAC", mac.trim())
+                if (!claimToken.isNullOrBlank()) {
+                    put("claimToken", claimToken.trim())
+                }
+            }.toString()
+            val response = executePost("/api/v1/devices/guards/active", body, token)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                val data = json.optJSONObject("data")
+                val deviceId = data?.optString("deviceId")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("deviceId").takeIf { it.isNotBlank() }
+                    ?: ""
+                val sessionId = data?.optString("sessionId")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: json.optString("sessionId").takeIf { it.isNotBlank() && it != "null" }
+                val alreadyConnected = data?.optBoolean("alreadyConnected", false)
+                    ?: json.optBoolean("alreadyConnected", false)
+                Result.success(HardwareBindResultDto(deviceId, sessionId, alreadyConnected))
+            } else {
+                val errorMsg = try {
+                    JSONObject(response.body).optString("message", "Failed to bind device")
+                } catch (_: Exception) {
+                    "Failed to bind device (HTTP ${response.statusCode})"
+                }
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
+    data class PermanentBindCode(val code: String, val sessionId: String?)
+
+    suspend fun getPermanentBindCode(): Result<PermanentBindCode> = withContext(Dispatchers.IO) {
+        val token = accessToken
+        if (token.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Authentication required to get binding code"))
+        }
+        try {
+            val response = executeGet("/api/v1/devices/guards/bind-code", token)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                val data = json.optJSONObject("data") ?: json
+                val code = data.optString("bindCode", data.optString("code", ""))
+                val sessionId = data.optString("sessionId", "").takeIf { it.isNotBlank() }
+                if (code.isNotBlank()) {
+                    Result.success(PermanentBindCode(code, sessionId))
+                } else {
+                    Result.failure(Exception("Empty binding code received"))
+                }
+            } else {
+                val errorMsg = try {
+                    JSONObject(response.body).optString("message", "Failed to get binding code")
+                } catch (_: Exception) {
+                    "Failed to get binding code (HTTP ${response.statusCode})"
+                }
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(toUserFriendlyError(e)))
+        }
+    }
+
+    suspend fun waitForPairingEvent(sessionId: String): Result<PairingStatusDto> = withContext(Dispatchers.IO) {
+        val token = accessToken
+        if (token.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Authentication required"))
+        }
+        try {
+            val response = executeGet("/api/v1/devices/guards/pairing-event/$sessionId", token)
+            if (response.statusCode in 200..299) {
+                val json = JSONObject(response.body)
+                val status = json.optString("status", "waiting")
+                val deviceId = json.optString("deviceId", "").takeIf { it.isNotBlank() }
+                val deviceName = json.optString("deviceName", "").takeIf { it.isNotBlank() }
+                val childName = json.optString("childName", "").takeIf { it.isNotBlank() }
+                Result.success(
+                    PairingStatusDto(
+                        status = status,
+                        sessionId = sessionId,
+                        deviceId = deviceId,
+                        deviceName = deviceName,
+                        childName = childName
+                    )
+                )
+            } else {
+                Result.failure(Exception("Pairing event check failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))
@@ -745,7 +1112,7 @@ class FastifyRestClient(
             val response = executeGet("/api/v1/devices", accessToken)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val array = json.optJSONArray("devices") ?: org.json.JSONArray()
+                val array = json.getJSONArray("devices")
                 val list = mutableListOf<DeviceDto>()
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
@@ -1837,7 +2204,11 @@ class FastifyRestClient(
         }
     }
 
-    data class HttpResponse(val statusCode: Int, val body: String)
+    data class HttpResponse(
+        val statusCode: Int,
+        val body: String,
+        val rateLimit: RateLimitStatus? = null
+    )
 
     fun interface HttpTransport {
         fun execute(method: String, fullUrl: String, headers: Map<String, String>, body: String?): HttpResponse
@@ -2125,7 +2496,8 @@ class FastifyRestClient(
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = method
                 conn.connectTimeout = 3000
-                conn.readTimeout = 4000
+                // The pairing-event endpoint is a bounded 30-second long poll.
+                conn.readTimeout = if (path.startsWith("/api/v1/devices/guards/pairing-event/")) 35000 else 4000
                 conn.setRequestProperty("Accept", "application/json")
                 if (!bearerToken.isNullOrBlank()) {
                     conn.setRequestProperty("Authorization", "Bearer $bearerToken")
@@ -2143,8 +2515,17 @@ class FastifyRestClient(
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val responseBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val rlLimit = conn.getHeaderField("X-RateLimit-Limit")?.trim()?.toIntOrNull()
+                val rlRemaining = conn.getHeaderField("X-RateLimit-Remaining")?.trim()?.toIntOrNull()
+                val rlRetryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                val rateLimit = if (rlLimit != null && rlRemaining != null) {
+                    RateLimitStatus(limit = rlLimit, remaining = rlRemaining, retryAfterSeconds = rlRetryAfter)
+                } else null
+                if (rateLimit != null) {
+                    lastAuthRateLimit = rateLimit
+                }
                 baseUrl = host // Pin working host
-                return HttpResponse(code, responseBody)
+                return HttpResponse(code, responseBody, rateLimit)
             } catch (e: Exception) {
                 lastException = e
             }

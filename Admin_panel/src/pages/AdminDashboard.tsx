@@ -136,6 +136,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [selectedDevice, setSelectedDevice] = useState<DashboardDevice | null>(null);
+  const [revokingDevice, setRevokingDevice] = useState(false);
+  const [deviceRevokeError, setDeviceRevokeError] = useState<string | null>(null);
 
   // Audit Logs State
   const [auditLogs, setAuditLogs] = useState<DashboardAuditLog[]>([]);
@@ -166,6 +168,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [statusConfirmReason, setStatusConfirmReason] = useState('');
   const [statusConfirmLoading, setStatusConfirmLoading] = useState(false);
   const [statusConfirmError, setStatusConfirmError] = useState<string | null>(null);
+
+  // Password Login Support Unlock State
+  const [unlockModalOpen, setUnlockModalOpen] = useState(false);
+  const [unlockReason, setUnlockReason] = useState('');
+  const [unlockRef, setUnlockRef] = useState('');
+  const [unlockIdentityVerified, setUnlockIdentityVerified] = useState(false);
+  const [unlockLoading, setUnlockLoading] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
 
   // Audit Detail Inspection Modal
   const [selectedAuditLog, setSelectedAuditLog] = useState<DashboardAuditLog | null>(null);
@@ -232,6 +242,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setDevicesLoading(false);
     }
   }, [devicesPage, devicesSearch, devicesConnection]);
+
+  const handleRevokeDevice = async () => {
+    if (!selectedDevice || revokingDevice) return;
+    const target = selectedDevice;
+    if (!window.confirm('Revoke this child device association? The device will need authorized pairing again. Other devices will not be removed.')) return;
+    setDeviceRevokeError(null);
+    setRevokingDevice(true);
+    try {
+      await adminApi.revokeDeviceAssociation(target.id, 'Explicit administrator revocation', target.parentId);
+      setSelectedDevice(current => current?.id === target.id ? null : current);
+      await fetchDevices();
+    } catch (err: any) {
+      setDeviceRevokeError(err.message || 'Failed to revoke device association');
+    } finally {
+      setRevokingDevice(false);
+    }
+  };
 
   const fetchAuditLogs = useCallback(async () => {
     setAuditLoading(true);
@@ -324,6 +351,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setStatusConfirmError(err.message || 'Failed to update parent status');
     } finally {
       setStatusConfirmLoading(false);
+    }
+  };
+
+  const handleOpenUnlockModal = () => {
+    setUnlockReason('');
+    setUnlockRef('');
+    setUnlockIdentityVerified(false);
+    setUnlockError(null);
+    setUnlockModalOpen(true);
+  };
+
+  const handleConfirmUnlockPasswordLogin = async () => {
+    if (!selectedParent) return;
+    if (!unlockIdentityVerified) {
+      setUnlockError('You must confirm parent identity verification before unlocking password sign-in.');
+      return;
+    }
+    if (unlockReason.trim().length < 10) {
+      setUnlockError('Please provide a support unlock reason of at least 10 characters.');
+      return;
+    }
+    setUnlockLoading(true);
+    setUnlockError(null);
+    try {
+      await adminApi.unlockPasswordLogin(selectedParent.id, {
+        reason: unlockReason.trim(),
+        identityVerified: true,
+        ...(unlockRef.trim() ? { verificationReference: unlockRef.trim() } : {}),
+      });
+      setSelectedParent((prev) =>
+        prev
+          ? {
+              ...prev,
+              passwordLoginLocked: false,
+              passwordLoginLockedAt: null,
+              passwordLoginLockReason: null,
+              failedPasswordAttempts: 0,
+            }
+          : null
+      );
+      setUnlockModalOpen(false);
+    } catch (err: any) {
+      setUnlockError(err.message || 'Failed to unlock parent password login');
+    } finally {
+      setUnlockLoading(false);
     }
   };
 
@@ -1165,6 +1237,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span className="text-slate-500 block text-[10px] uppercase">Created At</span>
                       <span className="text-slate-300 font-mono text-[11px]">{formatDate(selectedParent.createdAt)}</span>
                     </div>
+                    <div className="col-span-2 pt-2 border-t border-slate-800/80 flex items-center justify-between">
+                      <div>
+                        <span className="text-slate-500 block text-[10px] uppercase">Password Sign-In Security</span>
+                        {selectedParent.passwordLoginLocked ? (
+                          <span className="text-rose-400 font-semibold">
+                            LOCKED ({selectedParent.failedPasswordAttempts ?? 11}+ failed attempts
+                            {selectedParent.passwordLoginLockedAt ? ` · ${formatDate(selectedParent.passwordLoginLockedAt)}` : ''})
+                          </span>
+                        ) : (
+                          <span className="text-emerald-400 font-medium">
+                            Normal ({selectedParent.failedPasswordAttempts ?? 0} recent failed attempts)
+                          </span>
+                        )}
+                      </div>
+                      {selectedParent.passwordLoginLocked && (
+                        <button
+                          type="button"
+                          onClick={handleOpenUnlockModal}
+                          className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-xs font-semibold border border-indigo-500/30 transition-colors"
+                        >
+                          Unlock Password Sign-In
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Associated Child Devices */}
@@ -1330,6 +1426,97 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Support Password-Login Unlock Modal */}
+            {unlockModalOpen && selectedParent && (
+              <div
+                className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget && !unlockLoading) setUnlockModalOpen(false);
+                }}
+              >
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="unlock-password-login-title"
+                  className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4"
+                >
+                  <div>
+                    <h4 id="unlock-password-login-title" className="text-base font-bold text-white">
+                      Unlock Password Sign-In
+                    </h4>
+                    <p className="text-xs text-slate-400 font-mono mt-0.5">{selectedParent.email}</p>
+                    <p className="text-xs text-slate-400 mt-2">
+                      Clears the terminal password-login lock after support ownership verification. This action is audited and requires Super Admin privileges.
+                    </p>
+                  </div>
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={unlockIdentityVerified}
+                      onChange={(e) => setUnlockIdentityVerified(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500"
+                    />
+                    <span className="text-xs text-slate-300">
+                      I confirm the parent account owner&apos;s identity has been verified via support procedure.
+                    </span>
+                  </label>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Verification Ticket / Reference (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={unlockRef}
+                      onChange={(e) => setUnlockRef(e.target.value)}
+                      placeholder="e.g., SUP-2026-1042"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Audit Reason (minimum 10 characters)
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={unlockReason}
+                      onChange={(e) => setUnlockReason(e.target.value)}
+                      placeholder="Document identity verification method and reason for clearing lock..."
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  {unlockError && (
+                    <div role="alert" className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/25 text-rose-400 text-xs">
+                      {unlockError}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      disabled={unlockLoading}
+                      onClick={() => setUnlockModalOpen(false)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={unlockLoading || !unlockIdentityVerified || unlockReason.trim().length < 10}
+                      onClick={handleConfirmUnlockPasswordLogin}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 flex items-center gap-2"
+                    >
+                      {unlockLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Confirm Unlock</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1486,7 +1673,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => setSelectedDevice(device)}
+                              onClick={() => { setDeviceRevokeError(null); setSelectedDevice(device); }}
                               className="px-3 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-300 text-xs font-medium border border-indigo-500/20 transition-colors"
                             >
                               Inspect
@@ -1561,7 +1748,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setSelectedDevice(device)}
+                          onClick={() => { setDeviceRevokeError(null); setSelectedDevice(device); }}
                           className="px-3 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-300 text-xs font-medium border border-indigo-500/20 transition-colors shrink-0"
                         >
                           Inspect
@@ -1711,6 +1898,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {deviceRevokeError && <p role="alert" className="text-xs text-rose-400">{deviceRevokeError}</p>}
+                  <button type="button" disabled={revokingDevice} onClick={handleRevokeDevice}
+                    className="w-full p-2 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs font-semibold disabled:opacity-50">
+                    {revokingDevice ? 'Revoking association…' : 'Revoke device association'}
+                  </button>
 
                   {/* Administrative Remote Commands */}
                   <div className="space-y-2">

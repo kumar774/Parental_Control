@@ -14,6 +14,7 @@ import { configRoutes } from './routes/config.routes';
 import { childRoutes } from './routes/child/child.routes';
 import { isAllowedOrigin } from './middleware/admin-session.guard';
 import { emailService } from './services/email/index';
+import { startAuthMaintenanceScheduler } from './services/auth-maintenance.service';
 
 let pairingMigrationsApplied = false;
 async function ensurePairingMigrationsInTest(): Promise<void> {
@@ -49,7 +50,7 @@ async function ensurePairingMigrationsInTest(): Promise<void> {
         SELECT count(*)::int AS count 
         FROM information_schema.tables 
         WHERE table_schema = 'public' 
-          AND table_name = 'parent_consents'
+          AND table_name IN ('consents', 'parent_consents')
       `);
       if (Number(consentCheck.rows[0]?.count) < 1) {
         const fs = await import('fs');
@@ -68,11 +69,17 @@ async function ensurePairingMigrationsInTest(): Promise<void> {
 
 export async function buildApp() {
   await ensurePairingMigrationsInTest();
-  const app = Fastify({
-    // Trust proxy only from localhost / ingress private network hops (prevents arbitrary client IP spoofing)
-    trustProxy: env.NODE_ENV === 'production'
+  const trustedProxyCidrs = process.env.TRUSTED_PROXY_CIDRS
+    ? process.env.TRUSTED_PROXY_CIDRS.split(',').map((s) => s.trim()).filter(Boolean)
+    : env.NODE_ENV === 'production'
       ? ['127.0.0.1', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']
-      : ['127.0.0.1', '::1'],
+      : ['127.0.0.1', '::1'];
+
+  const app = Fastify({
+    // Trust proxy only from explicitly configured ingress CIDRs / localhost (prevents IP spoofing)
+    trustProxy: trustedProxyCidrs,
+    bodyLimit: 256 * 1024,
+    requestTimeout: 30_000,
     logger: {
       level: env.LOG_LEVEL,
       transport: env.NODE_ENV === 'development' ? {
@@ -128,6 +135,11 @@ export async function buildApp() {
 
   // Child Mobile Device Pairing Routes
   await app.register(childRoutes, { prefix: '/api/v1/child' });
+  await app.register(childRoutes, { prefix: '/api' });
+
+  // Guard & Hardware Binding Route Aliases (1:1 decompiled client compatibility)
+  await app.register(parentDeviceRoutes, { prefix: '/api/v1/parent/guards' });
+  await app.register(parentDeviceRoutes, { prefix: '/api/guards' });
 
   // Process Liveness Probe: Verifies Node.js event loop and process health (does not depend on downstream DB)
   app.get('/health', async (_request, reply) => {
@@ -165,6 +177,27 @@ export async function buildApp() {
 
   app.get('/health/ready', readinessHandler);
   app.get('/ready', readinessHandler);
+
+  // Automatic authentication database maintenance lifecycle
+  startAuthMaintenanceScheduler(app);
+
+  // Fastify onClose hook: ensures auth maintenance stops before pool.end()
+  app.addHook('onClose', async () => {
+    const isTestRunner =
+      process.env.NODE_ENV === 'test' ||
+      Boolean(process.env.NODE_TEST_CONTEXT) ||
+      process.env.npm_lifecycle_event === 'test' ||
+      process.argv.some((arg) => arg.includes('test'));
+
+    if (!isTestRunner || process.env.CLOSE_POOL_ON_APP_CLOSE === 'true') {
+      const { pool: dbPool } = await import('./db/index');
+      if (dbPool && !dbPool.ending && !dbPool.ended) {
+        await dbPool.end().catch((err: unknown) => {
+          app.log.warn({ err }, 'Error closing database pool on application shutdown');
+        });
+      }
+    }
+  });
 
   return app;
 }
