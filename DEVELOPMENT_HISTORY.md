@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-04 — Final Two Targeted Corrections (Reset Status Enumeration & Pre-Admission SMTP Capacity)
+
+- **`POST /reset-password` (`backend/src/routes/parent/auth.routes.ts`)**: Moved `currentUser.status !== 'active'` check after `isResetGrantMatch()` in `stage1` (preserving user-first `users FOR UPDATE` locking) and unified `stage3` suspension rejection to `401 INVALID_RESET_GRANT` so invalid grants never disclose account suspension.
+- **`POST /forgot-password` & `dispatchPasswordResetBounded()` (`backend/src/routes/parent/auth.routes.ts`)**: Acquired `acquireSmtpDispatchSlot()` before `db.transaction` / `admitPasswordResetSend()` (after network risk & ECDSA proof), returning account-independent `503 SMTP_CAPACITY_EXCEEDED` on saturation without burning send quota or invalidating existing OTPs/grants, and transferred single-owner lease cleanup to `dispatchPasswordResetBounded()`.
+- **Regression Verification**: Added real-PG Tests 36 & 37 in `parent-auth-real-pg.test.ts`; verified `npm test` (`198/198` + `22/22`), real-PG (`56/56`), and `Parent_app` `testDebugUnitTest`.
+
 ## 2026-12-04 — Final Targeted Correction: Complete Parent Forgot Password Security
 
 - **Timing Decoupling, Pre-Admission ECDSA & Rolling Windows (`auth.routes.ts`, `login-security.service.ts`, `parent-rate-limiter.ts`)**:

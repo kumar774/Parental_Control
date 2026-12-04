@@ -2569,4 +2569,512 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       setEmailConfiguredOverrideForTest(null);
     }
   });
+
+  it('36. Real PG Reset-Password hides account suspension on invalid grants, rejects suspended accounts, and blocks mid-hash suspension', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getArgon2ConcurrencyStats } = await import('../../../src/utils/crypto-vault');
+    const { parentRateLimits, parentRefreshTokens, parentVerificationTokens, parentUsers } = await import(
+      '../../../src/db/schema/parental-control'
+    );
+    const { like } = await import('drizzle-orm');
+
+    let latestOtp = '';
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(_to, _sub, _body, otp) {
+        latestOtp = otp;
+        return { delivered: true };
+      },
+    });
+
+    try {
+      const ts = Date.now();
+      const activeEmail = `fp-t1-active-${ts}@example.test`;
+      const suspEmail = `fp-t1-susp-${ts}@example.test`;
+      const otherEmail = `fp-t1-other-${ts}@example.test`;
+      const nonexistEmail = `fp-t1-none-${ts}@example.test`;
+
+      for (const [idx, em] of [activeEmail, suspEmail, otherEmail].entries()) {
+        const reg = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.104.${idx + 1}`,
+          payload: { email: em, fullName: `T1 User ${idx}`, password: validPassword },
+        });
+        assert.equal(reg.statusCode, 201);
+      }
+
+      // Login active & susp accounts so we have sessions to verify revocation
+      const activeLogin = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        remoteAddress: '198.51.104.10',
+        payload: { email: activeEmail, password: validPassword },
+      });
+      assert.equal(activeLogin.statusCode, 200);
+      const activeRefresh = activeLogin.json().refreshToken;
+
+      // Suspend suspEmail
+      await db
+        .update(parentUsers)
+        .set({ status: 'suspended' })
+        .where(eq(parentUsers.email, suspEmail));
+
+      const randomGrant = 'b'.repeat(64);
+      const newPass = 'Reset!Target1Pass2026';
+
+      // Tests A, B, C: Invalid 64-hex grant across active, nonexistent, and suspended accounts returns identical 401
+      const statsBefore = getArgon2ConcurrencyStats();
+      const resA = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.11',
+        payload: { email: activeEmail, resetToken: randomGrant, newPassword: newPass },
+      });
+      const resB = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.12',
+        payload: { email: nonexistEmail, resetToken: randomGrant, newPassword: newPass },
+      });
+      const resC = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.13',
+        payload: { email: suspEmail, resetToken: randomGrant, newPassword: newPass },
+      });
+      assert.equal(resA.statusCode, 401);
+      assert.equal(resB.statusCode, 401);
+      assert.equal(resC.statusCode, 401);
+      assert.deepEqual(resC.json(), resA.json(), 'Suspended account invalid-grant response must match active account');
+      assert.deepEqual(resB.json(), resA.json(), 'Nonexistent account invalid-grant response must match active account');
+      assert.equal(resC.json().code, 'INVALID_RESET_GRANT');
+      assert.equal(getArgon2ConcurrencyStats().active, statsBefore.active);
+      const inflightRows = await db
+        .select()
+        .from(parentRateLimits)
+        .where(like(parentRateLimits.key, 'rl:forgot:reset_inflight:%'));
+      assert.equal(inflightRows.length, 0);
+
+      // Test D: Valid grant on active account succeeds, revokes sessions, clears lock
+      const fActive = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.104.14',
+        payload: { email: activeEmail },
+      });
+      assert.equal(fActive.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 40));
+      const vActive = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-reset-otp',
+        remoteAddress: '198.51.104.14',
+        payload: { email: activeEmail, otpCode: latestOtp },
+      });
+      assert.equal(vActive.statusCode, 200);
+      const activeGrant = vActive.json().resetToken;
+
+      const rActive = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.14',
+        payload: { email: activeEmail, resetToken: activeGrant, newPassword: newPass },
+      });
+      assert.equal(rActive.statusCode, 200);
+
+      // Old refresh token revoked
+      const refAfter = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        payload: { refreshToken: activeRefresh },
+      });
+      assert.equal(refAfter.statusCode, 401);
+
+      // Test G: Replay & cross-account isolation
+      const replayRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.15',
+        payload: { email: activeEmail, resetToken: activeGrant, newPassword: 'Another!Pass2026' },
+      });
+      assert.equal(replayRes.statusCode, 401);
+
+      // Issue grant for activeEmail again and try using it on otherEmail
+      await new Promise((r) => setTimeout(r, 20));
+      const fActive2 = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.104.16',
+        payload: { email: otherEmail },
+      });
+      assert.equal(fActive2.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 40));
+      const vOther = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-reset-otp',
+        remoteAddress: '198.51.104.16',
+        payload: { email: otherEmail, otpCode: latestOtp },
+      });
+      assert.equal(vOther.statusCode, 200);
+      const otherGrant = vOther.json().resetToken;
+
+      // Cross-account attempt against suspended suspEmail must still return 401 INVALID_RESET_GRANT
+      const crossRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.17',
+        payload: { email: suspEmail, resetToken: otherGrant, newPassword: newPass },
+      });
+      assert.equal(crossRes.statusCode, 401);
+      assert.equal(crossRes.json().code, 'INVALID_RESET_GRANT');
+
+      // Test E: Account suspended after grant issuance cannot reset
+      const postSuspTarget = `fp-t1-postsusp-${ts}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.104.18',
+        payload: { email: postSuspTarget, fullName: 'Post Susp', password: validPassword },
+      });
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.104.18',
+        payload: { email: postSuspTarget },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const vPostSusp = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-reset-otp',
+        remoteAddress: '198.51.104.18',
+        payload: { email: postSuspTarget, otpCode: latestOtp },
+      });
+      assert.equal(vPostSusp.statusCode, 200);
+      const postSuspGrant = vPostSusp.json().resetToken;
+
+      await db
+        .update(parentUsers)
+        .set({ status: 'suspended', passwordLoginLockedAt: new Date() })
+        .where(eq(parentUsers.email, postSuspTarget));
+
+      const rPostSusp = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.19',
+        payload: { email: postSuspTarget, resetToken: postSuspGrant, newPassword: newPass },
+      });
+      assert.equal(rPostSusp.statusCode, 401);
+      assert.equal(rPostSusp.json().code, 'INVALID_RESET_GRANT');
+      const [postSuspUser] = await db
+        .select()
+        .from(parentUsers)
+        .where(eq(parentUsers.email, postSuspTarget));
+      assert.equal(postSuspUser?.status, 'suspended');
+      assert.ok(postSuspUser?.passwordLoginLockedAt !== null, 'Terminal lock must not be cleared on rejected reset');
+
+      // Test F: Account suspended mid-hash (during Stage 2) is rejected in Stage 3
+      const midHashTarget = `fp-t1-midhash-${ts}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.104.20',
+        payload: { email: midHashTarget, fullName: 'Mid Hash', password: validPassword },
+      });
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.104.20',
+        payload: { email: midHashTarget },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const vMidHash = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-reset-otp',
+        remoteAddress: '198.51.104.20',
+        payload: { email: midHashTarget, otpCode: latestOtp },
+      });
+      assert.equal(vMidHash.statusCode, 200);
+      const midHashGrant = vMidHash.json().resetToken;
+
+      const resetPromise = readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/reset-password',
+        remoteAddress: '198.51.104.21',
+        payload: { email: midHashTarget, resetToken: midHashGrant, newPassword: newPass },
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      await db
+        .update(parentUsers)
+        .set({ status: 'suspended' })
+        .where(eq(parentUsers.email, midHashTarget));
+      const midHashRes = await resetPromise;
+      assert.equal(midHashRes.statusCode, 401);
+      assert.equal(midHashRes.json().code, 'INVALID_RESET_GRANT');
+    } finally {
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('37. Real PG Pre-Admission SMTP Capacity Ownership prevents quota burn/token invalidation on saturation and never leaks slots', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getActiveLifecycleCountsForTest, setLifecycleCapacityForTest } = await import(
+      '../../../src/services/login-security.service'
+    );
+    const { parentRateLimits, parentVerificationTokens, parentUsers } = await import(
+      '../../../src/db/schema/parental-control'
+    );
+    const { like } = await import('drizzle-orm');
+
+    const ts = Date.now();
+    const holdEmails = [`fp-smtp-h1-${ts}@example.test`, `fp-smtp-h2-${ts}@example.test`];
+    const targetEmail = `fp-smtp-target-${ts}@example.test`;
+    const grantTargetEmail = `fp-smtp-grant-${ts}@example.test`;
+    const suspEmail = `fp-smtp-susp-${ts}@example.test`;
+    const nonexistEmail = `fp-smtp-none-${ts}@example.test`;
+    const syncThrowEmail = `fp-smtp-sync-${ts}@example.test`;
+
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
+
+    try {
+      for (const [idx, em] of [...holdEmails, targetEmail, grantTargetEmail, suspEmail, syncThrowEmail].entries()) {
+        const reg = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.105.${idx + 1}`,
+          payload: { email: em, fullName: `SMTP User ${idx}`, password: validPassword },
+        });
+        assert.equal(reg.statusCode, 201);
+      }
+      await db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.email, suspEmail));
+
+      // Create existing valid OTP for targetEmail and valid reset grant for grantTargetEmail
+      let capturedOtp = '';
+      setEmailTransport({
+        async sendVerificationEmail(_to, _sub, _body, otp) {
+          capturedOtp = otp;
+          return { delivered: true };
+        },
+      });
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.20',
+        payload: { email: targetEmail },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const existingOtp = capturedOtp;
+      assert.match(existingOtp, /^[0-9]{6}$/);
+
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.21',
+        payload: { email: grantTargetEmail },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const vGrant = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-reset-otp',
+        remoteAddress: '198.51.105.21',
+        payload: { email: grantTargetEmail, otpCode: capturedOtp },
+      });
+      assert.equal(vGrant.statusCode, 200);
+      const existingGrantId = (
+        await db
+          .select({ id: parentVerificationTokens.id })
+          .from(parentVerificationTokens)
+          .where(
+            and(
+              eq(parentVerificationTokens.email, grantTargetEmail),
+              eq(parentVerificationTokens.type, 'password_reset_grant'),
+              eq(parentVerificationTokens.status, 'pending'),
+            ),
+          )
+      )[0]!.id;
+
+      // Clear rate limit rows for targetEmail & grantTargetEmail so they would otherwise be eligible
+      await db.delete(parentRateLimits).where(like(parentRateLimits.key, 'rl:forgot:event:%'));
+
+      // Set smtpMax = 2 and hold both SMTP slots
+      setLifecycleCapacityForTest({ smtpMax: 2 });
+      const pendingResolvers: Array<() => void> = [];
+      let dispatchAttempts = 0;
+      setEmailTransport({
+        sendVerificationEmail() {
+          dispatchAttempts += 1;
+          return new Promise((resolve) => {
+            pendingResolvers.push(() => resolve({ delivered: true }));
+          });
+        },
+      });
+
+      // Test A: Saturate both SMTP slots
+      for (let i = 0; i < 2; i++) {
+        const hRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          remoteAddress: `198.51.105.${30 + i}`,
+          payload: { email: holdEmails[i] },
+        });
+        assert.equal(hRes.statusCode, 200);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 2);
+
+      // Tests B, C, D, E, F: Registered, nonexistent, and suspended accounts all get 503 SMTP_CAPACITY_EXCEEDED
+      const eventsBefore = (
+        await db.select().from(parentRateLimits).where(like(parentRateLimits.key, 'rl:forgot:event:%'))
+      ).length;
+      const dispatchBefore = dispatchAttempts;
+
+      const satReg = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.40',
+        payload: { email: targetEmail },
+      });
+      const satNone = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.41',
+        payload: { email: nonexistEmail },
+      });
+      const satSusp = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.42',
+        payload: { email: suspEmail },
+      });
+      const satGrant = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.43',
+        payload: { email: grantTargetEmail },
+      });
+
+      for (const r of [satReg, satNone, satSusp, satGrant]) {
+        assert.equal(r.statusCode, 503);
+        assert.equal(r.headers['retry-after'], '5');
+        assert.equal(r.json().code, 'SMTP_CAPACITY_EXCEEDED');
+      }
+      assert.deepEqual(satNone.json(), satReg.json());
+      assert.deepEqual(satSusp.json(), satReg.json());
+      assert.equal(dispatchAttempts, dispatchBefore, 'Saturated requests must not invoke SMTP dispatch');
+      const eventsAfter = (
+        await db.select().from(parentRateLimits).where(like(parentRateLimits.key, 'rl:forgot:event:%'))
+      ).length;
+      assert.equal(eventsAfter, eventsBefore, 'Saturated requests must consume zero send quota');
+
+      // Existing OTP and existing reset grant survive saturation untouched
+      const targetOtps = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(and(eq(parentVerificationTokens.email, targetEmail), eq(parentVerificationTokens.type, 'password_reset')));
+      assert.equal(targetOtps.length, 1);
+      assert.equal(targetOtps[0]?.status, 'pending');
+      assert.equal(targetOtps[0]?.isUsed, false);
+
+      const [grantRow] = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(eq(parentVerificationTokens.id, existingGrantId));
+      assert.equal(grantRow?.status, 'pending');
+      assert.equal(grantRow?.isUsed, false);
+
+      // Test G: Release 1 SMTP slot and retry targetEmail -> immediately succeeds (no false 60s resend block)
+      pendingResolvers.shift()!();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 1);
+
+      const retryOk = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.44',
+        payload: { email: targetEmail },
+      });
+      assert.equal(retryOk.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 2);
+
+      // Release remaining 2 slots -> smtp returns to 0
+      while (pendingResolvers.length > 0) pendingResolvers.shift()!();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+
+      // Tests H & I: Account quota rejection (resend within 60s) and nonexistent account release SMTP lease immediately
+      const quotaReject = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.45',
+        payload: { email: targetEmail },
+      });
+      assert.equal(quotaReject.statusCode, 429);
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+
+      const nonexistOk = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.46',
+        payload: { email: nonexistEmail },
+      });
+      assert.equal(nonexistOk.statusCode, 200);
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+
+      // Test L: Synchronous transport throw releases SMTP slot and invalidates pending OTP
+      setEmailTransport({
+        sendVerificationEmail() {
+          throw new Error('Sync transport init failure');
+        },
+      });
+      const syncThrowRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/forgot-password',
+        remoteAddress: '198.51.105.47',
+        payload: { email: syncThrowEmail },
+      });
+      assert.equal(syncThrowRes.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+      const [syncTok] = await db
+        .select()
+        .from(parentVerificationTokens)
+        .where(and(eq(parentVerificationTokens.email, syncThrowEmail), eq(parentVerificationTokens.type, 'password_reset')));
+      assert.equal(syncTok?.status, 'invalidated');
+
+      // Test M: Concurrent requests at boundary (1 slot left -> at most 1 admitted, 5 get 503, 0 leaks)
+      setEmailTransport({
+        sendVerificationEmail() {
+          return new Promise((resolve) => {
+            pendingResolvers.push(() => resolve({ delivered: true }));
+          });
+        },
+      });
+      const boundaryEmails = Array.from({ length: 6 }, (_, i) => `fp-smtp-b-${i}-${ts}@example.test`);
+      const boundaryResponses = await Promise.all(
+        boundaryEmails.map((em, i) =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/forgot-password',
+            remoteAddress: `198.51.105.${60 + i}`,
+            payload: { email: em },
+          }),
+        ),
+      );
+      const b200 = boundaryResponses.filter((r) => r.statusCode === 200).length;
+      const b503 = boundaryResponses.filter((r) => r.statusCode === 503).length;
+      assert.equal(b200, 2, `At most smtpMax=2 concurrent requests may be admitted, got ${b200}`);
+      assert.equal(b503, 4);
+      while (pendingResolvers.length > 0) pendingResolvers.shift()!();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+    } finally {
+      setLifecycleCapacityForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
 });

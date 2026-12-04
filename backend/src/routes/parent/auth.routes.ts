@@ -245,8 +245,8 @@ function dispatchPasswordResetBounded(
   rawCode: string,
   tokenId: string,
   logger: { error: (obj: any, msg: string) => void },
+  smtpSlot: NonNullable<ReturnType<typeof acquireSmtpDispatchSlot>>,
 ): void {
-  const smtpSlot = acquireSmtpDispatchSlot();
   const invalidateIfPending = async () => {
     await db
       .update(parentVerificationTokens)
@@ -261,23 +261,25 @@ function dispatchPasswordResetBounded(
       .catch(() => {});
   };
 
-  if (!smtpSlot) {
-    logger.error({ code: 'SMTP_CAPACITY_EXCEEDED' }, 'SMTP dispatch capacity exhausted; invalidating pending OTP');
-    void invalidateIfPending();
-    return;
-  }
-
   const transport = getActiveEmailTransport();
-  const sendPromise = (
-    transport
+  let rawSendPromise: Promise<{ delivered: boolean; error?: string }>;
+  try {
+    rawSendPromise = transport
       ? transport.sendVerificationEmail(
           normalizedEmail,
           'Your Guardian Account Password Reset Code',
           `Your 6-digit verification code is: ${rawCode}. This code expires in 10 minutes.`,
           rawCode,
         )
-      : emailService.sendPasswordResetEmail(normalizedEmail, rawCode)
-  )
+      : emailService.sendPasswordResetEmail(normalizedEmail, rawCode);
+  } catch (err: any) {
+    logger.error({ err: err?.message || 'SMTP_SYNC_ERROR' }, 'Password reset email dispatch threw synchronously');
+    void invalidateIfPending();
+    smtpSlot.release();
+    return;
+  }
+
+  const sendPromise = Promise.resolve(rawSendPromise)
     .then(async (res) => {
       if (!res.delivered) {
         logger.error({ err: res.error || 'SMTP_REJECTED' }, 'Password reset email transport delivery failed');
@@ -1875,6 +1877,9 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     };
 
+    let smtpSlot: ReturnType<typeof acquireSmtpDispatchSlot> = null;
+    let smtpOwnershipTransferred = false;
+
     try {
       // Stage 2: Lightweight incoming traffic recording & network risk evaluation (never consumes OTP send quota)
       const netRisk = await evaluateRecoveryNetworkRisk({ rawIp, recordTraffic: true });
@@ -1923,7 +1928,21 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         }
       }
 
-      // Stage 4 & 5: Authoritative sorted-lock transaction for rolling-window admission & OTP generation
+      // Stage 5: Account-independent SMTP capacity acquisition BEFORE user lookup or OTP admission
+      smtpSlot = acquireSmtpDispatchSlot();
+      if (!smtpSlot) {
+        reply.header('Retry-After', '5');
+        return reply.status(503).send({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'SMTP_CAPACITY_EXCEEDED',
+          cooldownCategory: 'capacity',
+          retryAfterSeconds: 5,
+          message: 'Password recovery service is temporarily busy. Please try again shortly.',
+        });
+      }
+
+      // Stage 6 & 7: Authoritative sorted-lock transaction for rolling-window admission & OTP generation
       type TxOutcome =
         | { kind: 'rate_limited'; admission: Awaited<ReturnType<typeof admitPasswordResetSend>> }
         | { kind: 'challenge_required'; serverTime: string }
@@ -2047,12 +2066,17 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       }
 
       if (txOutcome.kind === 'dispatch') {
-        // Stage 6: Hand off bounded SMTP dispatch without blocking or leaking recipient-specific SMTP outcomes
-        dispatchPasswordResetBounded(normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log);
+        // Stage 8: Hand off already-acquired SMTP lease without blocking or leaking recipient-specific SMTP outcomes
+        const ownedSmtpSlot = smtpSlot;
+        smtpOwnershipTransferred = true;
+        dispatchPasswordResetBounded(normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log, ownedSmtpSlot);
       }
 
       return reply.send(acceptedPayload(txOutcome.serverTime));
     } finally {
+      if (smtpSlot && !smtpOwnershipTransferred) {
+        smtpSlot.release();
+      }
       recoverySlot.release();
     }
   });
@@ -2325,12 +2349,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         if (!currentUser) {
           return { kind: 'invalid_grant' as const };
         }
-        if (currentUser.status === 'suspended') {
-          return { kind: 'suspended' as const };
-        }
-        if (currentUser.status !== 'active') {
-          return { kind: 'invalid_grant' as const };
-        }
 
         const now = new Date();
         const activeGrants = await tx
@@ -2358,6 +2376,11 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           return { kind: 'invalid_grant' as const };
         }
 
+        // Evaluate account eligibility only after valid grant matching
+        if (currentUser.status !== 'active') {
+          return { kind: 'invalid_grant' as const };
+        }
+
         const quota = await checkAndConsumeResetGrantQuota(matched.id, tx);
         if (!quota.allowed) {
           return {
@@ -2376,13 +2399,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         return { kind: 'reserved' as const, grantId: matched.id };
       });
 
-      if (stage1.kind === 'suspended') {
-        return reply.status(403).send({
-          statusCode: 403,
-          error: 'Forbidden',
-          message: 'Account suspended. Please contact support.',
-        });
-      }
       if (stage1.kind === 'invalid_grant') {
         return reply.status(401).send({
           statusCode: 401,
@@ -2448,8 +2464,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           .limit(1);
 
         if (!currentUser) return { kind: 'invalid_grant' as const };
-        if (currentUser.status === 'suspended') return { kind: 'suspended' as const };
-        if (currentUser.status !== 'active') return { kind: 'invalid_grant' as const };
 
         const [grantRow] = await tx
           .select()
@@ -2476,6 +2490,10 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
 
         const stillReserved = await validateResetGrantInFlight(grantRow.id, reservationToken, tx);
         if (!stillReserved) {
+          return { kind: 'invalid_grant' as const };
+        }
+
+        if (currentUser.status !== 'active') {
           return { kind: 'invalid_grant' as const };
         }
 
@@ -2536,13 +2554,6 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         return { kind: 'success' as const };
       });
 
-      if (stage3.kind === 'suspended') {
-        return reply.status(403).send({
-          statusCode: 403,
-          error: 'Forbidden',
-          message: 'Account suspended. Please contact support.',
-        });
-      }
       if (stage3.kind !== 'success') {
         return reply.status(401).send({
           statusCode: 401,
