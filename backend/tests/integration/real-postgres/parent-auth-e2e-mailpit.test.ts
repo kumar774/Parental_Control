@@ -574,50 +574,54 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.ok(firstOtp);
 
     await clearMailpitMessages().catch(() => {});
-    await db
-      .update(parentVerificationTokens)
-      .set({ createdAt: new Date(Date.now() - 120_000) })
-      .where(sql`LOWER(${parentVerificationTokens.email}) = ${resendEmail.toLowerCase()}`);
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+    const clockBase = Date.now();
+    try {
+      setLoginSecurityClockForTest(() => clockBase + 61_000);
 
-    // Request fresh verification code via resend-verification
-    const resendRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/resend-verification',
-      payload: { email: resendEmail },
-    });
-    assert.strictEqual(resendRes.statusCode, 200);
-    assert.match(resendRes.json().message, /fresh verification code has been dispatched/);
+      // Request fresh verification code via resend-verification
+      const resendRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        payload: { email: resendEmail },
+      });
+      assert.strictEqual(resendRes.statusCode, 200);
+      assert.strictEqual(resendRes.json().code, 'EMAIL_VERIFICATION_REQUEST_ACCEPTED');
 
-    // Verify fresh OTP arrives in Mailpit
-    const secondEmail = await getEmailWithOtp(resendEmail, ['verification code', 'Verify Your Email']);
-    const secondOtp = secondEmail.otp;
-    assert.ok(secondOtp);
-    assert.notStrictEqual(secondOtp, firstOtp);
+      // Verify fresh OTP arrives in Mailpit
+      const secondEmail = await getEmailWithOtp(resendEmail, ['verification code', 'Verify Your Email']);
+      const secondOtp = secondEmail.otp;
+      assert.ok(secondOtp);
+      assert.notStrictEqual(secondOtp, firstOtp);
 
-    // Old OTP must be rejected (single-use active enforcement)
-    const oldVerify = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/verify-email',
-      payload: { email: resendEmail, otpCode: firstOtp },
-    });
-    assert.strictEqual(oldVerify.statusCode, 400);
+      // Old OTP must be rejected (single-use active enforcement)
+      const oldVerify = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        payload: { email: resendEmail, otpCode: firstOtp },
+      });
+      assert.strictEqual(oldVerify.statusCode, 400);
 
-    // Fresh OTP must succeed
-    const freshVerify = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/verify-email',
-      payload: { email: resendEmail, otpCode: secondOtp },
-    });
-    assert.strictEqual(freshVerify.statusCode, 200);
+      // Fresh OTP must succeed
+      const freshVerify = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        payload: { email: resendEmail, otpCode: secondOtp },
+      });
+      assert.strictEqual(freshVerify.statusCode, 200);
 
-    // Resend on already-verified email must be rejected with 400
-    const verifiedResend = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/resend-verification',
-      payload: { email: resendEmail },
-    });
-    assert.strictEqual(verifiedResend.statusCode, 400);
-    assert.match(verifiedResend.json().message, /already verified/);
+      // Resend on already-verified email returns enumeration-safe 200 without leaking state
+      setLoginSecurityClockForTest(() => clockBase + 122_000);
+      const verifiedResend = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        payload: { email: resendEmail },
+      });
+      assert.strictEqual(verifiedResend.statusCode, 200);
+      assert.strictEqual(verifiedResend.json().code, 'EMAIL_VERIFICATION_REQUEST_ACCEPTED');
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
   });
 
   it('14. Expired verification OTP rejection and recovery via resend', async () => {
@@ -650,18 +654,21 @@ describe('Parent App End-to-End & SMTP Mailpit Testing Suite', () => {
     assert.strictEqual(expiredVerify.statusCode, 400);
     assert.match(expiredVerify.json().message, /expired/);
 
-    // Recovery: call resend-verification to receive fresh unexpired OTP
+    // Recovery: call resend-verification after 60s resend interval to receive fresh unexpired OTP
     await clearMailpitMessages().catch(() => {});
-    await db
-      .update(parentVerificationTokens)
-      .set({ createdAt: new Date(Date.now() - 120_000) })
-      .where(sql`LOWER(${parentVerificationTokens.email}) = ${expiredEmail.toLowerCase()}`);
-    const resendRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/resend-verification',
-      payload: { email: expiredEmail },
-    });
-    assert.strictEqual(resendRes.statusCode, 200);
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+    const clockBase = Date.now();
+    try {
+      setLoginSecurityClockForTest(() => clockBase + 61_000);
+      const resendRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        payload: { email: expiredEmail },
+      });
+      assert.strictEqual(resendRes.statusCode, 200);
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
 
     const freshEmail = await getEmailWithOtp(expiredEmail, ['verification code', 'Verify Your Email']);
     const freshOtp = freshEmail.otp;

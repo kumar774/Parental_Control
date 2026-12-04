@@ -100,19 +100,12 @@ fun ParentEmailVerificationScreen(
 
     var otpCode by remember { mutableStateOf("") }
     var localErrorMessage by remember { mutableStateOf<String?>(null) }
-    var resendCooldown by remember { mutableStateOf(60) }
+    val resendCooldown = uiState.resendCooldownSeconds
     var showCancelDialog by remember { mutableStateOf(false) }
     val displayEmail = if (email.isNotBlank()) email else "your registered email"
 
     // Replace BackHandler with dialog trigger
     BackHandler { if (!uiState.isLoading) showCancelDialog = true }
-
-    LaunchedEffect(resendCooldown) {
-        if (resendCooldown > 0) {
-            kotlinx.coroutines.delay(1000L)
-            resendCooldown -= 1
-        }
-    }
 
     // Listen to ViewModel side-effects
     LaunchedEffect(viewModel) {
@@ -498,7 +491,6 @@ fun ParentEmailVerificationScreen(
                     TextButton(
                         onClick = {
                             if (!isRateLocked && resendCooldown <= 0 && !uiState.isResendingOtp && !uiState.isLoading) {
-                                resendCooldown = 60
                                 viewModel.handleIntent(AuthUiIntent.ResendVerification(displayEmail))
                             }
                         },

@@ -11,9 +11,7 @@ import {
   parentRateLimits,
 } from '../../db/schema/parental-control';
 import {
-  hashPassword,
   hashPasswordBounded,
-  verifyDummyPassword,
   verifyPasswordBounded,
   verifyDummyPasswordBounded,
   PasswordVerificationOverloadError,
@@ -45,12 +43,23 @@ import {
   acquireLoginProcessingSlot,
   acquireChallengeProcessingSlot,
   acquireRecoveryProcessingSlot,
+  acquireRegistrationProcessingSlot,
   acquireSmtpDispatchSlot,
   acquireRecoveryAdmissionLocksInTx,
   evaluateRecoveryNetworkRisk,
+  evaluateRegistrationNetworkRisk,
+  admitRegistrationRequest,
+  checkRegistrationCreatedQuota,
+  recordSuccessfulRegistrationAccount,
+  reserveRegistrationInFlight,
+  validateRegistrationInFlight,
+  releaseRegistrationInFlight,
   admitPasswordResetSend,
+  admitEmailVerificationSend,
   checkResetOtpVerifyAdmission,
   recordResetOtpFailure,
+  checkEmailVerifyOtpAdmission,
+  recordEmailVerifyOtpFailure,
   checkAndConsumeResetGrantQuota,
   reserveResetGrantInFlight,
   validateResetGrantInFlight,
@@ -107,8 +116,6 @@ export function signParentAccessToken(
   );
 }
 
-const LEGACY_OTP_SHA256_CUTOFF = Date.parse('2026-12-31T23:59:59.999Z');
-
 function getOtpSecret(): Buffer {
   if (!env.VERIFICATION_OTP_HMAC_KEY) throw new Error('[Security FATAL] VERIFICATION_OTP_HMAC_KEY is not configured');
   return Buffer.from(env.VERIFICATION_OTP_HMAC_KEY, 'hex');
@@ -152,8 +159,8 @@ export function isVerificationOtpMatch(
   purpose: string,
   email: string,
   storedHash: string,
-  legacyCreatedAt?: Date,
-  now = Date.now(),
+  _legacyCreatedAt?: Date,
+  _now = Date.now(),
 ): boolean {
   if (!providedCode || !storedHash) return false;
   try {
@@ -176,25 +183,7 @@ export function isVerificationOtpMatch(
           return true;
         }
       }
-      // Legacy transition HMAC & plain SHA-256 fallback are retired for password_reset;
-      // retain only for unrelated legacy email_verification records before cutoff.
-      if (purpose !== 'password_reset') {
-        if (now <= LEGACY_OTP_SHA256_CUTOFF && (!legacyCreatedAt || legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF)) {
-          const legacyHmacSecret = process.env.ENCRYPTION_MASTER_KEY || env.JWT_ACCESS_SECRET;
-          if (legacyHmacSecret) {
-            const legacyHmacDigest = crypto.createHmac('sha256', Buffer.from(legacyHmacSecret, 'utf8'))
-              .update(`${purpose}:${email.trim().toLowerCase()}:${providedCode.trim()}`)
-              .digest('hex');
-            if (crypto.timingSafeEqual(Buffer.from(legacyHmacDigest, 'hex'), Buffer.from(storedHash, 'hex'))) {
-              return true;
-            }
-          }
-        }
-        if (legacyCreatedAt && legacyCreatedAt.getTime() < LEGACY_OTP_SHA256_CUTOFF && now <= LEGACY_OTP_SHA256_CUTOFF) {
-          const legacySha = crypto.createHash('sha256').update(providedCode.trim()).digest('hex');
-          return crypto.timingSafeEqual(Buffer.from(legacySha, 'hex'), Buffer.from(storedHash, 'hex'));
-        }
-      }
+      // Legacy plain SHA-256 and application-secret HMAC fallbacks are retired for all OTP purposes.
       return false;
     }
   } catch {
@@ -202,9 +191,6 @@ export function isVerificationOtpMatch(
   }
   return false;
 }
-
-type OtpPurpose = 'email_verification' | 'password_reset';
-type OtpVerifyResult = 'consumed' | 'invalid' | 'expired' | 'exhausted';
 
 export function hashResetGrantToken(rawToken: string): string {
   const secret = getOtpSecret();
@@ -240,13 +226,14 @@ export function isResetGrantMatch(rawToken: string, storedHash: string): boolean
 
 const SMTP_DISPATCH_TIMEOUT_MS = Math.max(1000, Number(process.env.SMTP_DISPATCH_TIMEOUT_MS || 12000));
 
-function dispatchPasswordResetBounded(
+function dispatchEmailBounded(
+  purpose: 'password_reset' | 'email_verification',
   normalizedEmail: string,
   rawCode: string,
   tokenId: string,
   logger: { error: (obj: any, msg: string) => void },
   smtpSlot: NonNullable<ReturnType<typeof acquireSmtpDispatchSlot>>,
-): void {
+): Promise<'accepted' | 'rejected' | 'ambiguous_timeout'> {
   const invalidateIfPending = async () => {
     await db
       .update(parentVerificationTokens)
@@ -264,33 +251,41 @@ function dispatchPasswordResetBounded(
   const transport = getActiveEmailTransport();
   let rawSendPromise: Promise<{ delivered: boolean; error?: string }>;
   try {
-    rawSendPromise = transport
-      ? transport.sendVerificationEmail(
-          normalizedEmail,
-          'Your Guardian Account Password Reset Code',
-          `Your 6-digit verification code is: ${rawCode}. This code expires in 10 minutes.`,
-          rawCode,
-        )
-      : emailService.sendPasswordResetEmail(normalizedEmail, rawCode);
+    if (transport) {
+      const subject =
+        purpose === 'password_reset'
+          ? 'Your Guardian Account Password Reset Code'
+          : 'Verify Your Guardian Account Email';
+      const body =
+        purpose === 'password_reset'
+          ? `Your 6-digit verification code is: ${rawCode}. This code expires in 10 minutes.`
+          : `Your 6-digit verification code is: ${rawCode}.`;
+      rawSendPromise = transport.sendVerificationEmail(normalizedEmail, subject, body, rawCode);
+    } else {
+      rawSendPromise =
+        purpose === 'password_reset'
+          ? emailService.sendPasswordResetEmail(normalizedEmail, rawCode)
+          : emailService.sendVerificationEmail(normalizedEmail, rawCode);
+    }
   } catch (err: any) {
-    logger.error({ err: err?.message || 'SMTP_SYNC_ERROR' }, 'Password reset email dispatch threw synchronously');
+    logger.error({ err: err?.message || 'SMTP_SYNC_ERROR', purpose }, 'Email dispatch threw synchronously');
     void invalidateIfPending();
     smtpSlot.release();
-    return;
+    return Promise.resolve('rejected');
   }
 
   const sendPromise = Promise.resolve(rawSendPromise)
     .then(async (res) => {
       if (!res.delivered) {
-        logger.error({ err: res.error || 'SMTP_REJECTED' }, 'Password reset email transport delivery failed');
+        logger.error({ err: res.error || 'SMTP_REJECTED', purpose }, 'Email transport delivery failed');
         await invalidateIfPending();
       }
-      return { outcome: res.delivered ? ('accepted' as const) : ('rejected' as const) };
+      return res.delivered ? ('accepted' as const) : ('rejected' as const);
     })
     .catch(async (err: any) => {
-      logger.error({ err: err?.message || 'SMTP_ERROR' }, 'Password reset email transport thrown exception');
+      logger.error({ err: err?.message || 'SMTP_ERROR', purpose }, 'Email transport thrown exception');
       await invalidateIfPending();
-      return { outcome: 'rejected' as const };
+      return 'rejected' as const;
     })
     .finally(() => {
       // Slot remains held until the actual underlying SMTP operation settles (never released early on timeout)
@@ -298,113 +293,20 @@ function dispatchPasswordResetBounded(
     });
 
   let timer: NodeJS.Timeout | null = null;
-  const timeoutPromise = new Promise<{ outcome: 'ambiguous_timeout' }>((resolve) => {
+  const timeoutPromise = new Promise<'ambiguous_timeout'>((resolve) => {
     timer = setTimeout(() => {
-      resolve({ outcome: 'ambiguous_timeout' });
+      resolve('ambiguous_timeout');
     }, SMTP_DISPATCH_TIMEOUT_MS);
   });
 
-  void Promise.race([sendPromise, timeoutPromise]).then((result) => {
+  return Promise.race([sendPromise, timeoutPromise]).then((result) => {
     if (timer) clearTimeout(timer);
-    if (result.outcome === 'ambiguous_timeout') {
+    if (result === 'ambiguous_timeout') {
       // Ambiguous timeout: do NOT invalidate tokenId (preserve normal 10m expiry in case delivery succeeded)
-      logger.error({ err: 'SMTP_AMBIGUOUS_TIMEOUT' }, 'Password reset email dispatch exceeded deadline; preserving token expiry');
+      logger.error({ err: 'SMTP_AMBIGUOUS_TIMEOUT', purpose }, 'Email dispatch exceeded deadline; preserving token expiry');
     }
+    return result;
   });
-}
-
-async function replacePendingOtp(args: { parentId: string; email: string; purpose: OtpPurpose; tokenHash: string; expiresAt: Date }) {
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'otp-replacement:' + args.purpose + ':' + args.email}, 0))`);
-    await tx.update(parentVerificationTokens)
-      .set({ isUsed: true, status: 'invalidated', usedAt: sql`NOW()` })
-      .where(and(
-        sql`LOWER(${parentVerificationTokens.email}) = ${args.email}`,
-        eq(parentVerificationTokens.type, args.purpose),
-        eq(parentVerificationTokens.status, 'pending'),
-        eq(parentVerificationTokens.isUsed, false),
-      ));
-    await tx.insert(parentVerificationTokens).values({
-      parentId: args.parentId,
-      email: args.email,
-      tokenHash: args.tokenHash,
-      type: args.purpose,
-      status: 'pending',
-      attempts: 0,
-      maxAttempts: 3,
-      isUsed: false,
-      expiresAt: args.expiresAt,
-    });
-  });
-}
-
-async function verifyAndConsumeOtp(
-  email: string,
-  purpose: OtpPurpose,
-  code: string,
-  afterConsume: (tx: any, token: any) => Promise<void>,
-): Promise<OtpVerifyResult> {
-  return db.transaction(async (tx) => {
-    const [token] = await tx.select().from(parentVerificationTokens)
-      .where(and(sql`LOWER(${parentVerificationTokens.email}) = ${email}`, eq(parentVerificationTokens.type, purpose)))
-      .orderBy(desc(parentVerificationTokens.createdAt)).for('update').limit(1);
-    if (!token) return 'invalid';
-    if (token.attempts >= token.maxAttempts) return 'exhausted';
-    if (token.status !== 'pending' || token.isUsed) return 'invalid';
-    const now = new Date();
-    if (token.expiresAt.getTime() <= now.getTime()) return 'expired';
-    if (token.attempts >= token.maxAttempts) return 'exhausted';
-
-    if (!isVerificationOtpMatch(code, purpose, email, token.tokenHash, token.createdAt)) {
-      const nextAttempts = token.attempts + 1;
-      await tx.update(parentVerificationTokens).set({
-        attempts: nextAttempts,
-        ...(nextAttempts >= token.maxAttempts ? { isUsed: true, status: 'invalidated', usedAt: now } : {}),
-      }).where(and(
-        eq(parentVerificationTokens.id, token.id),
-        eq(parentVerificationTokens.status, 'pending'),
-        eq(parentVerificationTokens.isUsed, false),
-        gt(parentVerificationTokens.expiresAt, now),
-        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
-      ));
-      return nextAttempts >= token.maxAttempts ? 'exhausted' : 'invalid';
-    }
-
-    const [consumed] = await tx.update(parentVerificationTokens).set({ isUsed: true, status: 'consumed', usedAt: now })
-      .where(and(
-        eq(parentVerificationTokens.id, token.id),
-        eq(parentVerificationTokens.status, 'pending'),
-        eq(parentVerificationTokens.isUsed, false),
-        gt(parentVerificationTokens.expiresAt, now),
-        sql`${parentVerificationTokens.attempts} < ${parentVerificationTokens.maxAttempts}`,
-      )).returning({ id: parentVerificationTokens.id });
-    if (!consumed) return 'invalid';
-    await afterConsume(tx, token);
-    return 'consumed';
-  });
-}
-
-async function getPendingOtpCooldownSeconds(
-  email: string,
-  purpose: OtpPurpose,
-  minIntervalSeconds = 60,
-): Promise<number> {
-  const [latest] = await db
-    .select({ createdAt: parentVerificationTokens.createdAt })
-    .from(parentVerificationTokens)
-    .where(and(
-      sql`LOWER(${parentVerificationTokens.email}) = ${email}`,
-      eq(parentVerificationTokens.type, purpose),
-      eq(parentVerificationTokens.status, 'pending'),
-      eq(parentVerificationTokens.isUsed, false),
-    ))
-    .orderBy(desc(parentVerificationTokens.createdAt))
-    .limit(1);
-  if (!latest) return 0;
-  const elapsedMs = Date.now() - latest.createdAt.getTime();
-  const minMs = minIntervalSeconds * 1000;
-  if (elapsedMs >= minMs) return 0;
-  return Math.max(1, Math.ceil((minMs - elapsedMs) / 1000));
 }
 
 /**
@@ -448,9 +350,13 @@ export function validateParentPassword(password: string): { valid: boolean; mess
 }
 
 const registerSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(256),
   fullName: z.string().min(1).max(100).optional(),
+  installationId: z.string().min(8).max(128).optional(),
+  installationPublicKeyPem: z.string().min(32).max(4096).optional(),
+  challenge: z.string().min(1).max(1024).optional(),
+  challengeSignature: z.string().min(1).max(1024).optional(),
 });
 
 const loginSchema = z.object({
@@ -465,7 +371,7 @@ const loginSchema = z.object({
 const challengeSchema = z.object({
   installationId: z.string().min(8).max(128),
   publicKeyPem: z.string().min(32).max(2048),
-  operation: z.enum(['login', 'recovery']).default('login'),
+  operation: z.enum(['login', 'recovery', 'registration']).default('login'),
 });
 
 import {
@@ -533,13 +439,14 @@ const resetPasswordSchema = z.object({
 });
 
 const resendVerificationSchema = z.object({
-  email: z.string().email(),
+  email: z.string().email().max(254),
+  installationId: z.string().min(8).max(128).optional(),
 });
 
 const verifyEmailSchema = z.object({
-  email: z.string().email('Valid email address is required'),
-  token: z.string().min(1).optional(),
-  otpCode: z.string().min(1).optional(),
+  email: z.string().email('Valid email address is required').max(254),
+  token: z.string().regex(/^[0-9]{6}$/, 'Please enter a valid 6-digit verification code').optional(),
+  otpCode: z.string().regex(/^[0-9]{6}$/, 'Please enter a valid 6-digit verification code').optional(),
 });
 
 export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -570,32 +477,233 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
     if (!(await getAppSettingsStrict()).registrationEnabled) {
       return reply.status(403).send({ code: 'REGISTRATION_DISABLED', message: 'Registration is currently closed' });
     }
-    const normalizedEmail = parsed.data.email.toLowerCase().trim();
 
-    const [existing] = await db
-      .select({ id: parentUsers.id, emailVerified: parentUsers.emailVerified })
-      .from(parentUsers)
-      .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
-      .limit(1);
-
-    if (existing) {
-      return reply.status(409).send({
-        statusCode: 409,
-        error: 'Conflict',
-        message: existing.emailVerified
-          ? 'Account with this email already exists'
-          : 'An unverified account with this email already exists. Please verify your email or request a new code.',
-        requiresEmailVerification: !existing.emailVerified,
-        email: normalizedEmail,
+    const regSlot = acquireRegistrationProcessingSlot();
+    if (!regSlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'REGISTRATION_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
+        retryAfterSeconds: 5,
+        message: 'Registration service is temporarily busy. Please try again shortly.',
       });
     }
 
-    const passwordHash = await hashPassword(parsed.data.password);
-    const derivedFullName = parsed.data.fullName?.trim() || normalizedEmail.split('@')[0] || 'Parent';
+    const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const rawIp = request.ip || '127.0.0.1';
+    const reservationToken = crypto.randomBytes(16).toString('hex');
+    let hasReservation = false;
+    let smtpSlot: ReturnType<typeof acquireSmtpDispatchSlot> = null;
+    let smtpOwnershipTransferred = false;
+
+    const buildRegChallengeResponse = async (serverTime: string) => {
+      const challenge =
+        parsed.data.installationId && parsed.data.installationPublicKeyPem
+          ? await issueInstallationChallenge({
+              installationId: parsed.data.installationId,
+              publicKeyPem: parsed.data.installationPublicKeyPem,
+              operation: 'registration',
+            })
+          : null;
+      return reply.status(403).send({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'CHALLENGE_REQUIRED',
+        ...(challenge ? { challenge: challenge.challenge, expiresAt: challenge.expiresAt } : {}),
+        serverTime,
+        message: 'Additional device verification is required due to elevated network activity.',
+      });
+    };
 
     try {
-      const result = await db.transaction(async (tx) => {
-        const emailVerified = !isEmailConfigured();
+      // Stage 0a: Network risk evaluation (never consumes account/creation quota)
+      const netRisk = await evaluateRegistrationNetworkRisk({ rawIp, recordTraffic: true });
+      if (!netRisk.allowed) {
+        const retryAfter = netRisk.retryAfterSeconds ?? 60;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+          cooldownCategory: 'network',
+          retryAfterSeconds: retryAfter,
+          retryAt: netRisk.retryAt,
+          serverTime: netRisk.serverTime,
+          message: `Too many registration requests from your network. Please try again in ${retryAfter}s.`,
+        });
+      }
+
+      // Stage 0b: Verify ECDSA proof when required by risk or when installation proof fields are supplied
+      let verifiedInstallationId: string | undefined;
+      const hasAnyProofField = Boolean(
+        parsed.data.challenge || parsed.data.challengeSignature || parsed.data.installationPublicKeyPem,
+      );
+      if (netRisk.requiresChallenge || (parsed.data.installationId && hasAnyProofField)) {
+        if (
+          !parsed.data.installationId ||
+          !parsed.data.installationPublicKeyPem ||
+          !parsed.data.challenge ||
+          !parsed.data.challengeSignature
+        ) {
+          return buildRegChallengeResponse(netRisk.serverTime);
+        }
+        const proofOk = await verifyInstallationEcdsaProof({
+          challenge: parsed.data.challenge,
+          signatureBase64: parsed.data.challengeSignature,
+          publicKeyPem: parsed.data.installationPublicKeyPem,
+          installationId: parsed.data.installationId,
+          operation: 'registration',
+          rawIp,
+        });
+        if (!proofOk) {
+          return reply.status(403).send({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'INVALID_INSTALLATION_PROOF',
+            serverTime: netRisk.serverTime,
+            message: 'Device installation verification failed. Please retry registration.',
+          });
+        }
+        verifiedInstallationId = parsed.data.installationId;
+      }
+
+      // Stage 1: Preliminary atomic admission & in-flight reservation (no Argon2 inside DB locks)
+      const stage1 = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, {
+          normalizedEmail,
+          installationId: verifiedInstallationId,
+        });
+
+        const [existing] = await tx
+          .select({ id: parentUsers.id })
+          .from(parentUsers)
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+          .limit(1);
+
+        if (existing) {
+          return { kind: 'conflict' as const };
+        }
+
+        const admission = await admitRegistrationRequest({
+          normalizedEmail,
+          rawIp,
+          installationId: verifiedInstallationId,
+          proofVerified: Boolean(verifiedInstallationId),
+          txExecutor: tx,
+        });
+        if (!admission.allowed) {
+          if (admission.code === 'CHALLENGE_REQUIRED') {
+            return { kind: 'challenge_required' as const, serverTime: admission.serverTime };
+          }
+          return { kind: 'rate_limited' as const, admission };
+        }
+
+        const reserved = await reserveRegistrationInFlight(normalizedEmail, reservationToken, 30_000, tx);
+        if (!reserved) {
+          return { kind: 'in_flight' as const };
+        }
+
+        return { kind: 'reserved' as const };
+      });
+
+      if (stage1.kind === 'conflict') {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'REGISTRATION_UNAVAILABLE',
+          message:
+            'Unable to create an account with this email. Please sign in or use Forgot Password if you already have an account.',
+        });
+      }
+      if (stage1.kind === 'challenge_required') {
+        return buildRegChallengeResponse(stage1.serverTime);
+      }
+      if (stage1.kind === 'rate_limited') {
+        const { admission } = stage1;
+        const retryAfter = admission.retryAfterSeconds ?? 60;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: admission.code,
+          cooldownCategory: admission.cooldownCategory,
+          retryAfterSeconds: retryAfter,
+          retryAt: admission.retryAt,
+          serverTime: admission.serverTime,
+          message: admission.message,
+        });
+      }
+      if (stage1.kind === 'in_flight') {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'REGISTRATION_IN_PROGRESS',
+          message: 'A registration request for this email is already in progress. Please wait a moment.',
+        });
+      }
+
+      hasReservation = true;
+
+      // Stage 2: Bounded Argon2id hashing outside DB transaction
+      let passwordHash: string;
+      try {
+        passwordHash = await hashPasswordBounded(parsed.data.password);
+      } catch (err) {
+        if (err instanceof PasswordVerificationOverloadError) {
+          reply.header('Retry-After', '5');
+          return reply.status(503).send({
+            statusCode: 503,
+            error: 'Service Unavailable',
+            code: 'PASSWORD_HASH_OVERLOAD',
+            cooldownCategory: 'capacity',
+            retryAfterSeconds: 5,
+            message: 'Authentication service is temporarily busy. Please try again shortly.',
+          });
+        }
+        throw err;
+      }
+
+      const derivedFullName = parsed.data.fullName?.trim() || normalizedEmail.split('@')[0] || 'Parent';
+      const emailAvailable = isEmailConfigured();
+      if (emailAvailable) {
+        smtpSlot = acquireSmtpDispatchSlot('verification');
+      }
+
+      // Stage 3: Final atomic account creation transaction (always emailVerified: false)
+      const stage3 = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, {
+          normalizedEmail,
+          installationId: verifiedInstallationId,
+        });
+
+        const stillReserved = await validateRegistrationInFlight(normalizedEmail, reservationToken, tx);
+        if (!stillReserved) {
+          return { kind: 'in_flight_expired' as const };
+        }
+
+        if (!(await getAppSettingsStrict()).registrationEnabled) {
+          return { kind: 'disabled' as const };
+        }
+
+        const [existing] = await tx
+          .select({ id: parentUsers.id })
+          .from(parentUsers)
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+          .limit(1);
+
+        if (existing) {
+          return { kind: 'conflict' as const };
+        }
+
+        if (verifiedInstallationId) {
+          const createdQuota = await checkRegistrationCreatedQuota(verifiedInstallationId, tx);
+          if (!createdQuota.allowed) {
+            return { kind: 'created_quota' as const, createdQuota };
+          }
+        }
+
         const [newUser] = await tx
           .insert(parentUsers)
           .values({
@@ -603,7 +711,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             fullName: derivedFullName,
             passwordHash,
             status: 'active',
-            emailVerified,
+            emailVerified: false,
           })
           .returning();
 
@@ -611,126 +719,144 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           throw new Error('Failed to create user account');
         }
 
-        if (!emailVerified) {
-          // SMTP / Email verification is enabled:
-          // Strictly DO NOT issue access JWT.
-          // Strictly DO NOT persist refresh token in database for unverified accounts.
-          // Generate 6-digit OTP token in parentVerificationTokens.
-          const rawVerificationOtp = crypto.randomInt(100000, 999999).toString();
-          const verificationHash = hashVerificationOtp(rawVerificationOtp, 'email_verification', normalizedEmail);
-          await tx.insert(parentVerificationTokens).values({
-            parentId: newUser.id,
-            email: normalizedEmail,
-            tokenHash: verificationHash,
-            type: 'email_verification',
-            status: 'pending',
-            attempts: 0,
-            maxAttempts: 3,
-            isUsed: false,
-            expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
-          });
-
-          return {
-            user: {
-              id: newUser.id,
-              email: newUser.email,
-              fullName: newUser.fullName || derivedFullName,
-              isGuest: false,
-              status: newUser.status,
-            },
-            accessToken: null,
-            refreshToken: null,
-            expiresIn: null,
-            requiresEmailVerification: true,
-            verificationOtp: rawVerificationOtp,
-          };
-        } else {
-          // Email delivery not configured (dev / local test compatibility):
-          // Issue access token and persist refresh token for immediate compatible session.
-          const sessionFamilyId = crypto.randomUUID();
-          const token = signParentAccessToken(newUser, true, sessionFamilyId);
-          const rawRefreshToken = crypto.randomBytes(32).toString('hex');
-          const tokenHash = hashRefreshToken(rawRefreshToken);
-
-          await tx.insert(parentRefreshTokens).values({
-            parentId: newUser.id,
-            tokenHash,
-            sessionFamilyId,
-            deviceInfo: (request.headers['user-agent'] as string) || 'Mobile App',
-            ipAddress: request.ip,
-            expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 365 days
-          });
-
-          return {
-            user: {
-              id: newUser.id,
-              email: newUser.email,
-              fullName: newUser.fullName || derivedFullName,
-              isGuest: false,
-              status: newUser.status,
-            },
-            accessToken: token,
-            refreshToken: rawRefreshToken,
-            expiresIn: 900,
-            requiresEmailVerification: false,
-            verificationOtp: null,
-          };
+        if (verifiedInstallationId) {
+          await recordSuccessfulRegistrationAccount(verifiedInstallationId, tx);
         }
+
+        let otpId: string | null = null;
+        let verificationOtp: string | null = null;
+        if (emailAvailable && smtpSlot) {
+          const sendAdmission = await admitEmailVerificationSend({
+            normalizedEmail,
+            rawIp,
+            installationId: verifiedInstallationId,
+            txExecutor: tx,
+          });
+          if (sendAdmission.allowed) {
+            const rawVerificationOtp = crypto.randomInt(100000, 1000000).toString();
+            const verificationHash = hashVerificationOtp(rawVerificationOtp, 'email_verification', normalizedEmail);
+            const [insertedOtp] = await tx
+              .insert(parentVerificationTokens)
+              .values({
+                parentId: newUser.id,
+                email: normalizedEmail,
+                tokenHash: verificationHash,
+                type: 'email_verification',
+                status: 'pending',
+                attempts: 0,
+                maxAttempts: 3,
+                isUsed: false,
+                expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+              })
+              .returning({ id: parentVerificationTokens.id });
+            otpId = insertedOtp?.id ?? null;
+            verificationOtp = rawVerificationOtp;
+          }
+        }
+
+        await releaseRegistrationInFlight(normalizedEmail, reservationToken, tx);
+
+        return {
+          kind: 'created' as const,
+          user: {
+            id: newUser.id,
+            email: newUser.email,
+            fullName: newUser.fullName || derivedFullName,
+            isGuest: false,
+            status: newUser.status,
+            emailVerified: false,
+          },
+          otpId,
+          verificationOtp,
+        };
       });
 
-      // Dispatch verification email outside of transaction
-      let verificationEmailSent = false;
-      if (result.verificationOtp) {
-        try {
-          const transport = getActiveEmailTransport();
-          const sendResult = transport
-            ? await transport.sendVerificationEmail(
-                normalizedEmail,
-                'Verify Your Guardian Account Email',
-                `Your 6-digit verification code is: ${result.verificationOtp}.`,
-                result.verificationOtp
-              )
-            : await emailService.sendVerificationEmail(normalizedEmail, result.verificationOtp);
-
-          verificationEmailSent = Boolean(sendResult && sendResult.delivered);
-          if (!verificationEmailSent) {
-            request.log.warn(
-              { error: sendResult?.error },
-              'Email transport reported non-delivered status during registration'
-            );
-          }
-        } catch (emailErr) {
-          request.log.warn({ err: emailErr }, 'Failed to dispatch verification email on registration');
-          verificationEmailSent = false;
-        }
+      if (stage3.kind === 'disabled') {
+        return reply.status(403).send({ code: 'REGISTRATION_DISABLED', message: 'Registration is currently closed' });
       }
-
-      if (result.requiresEmailVerification) {
-        return reply.status(201).send({
-          user: result.user,
-          requiresEmailVerification: true,
-          verificationEmailSent,
-          message: verificationEmailSent
-            ? 'Registration successful. Please verify your email address with the verification code sent to your inbox.'
-            : 'Registration successful, but failed to deliver verification email. Please use the resend verification option to receive your code.',
+      if (stage3.kind === 'in_flight_expired') {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'REGISTRATION_IN_PROGRESS',
+          message: 'Registration authorization expired. Please try again.',
+        });
+      }
+      if (stage3.kind === 'conflict') {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'REGISTRATION_UNAVAILABLE',
+          message:
+            'Unable to create an account with this email. Please sign in or use Forgot Password if you already have an account.',
+        });
+      }
+      if (stage3.kind === 'created_quota') {
+        const retryAfter = stage3.createdQuota.retryAfterSeconds ?? 3600;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: stage3.createdQuota.code || 'INSTALLATION_ACCOUNT_CREATION_DAILY_LIMITED',
+          cooldownCategory: 'installation',
+          retryAfterSeconds: retryAfter,
+          retryAt: stage3.createdQuota.retryAt,
+          message: `Too many new accounts created from this device. Please try again in ${retryAfter}s.`,
         });
       }
 
+      let verificationEmailSent = false;
+      if (stage3.verificationOtp && stage3.otpId && smtpSlot) {
+        const ownedSmtpSlot = smtpSlot;
+        smtpOwnershipTransferred = true;
+        const dispatchOutcome = await dispatchEmailBounded(
+          'email_verification',
+          normalizedEmail,
+          stage3.verificationOtp,
+          stage3.otpId,
+          request.log,
+          ownedSmtpSlot,
+        );
+        verificationEmailSent = dispatchOutcome === 'accepted';
+      }
+
       return reply.status(201).send({
-        user: result.user,
-        accessToken: result.accessToken,
-        refreshToken: result.refreshToken,
-        expiresIn: result.expiresIn,
-        requiresEmailVerification: false,
-        verificationEmailSent: true,
+        user: stage3.user,
+        requiresEmailVerification: true,
+        verificationEmailSent,
+        emailServiceAvailable: emailAvailable,
+        message: !emailAvailable
+          ? 'Registration successful. Email delivery is currently unavailable; you can skip for now and verify your email later.'
+          : verificationEmailSent
+            ? 'Registration successful. Please verify your email address with the verification code sent to your inbox.'
+            : 'Registration successful, but failed to deliver verification email. Please use the resend verification option to receive your code.',
       });
     } catch (err: any) {
+      const pgCode = err?.code || err?.cause?.code;
+      const pgConstraint = String(err?.constraint || err?.cause?.constraint || '').toLowerCase();
+      if (pgCode === '23505' && (pgConstraint.includes('email') || !pgConstraint.includes('binding'))) {
+        return reply.status(409).send({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'REGISTRATION_UNAVAILABLE',
+          message:
+            'Unable to create an account with this email. Please sign in or use Forgot Password if you already have an account.',
+        });
+      }
       request.log.error({ err }, 'Atomic parent registration failed');
       return reply.status(500).send({
         statusCode: 500,
         error: 'Internal Server Error',
         message: 'Failed to complete parent registration',
       });
+    } finally {
+      if (smtpSlot && !smtpOwnershipTransferred) {
+        smtpSlot.release();
+      }
+      if (hasReservation) {
+        await releaseRegistrationInFlight(normalizedEmail, reservationToken);
+      }
+      regSlot.release();
     }
   });
 
@@ -1210,7 +1336,22 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
             message: pwCheck.message || 'Password does not meet complexity requirements',
           });
         }
-        const passwordHash = await hashPassword(parsed.data.password);
+        let passwordHash: string;
+      try {
+        passwordHash = await hashPasswordBounded(parsed.data.password);
+      } catch (err) {
+        if (err instanceof PasswordVerificationOverloadError) {
+          reply.header('Retry-After', '5');
+          return reply.status(503).send({
+            statusCode: 503,
+            error: 'Service Unavailable',
+            code: 'PASSWORD_HASH_OVERLOAD',
+            retryAfterSeconds: 5,
+            message: 'Authentication service is temporarily busy. Please try again shortly.',
+          });
+        }
+        throw err;
+      }
         const derivedFullName = parsed.data.fullName.trim();
 
         const [updatedUser] = await db
@@ -1283,7 +1424,22 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
           message: pwCheck.message || 'Password does not meet complexity requirements',
         });
       }
-      const passwordHash = await hashPassword(parsed.data.password);
+      let passwordHash: string;
+      try {
+        passwordHash = await hashPasswordBounded(parsed.data.password);
+      } catch (err) {
+        if (err instanceof PasswordVerificationOverloadError) {
+          reply.header('Retry-After', '5');
+          return reply.status(503).send({
+            statusCode: 503,
+            error: 'Service Unavailable',
+            code: 'PASSWORD_HASH_OVERLOAD',
+            retryAfterSeconds: 5,
+            message: 'Authentication service is temporarily busy. Please try again shortly.',
+          });
+        }
+        throw err;
+      }
       const derivedFullName = parsed.data.fullName.trim();
 
       const [newUser] = await db
@@ -1386,7 +1542,22 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         message: pwCheck.message || 'Password does not meet complexity requirements',
       });
     }
-    const passwordHash = await hashPassword(parsed.data.password);
+    let passwordHash: string;
+    try {
+      passwordHash = await hashPasswordBounded(parsed.data.password);
+    } catch (err) {
+      if (err instanceof PasswordVerificationOverloadError) {
+        reply.header('Retry-After', '5');
+        return reply.status(503).send({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'PASSWORD_HASH_OVERLOAD',
+          retryAfterSeconds: 5,
+          message: 'Authentication service is temporarily busy. Please try again shortly.',
+        });
+      }
+      throw err;
+    }
     const derivedFullName = parsed.data.fullName.trim();
 
     const tokenJti = tokenPayload.jti || crypto.createHash('sha256').update(parsed.data.completionToken).digest('hex');
@@ -1530,6 +1701,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         familyCardNo: user.bindingCode || 'FAM-DEFAULT',
         isGuest: false,
         status: user.status,
+        emailVerified: Boolean(user.emailVerified),
         createdAt: user.createdAt,
       },
     });
@@ -2069,7 +2241,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
         // Stage 8: Hand off already-acquired SMTP lease without blocking or leaking recipient-specific SMTP outcomes
         const ownedSmtpSlot = smtpSlot;
         smtpOwnershipTransferred = true;
-        dispatchPasswordResetBounded(normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log, ownedSmtpSlot);
+        void dispatchEmailBounded('password_reset', normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log, ownedSmtpSlot);
       }
 
       return reply.send(acceptedPayload(txOutcome.serverTime));
@@ -2599,105 +2771,178 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       });
     }
 
+    const recoverySlot = acquireRecoveryProcessingSlot();
+    if (!recoverySlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'RECOVERY_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
+        retryAfterSeconds: 5,
+        message: 'Email verification service is temporarily busy. Please try again shortly.',
+      });
+    }
+
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
-
-    const [user] = await db
-      .select({
-        id: parentUsers.id,
-        email: parentUsers.email,
-        status: parentUsers.status,
-        emailVerified: parentUsers.emailVerified,
-      })
-      .from(parentUsers)
-      .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
-      .limit(1);
-
-    if (!user) {
-      await verifyDummyPassword(normalizedEmail);
-      return reply.status(404).send({
-        statusCode: 404,
-        error: 'Not Found',
-        message: 'Account not found with this email address.',
-      });
-    }
-
-    if (user.status === 'suspended') {
-      return reply.status(403).send({
-        statusCode: 403,
-        error: 'Forbidden',
-        message: 'Account suspended. Please contact support.',
-      });
-    }
-
-    if (user.emailVerified) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: 'Bad Request',
-        message: 'Email is already verified. Please log in.',
-      });
-    }
-
-    const resendCooldown = await getPendingOtpCooldownSeconds(normalizedEmail, 'email_verification', 60);
-    if (resendCooldown > 0) {
-      reply.header('Retry-After', String(resendCooldown));
-      return reply.status(429).send({
-        statusCode: 429,
-        error: 'Too Many Requests',
-        cooldownType: 'resend',
-        retryAfterSeconds: resendCooldown,
-        message: `Please wait ${resendCooldown}s before requesting another verification code.`,
-      });
-    }
-
-    // Cryptographically secure fresh 6-digit verification code with server-secret HMAC
-    const rawCode = crypto.randomInt(100000, 1000000).toString();
-    const tokenHash = hashVerificationOtp(rawCode, 'email_verification', normalizedEmail);
-
-    await replacePendingOtp({
-      parentId: user.id, email: normalizedEmail, purpose: 'email_verification', tokenHash,
-      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-    });
+    const rawIp = request.ip || '127.0.0.1';
+    let smtpSlot: ReturnType<typeof acquireSmtpDispatchSlot> = null;
+    let smtpOwnershipTransferred = false;
 
     try {
-      const transport = getActiveEmailTransport();
-      const dispatchResult = transport
-        ? await transport.sendVerificationEmail(
-            normalizedEmail,
-            'Verify Your Guardian Account Email',
-            `Your 6-digit verification code is: ${rawCode}.`,
-            rawCode
-          )
-        : await emailService.sendVerificationEmail(normalizedEmail, rawCode);
-
-      if (!dispatchResult.delivered) {
-        request.log.error({ err: dispatchResult.error }, 'Email transport delivery failed on resend');
-        return reply.status(502).send({
-          statusCode: 502,
-          error: 'Bad Gateway',
-          message: 'Failed to deliver verification code to your email address. Please try again later.',
+      // Account-independent SMTP capacity check BEFORE user lookup or sending admission
+      smtpSlot = acquireSmtpDispatchSlot('verification');
+      if (!smtpSlot) {
+        reply.header('Retry-After', '5');
+        return reply.status(503).send({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'SMTP_CAPACITY_EXCEEDED',
+          cooldownCategory: 'capacity',
+          retryAfterSeconds: 5,
+          message: 'Email verification service is temporarily busy. Please try again shortly.',
         });
       }
-    } catch (err: any) {
-      request.log.error({ err }, 'Email transport thrown exception on resend');
-      return reply.status(502).send({
-        statusCode: 502,
-        error: 'Bad Gateway',
-        message: 'Email delivery service encountered an unexpected error. Please try again later.',
-      });
-    }
 
-    return reply.send({
-      statusCode: 200,
-      message: 'A fresh verification code has been dispatched to your email address.',
-    });
+      type ResendTxOutcome =
+        | { kind: 'rate_limited'; admission: Awaited<ReturnType<typeof admitEmailVerificationSend>> }
+        | { kind: 'accepted'; serverTime: string }
+        | { kind: 'dispatch'; tokenId: string; rawCode: string; serverTime: string };
+
+      const txOutcome: ResendTxOutcome = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, {
+          normalizedEmail,
+          installationId: parsed.data.installationId,
+        });
+
+        const admission = await admitEmailVerificationSend({
+          normalizedEmail,
+          rawIp,
+          installationId: parsed.data.installationId,
+          txExecutor: tx,
+        });
+        if (!admission.allowed) {
+          return { kind: 'rate_limited', admission };
+        }
+
+        const [user] = await tx
+          .select({
+            id: parentUsers.id,
+            status: parentUsers.status,
+            emailVerified: parentUsers.emailVerified,
+          })
+          .from(parentUsers)
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+          .limit(1);
+
+        if (!user || user.status !== 'active' || user.emailVerified) {
+          return { kind: 'accepted', serverTime: admission.serverTime };
+        }
+
+        const now = new Date();
+        const [prevActive] = await tx
+          .select({ tokenHash: parentVerificationTokens.tokenHash })
+          .from(parentVerificationTokens)
+          .where(
+            and(
+              sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
+              eq(parentVerificationTokens.type, 'email_verification'),
+              eq(parentVerificationTokens.status, 'pending'),
+              eq(parentVerificationTokens.isUsed, false),
+              gt(parentVerificationTokens.expiresAt, now),
+            ),
+          )
+          .orderBy(desc(parentVerificationTokens.createdAt))
+          .limit(1);
+
+        let rawCode = crypto.randomInt(100000, 1000000).toString();
+        if (prevActive) {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            if (!isVerificationOtpMatch(rawCode, 'email_verification', normalizedEmail, prevActive.tokenHash)) {
+              break;
+            }
+            rawCode = crypto.randomInt(100000, 1000000).toString();
+          }
+        }
+        const tokenHash = hashVerificationOtp(rawCode, 'email_verification', normalizedEmail);
+
+        await tx
+          .update(parentVerificationTokens)
+          .set({ isUsed: true, status: 'invalidated', usedAt: now })
+          .where(
+            and(
+              sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
+              eq(parentVerificationTokens.type, 'email_verification'),
+              eq(parentVerificationTokens.status, 'pending'),
+              eq(parentVerificationTokens.isUsed, false),
+            ),
+          );
+
+        const [inserted] = await tx
+          .insert(parentVerificationTokens)
+          .values({
+            parentId: user.id,
+            email: normalizedEmail,
+            tokenHash,
+            type: 'email_verification',
+            status: 'pending',
+            attempts: 0,
+            maxAttempts: 3,
+            isUsed: false,
+            expiresAt: new Date(now.getTime() + 10 * 60 * 1000),
+          })
+          .returning({ id: parentVerificationTokens.id });
+
+        return {
+          kind: 'dispatch',
+          tokenId: inserted!.id,
+          rawCode,
+          serverTime: admission.serverTime,
+        };
+      });
+
+      if (txOutcome.kind === 'rate_limited') {
+        const { admission } = txOutcome;
+        const retryAfter = admission.retryAfterSeconds ?? 60;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: admission.code,
+          cooldownCategory: admission.cooldownCategory,
+          cooldownType: admission.cooldownCategory === 'account' ? 'resend' : admission.cooldownCategory,
+          retryAfterSeconds: retryAfter,
+          retryAt: admission.retryAt,
+          serverTime: admission.serverTime,
+          message: admission.message,
+        });
+      }
+
+      if (txOutcome.kind === 'dispatch') {
+        const ownedSmtpSlot = smtpSlot;
+        smtpOwnershipTransferred = true;
+        void dispatchEmailBounded('email_verification', normalizedEmail, txOutcome.rawCode, txOutcome.tokenId, request.log, ownedSmtpSlot);
+      }
+
+      return reply.send({
+        statusCode: 200,
+        code: 'EMAIL_VERIFICATION_REQUEST_ACCEPTED',
+        resendCooldownSeconds: 60,
+        serverTime: txOutcome.serverTime,
+        message: 'If an eligible account requires email verification, a verification code will be sent.',
+      });
+    } finally {
+      if (smtpSlot && !smtpOwnershipTransferred) {
+        smtpSlot.release();
+      }
+      recoverySlot.release();
+    }
   });
 
   /**
    * POST /verify-email
-   * Confirms email verification token if email provider is configured.
-   * If no email provider is configured, returns clean HTTP 501.
-   * Requires a valid, unexpired, single-use token in parent_verification_tokens.
-   * Atomically increments wrong attempts; locks after maxAttempts (brute force protection).
+   * Confirms 6-digit email verification OTP with user-first locking,
+   * atomic per-OTP attempt limits (3), and cumulative rolling restrictions (9/30m, 20/24h).
    */
   app.post('/verify-email', { preHandler: [parentVerifyEmailRateLimiter] }, async (request, reply) => {
     if (!isEmailConfigured()) {
@@ -2713,6 +2958,7 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       return reply.status(400).send({
         statusCode: 400,
         error: 'Bad Request',
+        code: 'INVALID_OTP',
         message: 'Invalid verification payload',
       });
     }
@@ -2722,34 +2968,205 @@ export const parentAuthRoutes: FastifyPluginAsync = async (app: FastifyInstance)
       return reply.status(400).send({
         statusCode: 400,
         error: 'Bad Request',
-        message: 'Verification token or OTP code is required',
+        code: 'INVALID_OTP',
+        message: '6-digit verification code is required',
+      });
+    }
+
+    const recoverySlot = acquireRecoveryProcessingSlot();
+    if (!recoverySlot) {
+      reply.header('Retry-After', '5');
+      return reply.status(503).send({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'RECOVERY_CAPACITY_EXCEEDED',
+        cooldownCategory: 'capacity',
+        retryAfterSeconds: 5,
+        message: 'Email verification service is temporarily busy. Please try again shortly.',
       });
     }
 
     const normalizedEmail = parsed.data.email.toLowerCase().trim();
 
-    let verification: OtpVerifyResult;
     try {
-      verification = await verifyAndConsumeOtp(normalizedEmail, 'email_verification', codeProvided, async (tx, token) => {
-        const [currentUser] = await tx.select({ id: parentUsers.id, status: parentUsers.status })
-          .from(parentUsers).where(eq(parentUsers.id, token.parentId)).for('update').limit(1);
-        if (!currentUser || currentUser.status === 'suspended') throw new Error('OTP_ACCOUNT_SUSPENDED');
-        await tx.update(parentUsers).set({ emailVerified: true, status: 'active', updatedAt: new Date() })
+      type VerifyOutcome =
+        | { status: 'consumed'; alreadyVerified?: boolean }
+        | { status: 'suspended' }
+        | { status: 'cumulative_blocked'; admission: Awaited<ReturnType<typeof checkEmailVerifyOtpAdmission>> }
+        | { status: 'expired' }
+        | { status: 'exhausted'; cumulative?: { blockedUntil: number; retryAfterSeconds: number; code?: string } }
+        | { status: 'invalid'; cumulative?: { blockedUntil: number; retryAfterSeconds: number; code?: string } };
+
+      const outcome: VerifyOutcome = await db.transaction(async (tx) => {
+        await acquireRecoveryAdmissionLocksInTx(tx, { normalizedEmail });
+
+        const [currentUser] = await tx
+          .select({
+            id: parentUsers.id,
+            status: parentUsers.status,
+            emailVerified: parentUsers.emailVerified,
+          })
+          .from(parentUsers)
+          .where(sql`LOWER(${parentUsers.email}) = ${normalizedEmail}`)
+          .for('update')
+          .limit(1);
+
+        if (!currentUser) {
+          return { status: 'invalid' };
+        }
+        if (currentUser.status === 'suspended') {
+          return { status: 'suspended' };
+        }
+
+        const admission = await checkEmailVerifyOtpAdmission(normalizedEmail, tx);
+        if (!admission.allowed) {
+          return { status: 'cumulative_blocked', admission };
+        }
+
+        const [tokenRow] = await tx
+          .select()
+          .from(parentVerificationTokens)
+          .where(
+            and(
+              eq(parentVerificationTokens.parentId, currentUser.id),
+              sql`LOWER(${parentVerificationTokens.email}) = ${normalizedEmail}`,
+              eq(parentVerificationTokens.type, 'email_verification'),
+            ),
+          )
+          .orderBy(desc(parentVerificationTokens.createdAt))
+          .for('update')
+          .limit(1);
+
+        const now = new Date();
+        if (!tokenRow) {
+          return { status: 'invalid' };
+        }
+        if (tokenRow.attempts >= tokenRow.maxAttempts || tokenRow.status === 'exhausted') {
+          if (tokenRow.status === 'pending' && !tokenRow.isUsed) {
+            await tx
+              .update(parentVerificationTokens)
+              .set({ isUsed: true, status: 'exhausted', usedAt: now })
+              .where(eq(parentVerificationTokens.id, tokenRow.id));
+          }
+          return { status: 'exhausted' };
+        }
+        if (tokenRow.status !== 'pending' || tokenRow.isUsed) {
+          return { status: 'invalid' };
+        }
+        if (currentUser.emailVerified) {
+          return { status: 'consumed', alreadyVerified: true };
+        }
+        if (tokenRow.expiresAt.getTime() <= now.getTime()) {
+          await tx
+            .update(parentVerificationTokens)
+            .set({ isUsed: true, status: 'expired', usedAt: now })
+            .where(eq(parentVerificationTokens.id, tokenRow.id));
+          return { status: 'expired' };
+        }
+        if (tokenRow.attempts >= tokenRow.maxAttempts) {
+          await tx
+            .update(parentVerificationTokens)
+            .set({ isUsed: true, status: 'exhausted', usedAt: now })
+            .where(eq(parentVerificationTokens.id, tokenRow.id));
+          return { status: 'exhausted' };
+        }
+
+        if (!isVerificationOtpMatch(codeProvided, 'email_verification', normalizedEmail, tokenRow.tokenHash)) {
+          const nextAttempts = tokenRow.attempts + 1;
+          const isNowExhausted = nextAttempts >= tokenRow.maxAttempts;
+          await tx
+            .update(parentVerificationTokens)
+            .set({
+              attempts: nextAttempts,
+              ...(isNowExhausted ? { isUsed: true, status: 'exhausted', usedAt: now } : {}),
+            })
+            .where(eq(parentVerificationTokens.id, tokenRow.id));
+          const cumulative = await recordEmailVerifyOtpFailure(normalizedEmail, tx);
+          return { status: isNowExhausted ? 'exhausted' : 'invalid', cumulative };
+        }
+
+        const [consumed] = await tx
+          .update(parentVerificationTokens)
+          .set({ isUsed: true, status: 'consumed', usedAt: now })
+          .where(
+            and(
+              eq(parentVerificationTokens.id, tokenRow.id),
+              eq(parentVerificationTokens.status, 'pending'),
+              eq(parentVerificationTokens.isUsed, false),
+              gt(parentVerificationTokens.expiresAt, now),
+            ),
+          )
+          .returning({ id: parentVerificationTokens.id });
+
+        if (!consumed) {
+          return { status: 'invalid' };
+        }
+
+        // Preserve users.status; update only canonical emailVerified timestamped field
+        await tx
+          .update(parentUsers)
+          .set({ emailVerified: true, updatedAt: now })
           .where(eq(parentUsers.id, currentUser.id));
+
+        return { status: 'consumed' };
       });
-    } catch (error: any) {
-      if (error.message === 'OTP_ACCOUNT_SUSPENDED') return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Account suspended. Please contact support.' });
-      throw error;
+
+      if (outcome.status === 'suspended') {
+        return reply.status(403).send({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'ACCOUNT_SUSPENDED',
+          message: 'Account suspended. Please contact support.',
+        });
+      }
+      if (outcome.status === 'cumulative_blocked') {
+        const { admission } = outcome;
+        const retryAfter = admission.retryAfterSeconds ?? 1800;
+        reply.header('Retry-After', String(retryAfter));
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: admission.code,
+          cooldownCategory: 'account',
+          retryAfterSeconds: retryAfter,
+          retryAt: admission.retryAt,
+          serverTime: admission.serverTime,
+          message: admission.message,
+        });
+      }
+      if (outcome.status === 'consumed') {
+        return reply.send({ statusCode: 200, emailVerified: true, message: 'Email verified successfully' });
+      }
+      if (outcome.status === 'expired') {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'OTP_EXPIRED',
+          message: 'Verification token has expired. Please request a new verification code.',
+        });
+      }
+      if (outcome.status === 'exhausted') {
+        if (outcome.cumulative && outcome.cumulative.blockedUntil > 0) {
+          reply.header('Retry-After', String(outcome.cumulative.retryAfterSeconds));
+        }
+        return reply.status(429).send({
+          statusCode: 429,
+          error: 'Too Many Requests',
+          code: outcome.cumulative?.code || 'OTP_ATTEMPTS_EXHAUSTED',
+          cooldownCategory: 'account',
+          retryAfterSeconds: outcome.cumulative?.retryAfterSeconds || 600,
+          message: 'Maximum verification attempts exceeded. Please request a new verification code.',
+        });
+      }
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_OTP',
+        message: 'Invalid verification token',
+      });
+    } finally {
+      recoverySlot.release();
     }
-    if (verification === 'consumed') return reply.send({ statusCode: 200, message: 'Email verified successfully' });
-    if (verification === 'exhausted') {
-      return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Maximum verification attempts exceeded. Please request a new verification code.' });
-    }
-    return reply.status(400).send({
-      statusCode: 400,
-      error: 'Bad Request',
-      message: verification === 'expired' ? 'Verification token has expired. Please request a new verification code.' : 'Invalid verification token',
-    });
   });
 
   /**

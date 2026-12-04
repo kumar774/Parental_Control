@@ -505,31 +505,55 @@ class AuthViewModel(
                 }
                 emailContinuation.start(normalizedEmail, password)
                 val emailFailed = account.isEmailDeliveryFailed
+                if (!emailFailed) {
+                    startResendCooldown(60)
+                }
                 updateState {
                     copy(
                         isLoading = false,
                         currentAccount = account,
                         isOtpSent = !emailFailed,
-                        errorMessage = if (emailFailed) "Registration successful, but verification email failed to deliver. Please use Resend Code." else null
+                        errorMessage = if (emailFailed) "Registration successful, but verification email could not be delivered right now. You can skip for now or use Resend Code." else null
                     )
                 }
                 if (emailFailed) {
-                    sendEffect(AuthUiEffect.ShowToast("Verification email delivery failed. Please request a new code.", isSuccess = false))
+                    sendEffect(AuthUiEffect.ShowToast("Account created, but verification email could not be sent yet.", isSuccess = false))
                 } else {
                     sendEffect(AuthUiEffect.ShowToast("Account created successfully! Please verify your email."))
                 }
                 sendEffect(AuthUiEffect.NavigateToEmailVerification)
             }.onFailure { err ->
-                val errorMsg = err.message ?: "Registration failed. Please check details."
-                val isUnverifiedConflict = errorMsg.contains("unverified", ignoreCase = true)
-                if (isUnverifiedConflict) {
-                    updateState { copy(isLoading = false, isOtpSent = false) }
-                    sendEffect(AuthUiEffect.ShowToast("Account registered. Please verify your email or request a new code.", isSuccess = false))
-                    sendEffect(AuthUiEffect.NavigateToEmailVerification)
-                } else {
-                    updateState { copy(isLoading = false, errorMessage = errorMsg) }
-                    sendEffect(AuthUiEffect.ShowToast(errorMsg, isSuccess = false))
+                if (err is RateLimitExceededException) {
+                    val secs = err.retryAfterSeconds.toInt().coerceAtLeast(1)
+                    val serverOffset = err.serverTimeEpochMs?.let { it - System.currentTimeMillis() } ?: 0L
+                    startRateLimitCooldown(
+                        seconds = secs,
+                        limit = err.limit,
+                        retryAtEpochMs = err.retryAtEpochMs ?: 0L,
+                        serverOffsetMs = serverOffset,
+                        cooldownCategory = err.cooldownCategory ?: "account",
+                        email = normalizedEmail,
+                        errorMessage = err.message
+                    )
+                    updateState { copy(isLoading = false, errorMessage = err.message) }
+                    sendEffect(AuthUiEffect.ShowToast(err.message, isSuccess = false))
+                    return@onFailure
                 }
+                if (err is RecoveryHttpException && err.statusCode == 503) {
+                    val secs = (err.retryAfterSeconds ?: 5L).toInt().coerceAtLeast(1)
+                    startRateLimitCooldown(
+                        seconds = secs,
+                        cooldownCategory = err.cooldownCategory ?: "capacity",
+                        email = normalizedEmail,
+                        errorMessage = err.message
+                    )
+                    updateState { copy(isLoading = false, errorMessage = err.message) }
+                    sendEffect(AuthUiEffect.ShowToast(err.message, isSuccess = false))
+                    return@onFailure
+                }
+                val errorMsg = err.message ?: "Registration failed. Please check details."
+                updateState { copy(isLoading = false, errorMessage = errorMsg) }
+                sendEffect(AuthUiEffect.ShowToast(errorMsg, isSuccess = false))
             }
         }
     }
@@ -872,6 +896,36 @@ class AuthViewModel(
                 updateState { copy(isLoading = false, currentAccount = account) }
                 sendEffect(if (account != null) AuthUiEffect.NavigateToDashboard else AuthUiEffect.NavigateToLogin)
             }.onFailure { err ->
+                if (err is RateLimitExceededException) {
+                    val secs = err.retryAfterSeconds.toInt().coerceAtLeast(1)
+                    val serverOffset = err.serverTimeEpochMs?.let { it - System.currentTimeMillis() } ?: 0L
+                    startRateLimitCooldown(
+                        seconds = secs,
+                        limit = err.limit,
+                        retryAtEpochMs = err.retryAtEpochMs ?: 0L,
+                        serverOffsetMs = serverOffset,
+                        cooldownCategory = err.cooldownCategory ?: "account",
+                        email = normalizedEmail,
+                        errorMessage = err.message
+                    )
+                    updateState { copy(isLoading = false, errorMessage = err.message, isEmailServiceUnavailable = false) }
+                    sendEffect(AuthUiEffect.ShowToast(err.message, isSuccess = false))
+                    return@launch
+                }
+                if (err is RecoveryHttpException) {
+                    if (err.statusCode == 503) {
+                        val secs = (err.retryAfterSeconds ?: 5L).toInt().coerceAtLeast(1)
+                        startRateLimitCooldown(
+                            seconds = secs,
+                            cooldownCategory = err.cooldownCategory ?: "capacity",
+                            email = normalizedEmail,
+                            errorMessage = err.message
+                        )
+                    }
+                    updateState { copy(isLoading = false, errorMessage = err.message, isEmailServiceUnavailable = false) }
+                    sendEffect(AuthUiEffect.ShowToast(err.message, isSuccess = false))
+                    return@launch
+                }
                 val msg = err.message ?: ""
                 val isUnavailable = msg.contains("501") ||
                     msg.contains("not implemented", ignoreCase = true) ||
@@ -894,7 +948,7 @@ class AuthViewModel(
     }
 
     private fun resendVerification(email: String) {
-        if (uiState.value.rateLimitCooldownSeconds > 0) return
+        if (uiState.value.rateLimitCooldownSeconds > 0 || uiState.value.resendCooldownSeconds > 0) return
         val trimmedEmail = email.trim()
         val normalizedEmail = trimmedEmail.lowercase()
 
@@ -905,39 +959,86 @@ class AuthViewModel(
 
         updateState { copy(isResendingOtp = true, errorMessage = null) }
         viewModelScope.launch {
-            val result = if (authRepository != null) {
-                authRepository.resendVerificationOtp(normalizedEmail)
-            } else {
-                FastifyRestClient.shared.resendVerification(normalizedEmail)
-            }
-
-            result.onSuccess { msg ->
-                updateState {
-                    copy(
-                        isResendingOtp = false,
-                        statusMessage = msg
-                    )
-                }
-                syncRateLimitFromClient()
-                sendEffect(AuthUiEffect.ShowToast(msg))
-            }.onFailure { err ->
-                if (err is RateLimitExceededException) {
-                    startRateLimitCooldown(err.retryAfterSeconds.toInt(), err.limit)
-                    updateState { copy(isLoading = false, errorMessage = null) }
-                    return@launch
-                }
-                if (err.message?.contains("Unable to connect to guardian servers", ignoreCase = true) != true) {
+            if (authRepository != null) {
+                val result = authRepository.resendVerificationOtp(normalizedEmail)
+                result.onSuccess { msg ->
+                    startResendCooldown(60)
+                    updateState {
+                        copy(
+                            isResendingOtp = false,
+                            isOtpSent = true,
+                            statusMessage = msg
+                        )
+                    }
                     syncRateLimitFromClient()
+                    sendEffect(AuthUiEffect.ShowToast(msg))
+                }.onFailure { err ->
+                    handleResendVerificationFailure(err, normalizedEmail)
                 }
-                val msg = err.message ?: ""
-                val isUnavailable = msg.contains("501") ||
-                    msg.contains("not implemented", ignoreCase = true) ||
-                    msg.contains("not configured", ignoreCase = true) ||
-                    msg.contains("unavailable", ignoreCase = true) ||
-                    msg.contains("SMTP", ignoreCase = true)
-                updateState {
-                    copy(
-                        isResendingOtp = false,
+            } else {
+                val result = FastifyRestClient.shared.resendVerificationDetailed(normalizedEmail)
+                result.onSuccess { dto ->
+                    startResendCooldown(dto.resendCooldownSeconds)
+                    updateState {
+                        copy(
+                            isResendingOtp = false,
+                            isOtpSent = true,
+                            statusMessage = dto.message
+                        )
+                    }
+                    syncRateLimitFromClient()
+                    sendEffect(AuthUiEffect.ShowToast(dto.message))
+                }.onFailure { err ->
+                    handleResendVerificationFailure(err, normalizedEmail)
+                }
+            }
+        }
+    }
+
+    private fun handleResendVerificationFailure(err: Throwable, normalizedEmail: String) {
+        if (err is RateLimitExceededException) {
+            val secs = err.retryAfterSeconds.toInt().coerceAtLeast(1)
+            if (err.code == "RESEND_COOLDOWN_ACTIVE") {
+                startResendCooldown(secs)
+                updateState { copy(isResendingOtp = false, isOtpSent = true, errorMessage = null, statusMessage = err.message) }
+            } else {
+                val serverOffset = err.serverTimeEpochMs?.let { it - System.currentTimeMillis() } ?: 0L
+                startRateLimitCooldown(
+                    seconds = secs,
+                    limit = err.limit,
+                    retryAtEpochMs = err.retryAtEpochMs ?: 0L,
+                    serverOffsetMs = serverOffset,
+                    cooldownCategory = err.cooldownCategory ?: "account",
+                    email = normalizedEmail,
+                    errorMessage = err.message
+                )
+                updateState { copy(isResendingOtp = false, isLoading = false, errorMessage = err.message) }
+            }
+            return
+        }
+        if (err is RecoveryHttpException && err.statusCode == 503) {
+            val secs = (err.retryAfterSeconds ?: 5L).toInt().coerceAtLeast(1)
+            startRateLimitCooldown(
+                seconds = secs,
+                cooldownCategory = err.cooldownCategory ?: "capacity",
+                email = normalizedEmail,
+                errorMessage = err.message
+            )
+            updateState { copy(isResendingOtp = false, errorMessage = err.message, isEmailServiceUnavailable = false) }
+            return
+        }
+        if (err.message?.contains("Unable to connect to guardian servers", ignoreCase = true) != true) {
+            syncRateLimitFromClient()
+        }
+        val msg = err.message ?: ""
+        val isUnavailable = msg.contains("501") ||
+            msg.contains("not implemented", ignoreCase = true) ||
+            msg.contains("not configured", ignoreCase = true) ||
+            msg.contains("unavailable", ignoreCase = true) ||
+            msg.contains("SMTP", ignoreCase = true)
+        updateState {
+            copy(
+                isResendingOtp = false,
                         errorMessage = if (isUnavailable) {
                             "Email delivery service is currently unavailable on this server."
                         } else {
@@ -946,14 +1047,12 @@ class AuthViewModel(
                         isEmailServiceUnavailable = isUnavailable
                     )
                 }
-                sendEffect(
-                    AuthUiEffect.ShowToast(
-                        if (isUnavailable) "Email delivery service unavailable" else (err.message ?: "Failed to resend verification code"),
-                        isSuccess = false
-                    )
-                )
-            }
-        }
+        sendEffect(
+            AuthUiEffect.ShowToast(
+                if (isUnavailable) "Email delivery service unavailable" else (err.message ?: "Failed to resend verification code"),
+                isSuccess = false
+            )
+        )
     }
 
     private fun generatePairing() {

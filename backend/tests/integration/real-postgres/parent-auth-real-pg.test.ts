@@ -852,19 +852,21 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     assert.equal(bogusRes.statusCode, 400);
 
-    // 3. Insert real token into parent_verification_tokens table
-    const rawVerifyToken = crypto.randomBytes(32).toString('hex');
-    const verifyHash = crypto.createHash('sha256').update(rawVerifyToken).digest('hex');
+    // 3. Insert real 6-digit HMAC OTP into parent_verification_tokens table
+    const { hashVerificationOtp } = await import('../../../src/routes/parent/auth.routes');
+    const rawVerifyToken = '654321';
+    const verifyHash = hashVerificationOtp(rawVerifyToken, 'email_verification', testEmail);
 
     await db.insert(parentVerificationTokens).values({
       parentId: user.id,
       email: testEmail,
       tokenHash: verifyHash,
       type: 'email_verification',
+      status: 'pending',
       attempts: 0,
-      maxAttempts: 5,
+      maxAttempts: 3,
       isUsed: false,
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     });
 
     // 4. Verify email with valid token and email -> 200
@@ -1083,7 +1085,7 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.equal(refreshVerifiedRes.statusCode, 200, 'Refresh must succeed after verification');
     assert.ok(refreshVerifiedRes.json().accessToken);
 
-    // 10. SMTP Unavailable preservation: when email is not configured, registration allows immediate access
+    // 10. SMTP Unavailable: registration keeps emailVerified=false and allows Skip continuation via login
     setEmailConfiguredOverrideForTest(false);
     const smtpOffEmail = `parent-smtpoff-${Date.now()}@example.test`;
     const regSmtpOffRes = await readyApp!.inject({
@@ -1097,19 +1099,29 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     assert.equal(regSmtpOffRes.statusCode, 201);
     const smtpOffBody = regSmtpOffRes.json();
-    assert.ok(smtpOffBody.accessToken, 'Immediate access token when SMTP disabled');
-    assert.ok(smtpOffBody.refreshToken, 'Immediate refresh token when SMTP disabled');
-    assert.strictEqual(smtpOffBody.requiresEmailVerification, false);
+    assert.strictEqual(smtpOffBody.accessToken, undefined, 'Must not issue accessToken when unverified');
+    assert.strictEqual(smtpOffBody.refreshToken, undefined, 'Must not issue refreshToken when unverified');
+    assert.strictEqual(smtpOffBody.requiresEmailVerification, true);
+    assert.strictEqual(smtpOffBody.verificationEmailSent, false);
+    assert.strictEqual(smtpOffBody.emailServiceAvailable, false);
 
+    const loginSmtpOffRes = await readyApp!.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: smtpOffEmail, password: validPassword },
+    });
+    assert.equal(loginSmtpOffRes.statusCode, 200);
+    assert.strictEqual(loginSmtpOffRes.json().requiresEmailVerification, true);
     const protectedSmtpOffRes = await readyApp!.inject({
       method: 'GET',
       url: '/api/v1/auth/me',
       headers: {
-        authorization: `Bearer ${smtpOffBody.accessToken}`,
+        authorization: `Bearer ${loginSmtpOffRes.json().accessToken}`,
       },
     });
-    assert.equal(protectedSmtpOffRes.statusCode, 200, 'Protected endpoint must succeed immediately when SMTP is disabled');
+    assert.equal(protectedSmtpOffRes.statusCode, 200, 'Approved unverified continuation must succeed');
     assert.equal(protectedSmtpOffRes.json().user.email, smtpOffEmail);
+    assert.equal(protectedSmtpOffRes.json().user.emailVerified, false);
   });
 
   it('18. Registration SMTP delivery failure preserves pending account in DB and informs client honestly', async () => {
@@ -1148,16 +1160,15 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     assert.ok(userRecord, 'User record must exist in PostgreSQL');
     assert.strictEqual(userRecord.emailVerified, false);
 
-    // 3. Database verification: verification token exists with hash
+    // 3. Database verification: verification token exists with hash (invalidated on definitive failure)
     const [tokenRecord] = await db
       .select()
       .from(parentVerificationTokens)
       .where(eq(parentVerificationTokens.parentId, userRecord.id));
     assert.ok(tokenRecord, 'Verification token must exist in PostgreSQL');
-    assert.strictEqual(tokenRecord.isUsed, false);
     assert.strictEqual(tokenRecord.attempts, 0);
 
-    // 4. Retry registration with unverified email returns 409 with recovery message
+    // 4. Retry registration with existing email returns generic 409 REGISTRATION_UNAVAILABLE without leaking verification state
     const retryRegRes = await readyApp!.inject({
       method: 'POST',
       url: '/api/v1/auth/register',
@@ -1169,8 +1180,8 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
     });
     assert.equal(retryRegRes.statusCode, 409);
     const retryBody = retryRegRes.json();
-    assert.strictEqual(retryBody.requiresEmailVerification, true);
-    assert.match(retryBody.message, /unverified account with this email already exists/i);
+    assert.strictEqual(retryBody.code, 'REGISTRATION_UNAVAILABLE');
+    assert.strictEqual(retryBody.requiresEmailVerification, undefined);
   });
 
   it('19. Email mandatory in POST /verify-email and atomic wrong attempt lockout', async () => {
@@ -1291,13 +1302,21 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       .update(parentVerificationTokens)
       .set({ createdAt: new Date(Date.now() - 65_000) })
       .where(eq(parentVerificationTokens.id, initialToken.id));
-    capturedOtp = null;
-    const resendRes = await readyApp!.inject({
-      method: 'POST',
-      url: '/api/v1/auth/resend-verification',
-      payload: { email: testEmail },
-    });
-    assert.equal(resendRes.statusCode, 200);
+    const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+    const clockBase = Date.now();
+    try {
+      setLoginSecurityClockForTest(() => clockBase + 61_000);
+      capturedOtp = null;
+      const resendRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        payload: { email: testEmail },
+      });
+      assert.equal(resendRes.statusCode, 200);
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      setLoginSecurityClockForTest(null);
+    }
     const freshOtp = capturedOtp;
     assert.ok(freshOtp, 'Fresh OTP must be captured');
     assert.notEqual(freshOtp, initialOtp, 'Fresh OTP must differ from initial OTP');
@@ -3055,6 +3074,24 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
         },
       });
       const boundaryEmails = Array.from({ length: 6 }, (_, i) => `fp-smtp-b-${i}-${ts}@example.test`);
+      setLifecycleCapacityForTest({ smtpMax: 20 });
+      setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
+      for (let i = 0; i < boundaryEmails.length; i++) {
+        await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.105.${80 + i}`,
+          payload: { email: boundaryEmails[i], fullName: `Boundary ${i}`, password: validPassword },
+        });
+      }
+      setLifecycleCapacityForTest({ smtpMax: 2 });
+      setEmailTransport({
+        sendVerificationEmail() {
+          return new Promise((resolve) => {
+            pendingResolvers.push(() => resolve({ delivered: true }));
+          });
+        },
+      });
       const boundaryResponses = await Promise.all(
         boundaryEmails.map((em, i) =>
           readyApp!.inject({
@@ -3072,6 +3109,337 @@ describe('Parent Auth & Database — Real PostgreSQL Integration Suite', () => {
       while (pendingResolvers.length > 0) pendingResolvers.shift()!();
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+    } finally {
+      setLifecycleCapacityForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('38. Real PG Registration & Email Verification canonical state, CGNAT, ECDSA op separation, 7d rolling quota & cumulative verify limits', async () => {
+    const { isParentEmailVerified, setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { pool } = await import('../../../src/db');
+    const { setLoginSecurityClockForTest, issueInstallationChallenge } = await import(
+      '../../../src/services/login-security.service'
+    );
+    const { pruneExpiredRateLimits } = await import('../../../src/services/auth-maintenance.service');
+    const { parentRateLimits, parentVerificationTokens, parentUsers } = await import(
+      '../../../src/db/schema/parental-control'
+    );
+
+    const ts = Date.now();
+    let latestOtp = '';
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({
+      async sendVerificationEmail(_to, _sub, _body, otp) {
+        latestOtp = otp;
+        return { delivered: true };
+      },
+    });
+
+    try {
+      // 1. Canonical isParentEmailVerified never falls back to OTP deletion or SMTP off
+      const canonEmail = `reg-canon-${ts}@example.test`;
+      const regCanon = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.106.1',
+        payload: { email: canonEmail, fullName: 'Canon User', password: validPassword },
+      });
+      assert.equal(regCanon.statusCode, 201);
+      const canonUserId = regCanon.json().user.id;
+      assert.equal(await isParentEmailVerified(canonUserId), false);
+      await db.delete(parentVerificationTokens).where(eq(parentVerificationTokens.parentId, canonUserId));
+      setEmailConfiguredOverrideForTest(false);
+      assert.equal(await isParentEmailVerified(canonUserId), false, 'Must remain false after OTP deletion and SMTP off');
+      setEmailConfiguredOverrideForTest(true);
+
+      // 2. CGNAT-friendly: 6 unrelated accounts share one public IP without hitting old 5-request IP block
+      const cgnatIp = '203.0.113.188';
+      for (let i = 0; i < 6; i++) {
+        const em = `reg-cgnat-${i}-${ts}@example.test`;
+        const r = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          headers: { 'x-forwarded-for': cgnatIp },
+          payload: { email: em, fullName: `CGNAT Reg ${i}`, password: validPassword },
+        });
+        assert.equal(r.statusCode, 201, `CGNAT registration ${i + 1}/6 must succeed`);
+      }
+
+      // 3. ECDSA operation separation: login challenge rejected for registration; registration challenge succeeds & enforces 3/24h + 5/7d
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const instId = `reg-ecdsa-inst-${ts}`;
+
+      const loginChalRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: { installationId: instId, publicKeyPem: pubPem, operation: 'login' },
+      });
+      assert.equal(loginChalRes.statusCode, 200);
+      const loginChal = loginChalRes.json().challenge;
+      const badSig = crypto.sign('sha256', Buffer.from(`registration|${instId}|${loginChal}`), privateKey).toString('base64');
+      const wrongOpReg = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.106.2',
+        payload: {
+          email: `reg-wrongop-${ts}@example.test`,
+          fullName: 'Wrong Op',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: pubPem,
+          challenge: loginChal,
+          challengeSignature: badSig,
+        },
+      });
+      assert.equal(wrongOpReg.statusCode, 403);
+      assert.equal(wrongOpReg.json().code, 'INVALID_INSTALLATION_PROOF');
+
+      let nowMs = Date.now();
+      setLoginSecurityClockForTest(() => nowMs);
+      const signReg = async () => {
+        const ch = (await issueInstallationChallenge({ installationId: instId, publicKeyPem: pubPem, operation: 'registration' }))!;
+        const sig = crypto.sign('sha256', Buffer.from(`registration|${instId}|${ch.challenge}`), privateKey).toString('base64');
+        return { challenge: ch.challenge, challengeSignature: sig };
+      };
+
+      for (let i = 0; i < 3; i++) {
+        const proof = await signReg();
+        const r = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.106.${10 + i}`,
+          payload: {
+            email: `reg-inst-day1-${i}-${ts}@example.test`,
+            fullName: `Day1 ${i}`,
+            password: validPassword,
+            installationId: instId,
+            installationPublicKeyPem: pubPem,
+            ...proof,
+          },
+        });
+        assert.equal(r.statusCode, 201);
+      }
+
+      // 4th within 24h rejected
+      const proof4 = await signReg();
+      const day1Limit = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.106.15',
+        payload: {
+          email: `reg-inst-day1-4-${ts}@example.test`,
+          fullName: 'Day1 4th',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: pubPem,
+          ...proof4,
+        },
+      });
+      assert.equal(day1Limit.statusCode, 429);
+
+      // Advance clock +25h and run maintenance: 7d events MUST survive 24h cleanup!
+      nowMs += 25 * 60 * 60 * 1000;
+      await pruneExpiredRateLimits({ querier: pool });
+      for (let i = 3; i < 5; i++) {
+        const proof = await signReg();
+        const r = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.106.${20 + i}`,
+          payload: {
+            email: `reg-inst-day2-${i}-${ts}@example.test`,
+            fullName: `Day2 ${i}`,
+            password: validPassword,
+            installationId: instId,
+            installationPublicKeyPem: pubPem,
+            ...proof,
+          },
+        });
+        assert.equal(r.statusCode, 201);
+      }
+      // 6th within 7d rejected
+      const proof6 = await signReg();
+      const weekLimit = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.106.26',
+        payload: {
+          email: `reg-inst-day2-6-${ts}@example.test`,
+          fullName: 'Day2 6th',
+          password: validPassword,
+          installationId: instId,
+          installationPublicKeyPem: pubPem,
+          ...proof6,
+        },
+      });
+      assert.equal(weekLimit.statusCode, 429);
+      assert.equal(weekLimit.json().code, 'INSTALLATION_ACCOUNT_CREATION_WEEKLY_LIMITED');
+
+      // 4. Unified email_verify quota + cumulative 9/30m OTP verify cooldown + suspended user check
+      setLoginSecurityClockForTest(null);
+      const cumEmail = `reg-cum-${ts}@example.test`;
+      await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        remoteAddress: '198.51.106.30',
+        payload: { email: cumEmail, fullName: 'Cum User', password: validPassword },
+      });
+      // Immediate resend blocked by unified 60s interval
+      const immResend = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/resend-verification',
+        remoteAddress: '198.51.106.30',
+        payload: { email: cumEmail },
+      });
+      assert.equal(immResend.statusCode, 429);
+      assert.equal(immResend.json().code, 'RESEND_COOLDOWN_ACTIVE');
+
+      // 9 confirmed wrong OTP attempts across 3 OTP generations -> 9th triggers 1800s cooldown
+      let cumNow = Date.now();
+      setLoginSecurityClockForTest(() => cumNow);
+      for (let gen = 0; gen < 3; gen++) {
+        if (gen > 0) {
+          cumNow += 61_000;
+          const rs = await readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/resend-verification',
+            remoteAddress: `198.51.106.${31 + gen}`,
+            payload: { email: cumEmail },
+          });
+          assert.equal(rs.statusCode, 200);
+        }
+        for (let a = 0; a < 3; a++) {
+          const wr = await readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/verify-email',
+            remoteAddress: `198.51.106.${40 + gen * 3 + a}`,
+            payload: { email: cumEmail, otpCode: '000000' },
+          });
+          if (gen === 2 && a === 2) {
+            assert.equal(wr.statusCode, 429);
+            assert.equal(wr.json().code, 'OTP_VERIFY_COOLDOWN_ACTIVE');
+            assert.ok(Number(wr.json().retryAfterSeconds) >= 1790);
+          } else {
+            assert.ok(wr.statusCode === 400 || wr.statusCode === 429);
+          }
+        }
+      }
+      // Login must NOT be permanently locked by email verification failures
+      const loginOk = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        remoteAddress: '198.51.106.50',
+        payload: { email: cumEmail, password: validPassword },
+      });
+      assert.equal(loginOk.statusCode, 200);
+
+      // Suspended account cannot verify email
+      await db.update(parentUsers).set({ status: 'suspended' }).where(eq(parentUsers.email, cumEmail));
+      cumNow += 1801_000;
+      const suspVerify = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/verify-email',
+        remoteAddress: '198.51.106.51',
+        payload: { email: cumEmail, otpCode: latestOtp || '123456' },
+      });
+      assert.equal(suspVerify.statusCode, 403);
+    } finally {
+      setLoginSecurityClockForTest(null);
+      setEmailConfiguredOverrideForTest(null);
+    }
+  });
+
+  it('39. Real PG Registration 100-request concurrency & shared SMTP recovery capacity reservation', async () => {
+    const { setEmailConfiguredOverrideForTest, setEmailTransport } = await import(
+      '../../../src/routes/parent/email-status'
+    );
+    const { getActiveLifecycleCountsForTest, setLifecycleCapacityForTest } = await import(
+      '../../../src/services/login-security.service'
+    );
+    const { parentUsers } = await import('../../../src/db/schema/parental-control');
+
+    const ts = Date.now();
+    const concEmail = `reg-100-conc-${ts}@example.test`;
+    setEmailConfiguredOverrideForTest(true);
+    setEmailTransport({ async sendVerificationEmail() { return { delivered: true }; } });
+
+    try {
+      const responses = await Promise.all(
+        Array.from({ length: 100 }, (_, i) =>
+          readyApp!.inject({
+            method: 'POST',
+            url: '/api/v1/auth/register',
+            remoteAddress: `198.51.107.${i + 1}`,
+            payload: { email: concEmail, fullName: 'Reg 100', password: validPassword },
+          }),
+        ),
+      );
+      const c201 = responses.filter((r) => r.statusCode === 201).length;
+      const c500 = responses.filter((r) => r.statusCode >= 500 && r.statusCode !== 503).length;
+      assert.equal(c500, 0, 'Zero unexpected 500 errors under 100-request registration concurrency');
+      assert.equal(c201, 1, 'At most 1 account created for 100 concurrent same-email registrations');
+
+      const usersRows = await db.select().from(parentUsers).where(eq(parentUsers.email, concEmail));
+      assert.equal(usersRows.length, 1);
+
+      // Shared SMTP capacity: smtpMax=4, smtpVerificationMax=3 reserves 1 slot for Forgot Password!
+      setLifecycleCapacityForTest({ smtpMax: 4, smtpVerificationMax: 3 });
+      const verifEmails = Array.from({ length: 4 }, (_, i) => `reg-smtp-share-${i}-${ts}@example.test`);
+      for (const [i, em] of verifEmails.entries()) {
+        await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          remoteAddress: `198.51.107.${110 + i}`,
+          payload: { email: em, fullName: `Share ${i}`, password: validPassword },
+        });
+      }
+      const { setLoginSecurityClockForTest } = await import('../../../src/services/login-security.service');
+      const clockBase = Date.now();
+      setLoginSecurityClockForTest(() => clockBase + 61_000);
+      const pendingResolvers: Array<() => void> = [];
+      setEmailTransport({
+        sendVerificationEmail() {
+          return new Promise((resolve) => {
+            pendingResolvers.push(() => resolve({ delivered: true }));
+          });
+        },
+      });
+      try {
+        // 3 verification sends occupy all 3 verification slots; 4th gets 503 while 1 recovery slot remains free!
+        const vRes = await Promise.all(
+          verifEmails.map((em, i) =>
+            readyApp!.inject({
+              method: 'POST',
+              url: '/api/v1/auth/resend-verification',
+              remoteAddress: `198.51.107.${120 + i}`,
+              payload: { email: em },
+            }),
+          ),
+        );
+        assert.equal(vRes.filter((r) => r.statusCode === 200).length, 3);
+        assert.equal(vRes.filter((r) => r.statusCode === 503).length, 1);
+
+        // Forgot Password still succeeds using the reserved 4th global SMTP slot!
+        const fpRes = await readyApp!.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          remoteAddress: '198.51.107.130',
+          payload: { email: concEmail },
+        });
+        assert.equal(fpRes.statusCode, 200);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(getActiveLifecycleCountsForTest().smtp, 4);
+      } finally {
+        setLoginSecurityClockForTest(null);
+      }
+      while (pendingResolvers.length > 0) pendingResolvers.shift()!();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(getActiveLifecycleCountsForTest().smtp, 0);
+      assert.equal(getActiveLifecycleCountsForTest().registration, 0);
     } finally {
       setLifecycleCapacityForTest(null);
       setEmailConfiguredOverrideForTest(null);

@@ -1,5 +1,11 @@
 # Development History
 
+## 2026-12-04 — Complete Parent Registration and Email Verification Security Hardening
+
+- **Email Verification Source-of-Truth & Auth Policy (`email-status.ts`, `parent-auth.guard.ts`, `auth.routes.ts`)**: Enforced `users.email_verified === true` as the sole verification truth in `isParentEmailVerified()`, exposed `emailVerified` on `GET /me`, preserved Skip Email Verification without setting `email_verified = true`, and retired legacy plain SHA-256 and application-secret HMAC fallbacks in `isVerificationOtpMatch()` across all OTP purposes.
+- **Registration & Verification Admission, Capacity & CGNAT (`login-security.service.ts`, `parent-rate-limiter.ts`, `auth.routes.ts`)**: Added `REGISTRATION_GLOBAL_INFLIGHT_MAX = 32`, `SMTP_VERIFICATION_INFLIGHT_MAX = 24` (reserving `>= 8` of `32` SMTP slots for recovery), `evaluateRegistrationNetworkRisk` + ECDSA `'registration'` proof verification, 2-stage `rl:register:inflight:*` reservation around `hashPasswordBounded()`, `ROLLING_7D_MS` `rl:register:event:inst_created` quota (`3/24h`, `5/7d`), enumeration-safe `POST /resend-verification`, and user-first `POST /verify-email` with `9/30m` -> 1800s / `20/24h` failure tracking.
+- **Parent App & Verification (`FastifyRestClient.kt`, `AuthViewModel.kt`, `ParentEmailVerificationScreen.kt`)**: Added registration ECDSA 1-retry challenge handling, `resendVerificationDetailed`, structured `503`/`403`/cooldown handling, and ViewModel-driven resend timer. Verified via `npm test` (`198/198` + `22/22`), real-PG PG 16 (`58/58` including Tests 38 & 39), `Parent_app` `testDebugUnitTest assembleDebug`, `Child_app` `testDebugUnitTest`, and `Admin_panel` `npm run build`.
+
 ## 2026-12-04 — Final Two Targeted Corrections (Reset Status Enumeration & Pre-Admission SMTP Capacity)
 
 - **`POST /reset-password` (`backend/src/routes/parent/auth.routes.ts`)**: Moved `currentUser.status !== 'active'` check after `isResetGrantMatch()` in `stage1` (preserving user-first `users FOR UPDATE` locking) and unified `stage3` suspension rejection to `401 INVALID_RESET_GRANT` so invalid grants never disclose account suspension.

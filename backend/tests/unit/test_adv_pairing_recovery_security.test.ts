@@ -69,12 +69,8 @@ describe('Adversarial Security, Pairing & Migration Regression Suite', () => {
       const cutoff = Date.parse('2026-12-31T23:59:59.999Z');
       assert.equal(
         isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac, new Date('2026-06-01T00:00:00Z'), cutoff - 1),
-        true
-      );
-      assert.equal(
-        isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac, new Date('2026-06-01T00:00:00Z'), cutoff + 1),
         false,
-        'Legacy application-secret HMAC fallback must stop working after retirement cutoff'
+        'Legacy application-secret HMAC fallback is retired for email_verification'
       );
       assert.equal(
         isVerificationOtpMatch(code, 'password_reset', email, legacyResetHmac, new Date('2026-06-01T00:00:00Z'), cutoff - 1),

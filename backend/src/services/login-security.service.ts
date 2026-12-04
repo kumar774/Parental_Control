@@ -58,6 +58,14 @@ export const SMTP_DISPATCH_GLOBAL_INFLIGHT_MAX = parseBoundedPositiveInt(
   process.env.SMTP_DISPATCH_GLOBAL_INFLIGHT_MAX,
   32,
 );
+export const SMTP_VERIFICATION_INFLIGHT_MAX = parseBoundedPositiveInt(
+  process.env.SMTP_VERIFICATION_INFLIGHT_MAX,
+  24,
+);
+export const REGISTRATION_GLOBAL_INFLIGHT_MAX = parseBoundedPositiveInt(
+  process.env.REGISTRATION_GLOBAL_INFLIGHT_MAX,
+  32,
+);
 
 export const INSTALLATION_POLICY = {
   cooldownAttempts: Number(process.env.INSTALL_COOLDOWN_ATTEMPTS || 10),
@@ -306,37 +314,61 @@ let forceInMemoryForTest = false;
 let activeLoginAdmissions = 0;
 let activeChallengeOps = 0;
 let activeRecoveryOps = 0;
+let activeRegistrationOps = 0;
 let activeSmtpDispatches = 0;
+let activeVerificationSmtpDispatches = 0;
 let testLoginInflightMax: number | null = null;
 let testChallengeInflightMax: number | null = null;
 let testRecoveryInflightMax: number | null = null;
+let testRegistrationInflightMax: number | null = null;
 let testSmtpInflightMax: number | null = null;
+let testSmtpVerificationInflightMax: number | null = null;
 
 export interface ProcessingSlotLease {
   release: () => void;
 }
 
 export function setLifecycleCapacityForTest(
-  opts: { loginMax?: number; challengeMax?: number; recoveryMax?: number; smtpMax?: number } | null,
+  opts: {
+    loginMax?: number;
+    challengeMax?: number;
+    recoveryMax?: number;
+    registrationMax?: number;
+    smtpMax?: number;
+    smtpVerificationMax?: number;
+  } | null,
 ): void {
   testLoginInflightMax = opts?.loginMax ?? null;
   testChallengeInflightMax = opts?.challengeMax ?? null;
   testRecoveryInflightMax = opts?.recoveryMax ?? null;
+  testRegistrationInflightMax = opts?.registrationMax ?? null;
   testSmtpInflightMax = opts?.smtpMax ?? null;
+  testSmtpVerificationInflightMax = opts?.smtpVerificationMax ?? null;
   if (opts === null) {
     activeLoginAdmissions = 0;
     activeChallengeOps = 0;
     activeRecoveryOps = 0;
+    activeRegistrationOps = 0;
     activeSmtpDispatches = 0;
+    activeVerificationSmtpDispatches = 0;
   }
 }
 
-export function getActiveLifecycleCountsForTest(): { login: number; challenge: number; recovery: number; smtp: number } {
+export function getActiveLifecycleCountsForTest(): {
+  login: number;
+  challenge: number;
+  recovery: number;
+  registration: number;
+  smtp: number;
+  smtpVerification: number;
+} {
   return {
     login: activeLoginAdmissions,
     challenge: activeChallengeOps,
     recovery: activeRecoveryOps,
+    registration: activeRegistrationOps,
     smtp: activeSmtpDispatches,
+    smtpVerification: activeVerificationSmtpDispatches,
   };
 }
 
@@ -378,11 +410,42 @@ export function acquireRecoveryProcessingSlot(): ProcessingSlotLease | null {
   );
 }
 
-export function acquireSmtpDispatchSlot(): ProcessingSlotLease | null {
+export function acquireRegistrationProcessingSlot(): ProcessingSlotLease | null {
+  return makeSlotLease(
+    () => activeRegistrationOps,
+    (n) => { activeRegistrationOps = n; },
+    testRegistrationInflightMax ?? REGISTRATION_GLOBAL_INFLIGHT_MAX,
+  );
+}
+
+export function acquireSmtpDispatchSlot(purpose: 'recovery' | 'verification' = 'recovery'): ProcessingSlotLease | null {
+  const globalMax = testSmtpInflightMax ?? SMTP_DISPATCH_GLOBAL_INFLIGHT_MAX;
+  if (activeSmtpDispatches >= globalMax) return null;
+
+  if (purpose === 'verification') {
+    const verifMax = testSmtpVerificationInflightMax
+      ?? (testSmtpInflightMax !== null
+        ? Math.max(1, Math.min(testSmtpInflightMax, Math.floor((testSmtpInflightMax * 3) / 4)))
+        : SMTP_VERIFICATION_INFLIGHT_MAX);
+    if (activeVerificationSmtpDispatches >= verifMax) return null;
+    activeSmtpDispatches += 1;
+    activeVerificationSmtpDispatches += 1;
+    let released = false;
+    return {
+      release: () => {
+        if (!released) {
+          released = true;
+          activeSmtpDispatches = Math.max(0, activeSmtpDispatches - 1);
+          activeVerificationSmtpDispatches = Math.max(0, activeVerificationSmtpDispatches - 1);
+        }
+      },
+    };
+  }
+
   return makeSlotLease(
     () => activeSmtpDispatches,
     (n) => { activeSmtpDispatches = n; },
-    testSmtpInflightMax ?? SMTP_DISPATCH_GLOBAL_INFLIGHT_MAX,
+    globalMax,
   );
 }
 
@@ -1797,7 +1860,7 @@ function validateEcP256PublicKey(publicKeyPem: string): crypto.KeyObject | null 
 export async function issueInstallationChallenge(params: {
   installationId: string;
   publicKeyPem: string;
-  operation: 'login' | 'recovery';
+  operation: 'login' | 'recovery' | 'registration';
 }): Promise<{ challenge: string; expiresAt: string } | null> {
   const keyObj = validateEcP256PublicKey(params.publicKeyPem);
   if (!keyObj) return null;
@@ -1867,7 +1930,7 @@ export async function verifyInstallationEcdsaProof(params: {
   signatureBase64: string;
   publicKeyPem: string;
   installationId: string;
-  operation: 'login' | 'recovery';
+  operation: 'login' | 'recovery' | 'registration';
   rawIp?: string;
 }): Promise<boolean> {
   if (!params.challenge || params.challenge.length > 1024) return false;
@@ -2326,11 +2389,16 @@ function evaluateRollingWindows(
   };
 }
 
-export async function evaluateRecoveryNetworkRisk(params: {
-  rawIp: string;
-  recordTraffic?: boolean;
-  executor?: { execute: typeof db.execute };
-}): Promise<{
+async function evaluateNetworkRiskInternal(
+  net5mPrefix: string,
+  net1hPrefix: string,
+  hmacScope: string,
+  params: {
+    rawIp: string;
+    recordTraffic?: boolean;
+    executor?: { execute: typeof db.execute };
+  },
+): Promise<{
   allowed: boolean;
   riskLevel: 'low' | 'elevated' | 'high';
   requiresChallenge: boolean;
@@ -2342,8 +2410,8 @@ export async function evaluateRecoveryNetworkRisk(params: {
   const serverTime = new Date(now).toISOString();
   const executor = params.executor ?? db;
   const netIp = normalizeIpForRateLimit(params.rawIp);
-  const net5mKeys = getScopedHmacKeys('rl:forgot:net5m:', 'forgot_net', netIp);
-  const net1hKeys = getScopedHmacKeys('rl:forgot:net1h:', 'forgot_net', netIp);
+  const net5mKeys = getScopedHmacKeys(net5mPrefix, hmacScope, netIp);
+  const net1hKeys = getScopedHmacKeys(net1hPrefix, hmacScope, netIp);
 
   let emergencyMaxExp = 0;
   let emergencyCount = 0;
@@ -2381,13 +2449,29 @@ export async function evaluateRecoveryNetworkRisk(params: {
   }
 
   if (params.recordTraffic) {
-    const primaryNet5m = `rl:forgot:net5m:${hashRateLimitIdentifier('forgot_net', netIp)}`;
-    const primaryNet1h = `rl:forgot:net1h:${hashRateLimitIdentifier('forgot_net', netIp)}`;
+    const primaryNet5m = `${net5mPrefix}${hashRateLimitIdentifier(hmacScope, netIp)}`;
+    const primaryNet1h = `${net1hPrefix}${hashRateLimitIdentifier(hmacScope, netIp)}`;
     await incrementWindowCounter(primaryNet5m, 5 * 60 * 1000, now, executor);
     await incrementWindowCounter(primaryNet1h, 60 * 60 * 1000, now, executor);
   }
 
   return { allowed: true, riskLevel, requiresChallenge, serverTime };
+}
+
+export async function evaluateRecoveryNetworkRisk(params: {
+  rawIp: string;
+  recordTraffic?: boolean;
+  executor?: { execute: typeof db.execute };
+}) {
+  return evaluateNetworkRiskInternal('rl:forgot:net5m:', 'rl:forgot:net1h:', 'forgot_net', params);
+}
+
+export async function evaluateRegistrationNetworkRisk(params: {
+  rawIp: string;
+  recordTraffic?: boolean;
+  executor?: { execute: typeof db.execute };
+}) {
+  return evaluateNetworkRiskInternal('rl:register:net5m:', 'rl:register:net1h:', 'register_net', params);
 }
 
 export async function admitPasswordResetSend(params: {
@@ -2511,7 +2595,306 @@ export async function admitPasswordResetSend(params: {
   };
 }
 
-export async function checkResetOtpVerifyAdmission(
+export async function admitEmailVerificationSend(params: {
+  normalizedEmail: string;
+  rawIp: string;
+  installationId?: string;
+  txExecutor?: { execute: typeof db.execute };
+}): Promise<RecoveryAdmissionResult> {
+  const now = getSecurityNowMs();
+  const serverTime = new Date(now).toISOString();
+  const executor = params.txExecutor ?? db;
+
+  const acctTags = getScopedHmacKeys('', 'email_verify_acct', params.normalizedEmail);
+  const acctEvents = await readRollingEventTimestamps('rl:email_verify:event:acct', acctTags, ROLLING_24H_MS, now, 32, executor);
+  const acctEval = evaluateRollingWindows(acctEvents, FORGOT_ACCOUNT_WINDOWS, now);
+
+  let instEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
+  let instTags: string[] = [];
+  if (params.installationId) {
+    instTags = getScopedHmacKeys('', 'email_verify_inst', params.installationId);
+    const instEvents = await readRollingEventTimestamps('rl:email_verify:event:inst', instTags, ROLLING_24H_MS, now, 48, executor);
+    instEval = evaluateRollingWindows(instEvents, FORGOT_INSTALL_WINDOWS, now);
+  }
+
+  const maxBlockedUntil = Math.max(acctEval.retryAtMs, instEval.retryAtMs);
+  if (maxBlockedUntil > now) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((maxBlockedUntil - now) / 1000));
+    const retryAt = new Date(maxBlockedUntil).toISOString();
+    if (acctEval.retryAtMs >= instEval.retryAtMs) {
+      const code = acctEval.code || 'ACCOUNT_VERIFICATION_RATE_LIMITED';
+      return {
+        allowed: false,
+        statusCode: 429,
+        code,
+        cooldownCategory: 'account',
+        retryAfterSeconds,
+        retryAt,
+        serverTime,
+        message:
+          code === 'RESEND_COOLDOWN_ACTIVE'
+            ? `Please wait ${retryAfterSeconds}s before requesting another verification code.`
+            : `Too many verification code requests for this account (${acctEval.label || 'account limit'}). Please try again in ${retryAfterSeconds}s.`,
+        riskLevel: 'low',
+        requiresChallenge: false,
+      };
+    }
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: instEval.code || 'INSTALLATION_VERIFICATION_RATE_LIMITED',
+      cooldownCategory: 'installation',
+      retryAfterSeconds,
+      retryAt,
+      serverTime,
+      message: `Too many verification code requests from this device (${instEval.label || 'device limit'}). Please try again in ${retryAfterSeconds}s.`,
+      riskLevel: 'elevated',
+      requiresChallenge: false,
+    };
+  }
+
+  await insertRollingEvent('rl:email_verify:event:acct', acctTags[0]!, ROLLING_24H_MS, now, executor);
+  if (params.installationId && instTags[0]) {
+    await insertRollingEvent('rl:email_verify:event:inst', instTags[0], ROLLING_24H_MS, now, executor);
+  }
+
+  return { allowed: true, serverTime, riskLevel: 'low', requiresChallenge: false };
+}
+
+const ROLLING_7D_MS = 7 * 24 * 60 * 60 * 1000;
+const REGISTER_ACCOUNT_WINDOWS = [
+  { windowMs: 15 * 60 * 1000, max: 3, code: 'ACCOUNT_REGISTRATION_RATE_LIMITED', label: '15-minute registration limit' },
+  { windowMs: 24 * 60 * 60 * 1000, max: 10, code: 'ACCOUNT_REGISTRATION_DAILY_LIMITED', label: 'daily registration limit' },
+] as const;
+const REGISTER_INSTALL_REQUEST_WINDOWS = [
+  { windowMs: 15 * 60 * 1000, max: 10, code: 'INSTALLATION_REGISTRATION_RATE_LIMITED', label: '15-minute device registration limit' },
+] as const;
+const REGISTER_INSTALL_CREATED_WINDOWS = [
+  { windowMs: 24 * 60 * 60 * 1000, max: 3, code: 'INSTALLATION_ACCOUNT_CREATION_DAILY_LIMITED', label: 'daily new-account limit' },
+  { windowMs: 7 * 24 * 60 * 60 * 1000, max: 5, code: 'INSTALLATION_ACCOUNT_CREATION_WEEKLY_LIMITED', label: '7-day new-account limit' },
+] as const;
+
+export async function checkRegistrationCreatedQuota(
+  installationId: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<{ allowed: boolean; code?: string; label?: string; retryAfterSeconds?: number; retryAt?: string }> {
+  const now = getSecurityNowMs();
+  const createdTags = getScopedHmacKeys('', 'register_inst_created', installationId);
+  const createdEvents = await readRollingEventTimestamps(
+    'rl:register:event:inst_created',
+    createdTags,
+    ROLLING_7D_MS,
+    now,
+    32,
+    executor,
+  );
+  const createdEval = evaluateRollingWindows(createdEvents, REGISTER_INSTALL_CREATED_WINDOWS, now);
+  if (createdEval.blocked) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((createdEval.retryAtMs - now) / 1000));
+    return {
+      allowed: false,
+      code: createdEval.code,
+      label: createdEval.label,
+      retryAfterSeconds,
+      retryAt: new Date(createdEval.retryAtMs).toISOString(),
+    };
+  }
+  return { allowed: true };
+}
+
+export async function recordSuccessfulRegistrationAccount(
+  installationId: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<void> {
+  const now = getSecurityNowMs();
+  const createdTags = getScopedHmacKeys('', 'register_inst_created', installationId);
+  await insertRollingEvent('rl:register:event:inst_created', createdTags[0]!, ROLLING_7D_MS, now, executor);
+}
+
+export async function admitRegistrationRequest(params: {
+  normalizedEmail: string;
+  rawIp: string;
+  installationId?: string;
+  proofVerified?: boolean;
+  txExecutor?: { execute: typeof db.execute };
+}): Promise<RecoveryAdmissionResult> {
+  const now = getSecurityNowMs();
+  const serverTime = new Date(now).toISOString();
+  const executor = params.txExecutor ?? db;
+
+  const netRisk = await evaluateRegistrationNetworkRisk({
+    rawIp: params.rawIp,
+    recordTraffic: false,
+    executor,
+  });
+  if (!netRisk.allowed) {
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: 'NETWORK_EMERGENCY_RATE_LIMITED',
+      cooldownCategory: 'network',
+      retryAfterSeconds: netRisk.retryAfterSeconds,
+      retryAt: netRisk.retryAt,
+      serverTime,
+      message: `Too many registration requests from your network. Please try again in ${netRisk.retryAfterSeconds}s.`,
+      riskLevel: 'high',
+      requiresChallenge: true,
+    };
+  }
+  if (netRisk.requiresChallenge && !params.proofVerified) {
+    return {
+      allowed: false,
+      code: 'CHALLENGE_REQUIRED',
+      serverTime,
+      riskLevel: netRisk.riskLevel,
+      requiresChallenge: true,
+    };
+  }
+
+  const acctTags = getScopedHmacKeys('', 'register_acct', params.normalizedEmail);
+  const acctEvents = await readRollingEventTimestamps('rl:register:event:acct', acctTags, ROLLING_24H_MS, now, 32, executor);
+  const acctEval = evaluateRollingWindows(acctEvents, REGISTER_ACCOUNT_WINDOWS, now);
+
+  let instReqEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
+  let instCreatedEval: { blocked: boolean; code?: string; label?: string; retryAtMs: number } = { blocked: false, retryAtMs: 0 };
+  let instReqTags: string[] = [];
+  if (params.installationId) {
+    instReqTags = getScopedHmacKeys('', 'register_inst_req', params.installationId);
+    const instReqEvents = await readRollingEventTimestamps('rl:register:event:inst_req', instReqTags, ROLLING_24H_MS, now, 32, executor);
+    instReqEval = evaluateRollingWindows(instReqEvents, REGISTER_INSTALL_REQUEST_WINDOWS, now);
+
+    const createdTags = getScopedHmacKeys('', 'register_inst_created', params.installationId);
+    const createdEvents = await readRollingEventTimestamps('rl:register:event:inst_created', createdTags, ROLLING_7D_MS, now, 32, executor);
+    instCreatedEval = evaluateRollingWindows(createdEvents, REGISTER_INSTALL_CREATED_WINDOWS, now);
+  }
+
+  const instBlockedUntil = Math.max(instReqEval.retryAtMs, instCreatedEval.retryAtMs);
+  const maxBlockedUntil = Math.max(acctEval.retryAtMs, instBlockedUntil);
+  if (maxBlockedUntil > now) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((maxBlockedUntil - now) / 1000));
+    const retryAt = new Date(maxBlockedUntil).toISOString();
+    if (acctEval.retryAtMs >= instBlockedUntil) {
+      return {
+        allowed: false,
+        statusCode: 429,
+        code: acctEval.code || 'ACCOUNT_REGISTRATION_RATE_LIMITED',
+        cooldownCategory: 'account',
+        retryAfterSeconds,
+        retryAt,
+        serverTime,
+        message: `Too many registration requests for this email (${acctEval.label || 'account limit'}). Please try again in ${retryAfterSeconds}s.`,
+        riskLevel: netRisk.riskLevel,
+        requiresChallenge: false,
+      };
+    }
+    const instCode = instCreatedEval.retryAtMs >= instReqEval.retryAtMs
+      ? (instCreatedEval.code || 'INSTALLATION_ACCOUNT_CREATION_DAILY_LIMITED')
+      : (instReqEval.code || 'INSTALLATION_REGISTRATION_RATE_LIMITED');
+    const instLabel = instCreatedEval.retryAtMs >= instReqEval.retryAtMs ? instCreatedEval.label : instReqEval.label;
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: instCode,
+      cooldownCategory: 'installation',
+      retryAfterSeconds,
+      retryAt,
+      serverTime,
+      message: `Too many registration requests from this device (${instLabel || 'device limit'}). Please try again in ${retryAfterSeconds}s.`,
+      riskLevel: 'elevated',
+      requiresChallenge: false,
+    };
+  }
+
+  await insertRollingEvent('rl:register:event:acct', acctTags[0]!, ROLLING_24H_MS, now, executor);
+  if (params.installationId && instReqTags[0]) {
+    await insertRollingEvent('rl:register:event:inst_req', instReqTags[0], ROLLING_24H_MS, now, executor);
+  }
+
+  return {
+    allowed: true,
+    serverTime,
+    riskLevel: netRisk.riskLevel,
+    requiresChallenge: netRisk.requiresChallenge,
+  };
+}
+
+const memInFlightRegTokens = new Map<string, string>();
+
+export async function reserveRegistrationInFlight(
+  normalizedEmail: string,
+  reservationToken: string,
+  ttlMs = 30_000,
+  executor: { execute: typeof db.execute } = db,
+): Promise<boolean> {
+  const now = getSecurityNowMs();
+  const key = `rl:register:inflight:${hashRateLimitIdentifier('register_acct', normalizedEmail)}`;
+  const expiresAt = now + ttlMs;
+  if (hasUsableDb()) {
+    const res = await executor.execute<{ binding_fingerprint: string | null }>(sql`
+      INSERT INTO parent_rate_limits (
+        "key", "count", "window_started_at", "expires_at", "blocked_until", "record_type", "binding_fingerprint"
+      )
+      VALUES (${key}, 1, ${now}::bigint, ${expiresAt}::bigint, 0::bigint, 'counter', ${reservationToken})
+      ON CONFLICT ("key") DO UPDATE
+      SET
+        "window_started_at" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${now}::bigint ELSE parent_rate_limits.window_started_at END,
+        "expires_at" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${expiresAt}::bigint ELSE parent_rate_limits.expires_at END,
+        "binding_fingerprint" = CASE WHEN parent_rate_limits.expires_at <= ${now}::bigint THEN ${reservationToken} ELSE parent_rate_limits.binding_fingerprint END
+      RETURNING "binding_fingerprint";
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return row?.binding_fingerprint === reservationToken;
+  }
+  const existing = memWindowStore.get(key);
+  if (existing && existing.expiresAt > now) {
+    return false;
+  }
+  memWindowStore.set(key, { count: 1, windowStartedAt: now, expiresAt, blockedUntil: 0 });
+  memInFlightRegTokens.set(key, reservationToken);
+  return true;
+}
+
+export async function validateRegistrationInFlight(
+  normalizedEmail: string,
+  reservationToken: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<boolean> {
+  const now = getSecurityNowMs();
+  const key = `rl:register:inflight:${hashRateLimitIdentifier('register_acct', normalizedEmail)}`;
+  if (hasUsableDb()) {
+    const res = await executor.execute<{ binding_fingerprint: string | null }>(sql`
+      SELECT "binding_fingerprint" FROM parent_rate_limits
+      WHERE "key" = ${key} AND "expires_at" > ${now}::bigint
+      LIMIT 1;
+    `);
+    const row = (res as any).rows ? (res as any).rows[0] : (res as any)[0];
+    return row?.binding_fingerprint === reservationToken;
+  }
+  const existing = memWindowStore.get(key);
+  return Boolean(existing && existing.expiresAt > now && memInFlightRegTokens.get(key) === reservationToken);
+}
+
+export async function releaseRegistrationInFlight(
+  normalizedEmail: string,
+  reservationToken: string,
+  executor: { execute: typeof db.execute } = db,
+): Promise<void> {
+  const key = `rl:register:inflight:${hashRateLimitIdentifier('register_acct', normalizedEmail)}`;
+  if (hasUsableDb()) {
+    await executor.execute(sql`
+      DELETE FROM parent_rate_limits
+      WHERE "key" = ${key} AND "binding_fingerprint" = ${reservationToken};
+    `).catch(() => {});
+    return;
+  }
+  if (memInFlightRegTokens.get(key) === reservationToken) {
+    memInFlightRegTokens.delete(key);
+    memWindowStore.delete(key);
+  }
+}
+
+async function checkOtpVerifyAdmissionInternal(
+  ns: 'forgot' | 'email_verify',
   normalizedEmail: string,
   executor: { execute: typeof db.execute } = db,
 ): Promise<{
@@ -2526,18 +2909,19 @@ export async function checkResetOtpVerifyAdmission(
 }> {
   const now = getSecurityNowMs();
   const serverTime = new Date(now).toISOString();
-  const tags = getScopedHmacKeys('', 'forgot_otp_fail', normalizedEmail);
-  const blockKeys = getScopedHmacKeys('rl:forgot:otp_block:', 'forgot_otp_fail', normalizedEmail);
-  const legacyKeys30m = getScopedHmacKeys('rl:forgot:otp_fail:30m:', 'forgot_otp_fail', normalizedEmail);
-  const legacyKeys24h = getScopedHmacKeys('rl:forgot:otp_fail:24h:', 'forgot_otp_fail', normalizedEmail);
+  const scope = ns === 'forgot' ? 'forgot_otp_fail' : 'email_verify_otp_fail';
+  const tags = getScopedHmacKeys('', scope, normalizedEmail);
+  const blockKeys = getScopedHmacKeys(`rl:${ns}:otp_block:`, scope, normalizedEmail);
+  const legacyKeys30m = ns === 'forgot' ? getScopedHmacKeys('rl:forgot:otp_fail:30m:', scope, normalizedEmail) : [];
+  const legacyKeys24h = ns === 'forgot' ? getScopedHmacKeys('rl:forgot:otp_fail:24h:', scope, normalizedEmail) : [];
 
   const blockedUntil30m = Math.max(
     await readInstallationBlock(blockKeys, now, executor),
-    await readInstallationBlock(legacyKeys30m, now, executor),
-    await readInstallationBlock(legacyKeys24h, now, executor),
+    ...(legacyKeys30m.length ? [await readInstallationBlock(legacyKeys30m, now, executor)] : [0]),
+    ...(legacyKeys24h.length ? [await readInstallationBlock(legacyKeys24h, now, executor)] : [0]),
   );
 
-  const failEvents = await readRollingEventTimestamps('rl:forgot:event:otp_fail', tags, ROLLING_24H_MS, now, 48, executor);
+  const failEvents = await readRollingEventTimestamps(`rl:${ns}:event:otp_fail`, tags, ROLLING_24H_MS, now, 48, executor);
   const dailyEval = evaluateRollingWindows(
     failEvents,
     [{ windowMs: ROLLING_24H_MS, max: 20, code: 'OTP_VERIFY_DAILY_LIMITED', label: 'daily OTP verification limit' }],
@@ -2562,16 +2946,32 @@ export async function checkResetOtpVerifyAdmission(
   return { allowed: true, serverTime };
 }
 
-export async function recordResetOtpFailure(
+export async function checkResetOtpVerifyAdmission(
+  normalizedEmail: string,
+  executor: { execute: typeof db.execute } = db,
+) {
+  return checkOtpVerifyAdmissionInternal('forgot', normalizedEmail, executor);
+}
+
+export async function checkEmailVerifyOtpAdmission(
+  normalizedEmail: string,
+  executor: { execute: typeof db.execute } = db,
+) {
+  return checkOtpVerifyAdmissionInternal('email_verify', normalizedEmail, executor);
+}
+
+async function recordOtpFailureInternal(
+  ns: 'forgot' | 'email_verify',
   normalizedEmail: string,
   executor: { execute: typeof db.execute } = db,
 ): Promise<{ blockedUntil: number; retryAfterSeconds: number; code?: string }> {
   const now = getSecurityNowMs();
-  const tags = getScopedHmacKeys('', 'forgot_otp_fail', normalizedEmail);
+  const scope = ns === 'forgot' ? 'forgot_otp_fail' : 'email_verify_otp_fail';
+  const tags = getScopedHmacKeys('', scope, normalizedEmail);
   const primaryTag = tags[0]!;
-  await insertRollingEvent('rl:forgot:event:otp_fail', primaryTag, ROLLING_24H_MS, now, executor);
+  await insertRollingEvent(`rl:${ns}:event:otp_fail`, primaryTag, ROLLING_24H_MS, now, executor);
 
-  const failEvents = await readRollingEventTimestamps('rl:forgot:event:otp_fail', tags, ROLLING_24H_MS, now, 48, executor);
+  const failEvents = await readRollingEventTimestamps(`rl:${ns}:event:otp_fail`, tags, ROLLING_24H_MS, now, 48, executor);
   const count30m = failEvents.filter((ts) => ts > now - 30 * 60 * 1000).length;
   const dailyEval = evaluateRollingWindows(
     failEvents,
@@ -2581,7 +2981,7 @@ export async function recordResetOtpFailure(
 
   let blockedUntil30m = 0;
   if (count30m >= 9) {
-    const blockKey = `rl:forgot:otp_block:${primaryTag}`;
+    const blockKey = `rl:${ns}:otp_block:${primaryTag}`;
     const nextBlock = now + 30 * 60 * 1000;
     if (hasUsableDb()) {
       const res = await executor.execute<{ blocked_until: string | number }>(sql`
@@ -2613,6 +3013,20 @@ export async function recordResetOtpFailure(
     };
   }
   return { blockedUntil: 0, retryAfterSeconds: 0 };
+}
+
+export async function recordResetOtpFailure(
+  normalizedEmail: string,
+  executor: { execute: typeof db.execute } = db,
+) {
+  return recordOtpFailureInternal('forgot', normalizedEmail, executor);
+}
+
+export async function recordEmailVerifyOtpFailure(
+  normalizedEmail: string,
+  executor: { execute: typeof db.execute } = db,
+) {
+  return recordOtpFailureInternal('email_verify', normalizedEmail, executor);
 }
 
 export async function checkAndConsumeResetGrantQuota(

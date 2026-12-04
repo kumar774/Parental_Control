@@ -523,17 +523,28 @@ class FastifyRestClient(
         }
     }
 
-    suspend fun resendVerification(email: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun resendVerificationDetailed(email: String): Result<ForgotPasswordResultDto> = withContext(Dispatchers.IO) {
         try {
+            val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
             val jsonBody = JSONObject().apply {
                 put("email", email.trim().lowercase())
+                put("installationId", resolvedInstallId)
             }.toString()
 
             val response = executePost("/api/v1/auth/resend-verification", jsonBody, null)
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
-                val msg = json.optString("message", "A fresh verification code has been dispatched to your email address.")
-                Result.success(msg)
+                Result.success(
+                    ForgotPasswordResultDto(
+                        code = json.optString("code", "EMAIL_VERIFICATION_REQUEST_ACCEPTED"),
+                        resendCooldownSeconds = json.optInt("resendCooldownSeconds", 60).coerceAtLeast(1),
+                        serverTime = json.optString("serverTime", "").takeIf { it.isNotBlank() },
+                        message = json.optString(
+                            "message",
+                            "If an eligible account requires email verification, a verification code will be sent."
+                        )
+                    )
+                )
             } else {
                 Result.failure(buildHttpFailure(response, "Resend verification failed (HTTP ${response.statusCode})"))
             }
@@ -542,15 +553,47 @@ class FastifyRestClient(
         }
     }
 
+    suspend fun resendVerification(email: String): Result<String> {
+        return resendVerificationDetailed(email).map { it.message }
+    }
+
     suspend fun register(request: RegisterRequestDto): Result<AuthResponseDto> = withContext(Dispatchers.IO) {
         try {
-            val jsonBody = JSONObject().apply {
-                put("email", request.email.trim())
-                put("password", request.password)
-                put("fullName", request.fullName.trim())
-            }.toString()
+            val resolvedInstallId = InstallationCredentialManager.getInstallationId(appContext)
+            val resolvedPubKey = InstallationCredentialManager.getPublicKeyPem(appContext)
 
-            val response = executePost("/api/v1/auth/register", jsonBody, null)
+            fun buildPayload(challenge: String? = null, challengeSignature: String? = null): String {
+                return JSONObject().apply {
+                    put("email", request.email.trim())
+                    put("password", request.password)
+                    put("fullName", request.fullName.trim())
+                    put("installationId", resolvedInstallId)
+                    if (!resolvedPubKey.isNullOrBlank()) {
+                        put("installationPublicKeyPem", resolvedPubKey)
+                    }
+                    if (!challenge.isNullOrBlank() && !challengeSignature.isNullOrBlank()) {
+                        put("challenge", challenge)
+                        put("challengeSignature", challengeSignature)
+                    }
+                }.toString()
+            }
+
+            var response = executePost("/api/v1/auth/register", buildPayload(), null)
+            if (response.statusCode == 403 && !resolvedPubKey.isNullOrBlank()) {
+                val errJson = runCatching { JSONObject(response.body) }.getOrNull()
+                val errCode = errJson?.optString("code", "")?.uppercase() ?: ""
+                if (errCode == "CHALLENGE_REQUIRED") {
+                    val serverChallenge = errJson?.optString("challenge", "")?.takeIf { it.isNotBlank() }
+                        ?: requestInstallationChallenge(resolvedInstallId, resolvedPubKey, "registration").getOrNull()?.first
+                    val signature = serverChallenge?.let {
+                        InstallationCredentialManager.signChallenge(appContext, "registration", it)
+                    }
+                    if (!serverChallenge.isNullOrBlank() && !signature.isNullOrBlank()) {
+                        response = executePost("/api/v1/auth/register", buildPayload(serverChallenge, signature), null)
+                    }
+                }
+            }
+
             if (response.statusCode in 200..299) {
                 val json = JSONObject(response.body)
                 val userJson = json.getJSONObject("user")
@@ -562,8 +605,8 @@ class FastifyRestClient(
                 )
                 val token = if (json.has("accessToken")) json.optString("accessToken") else null
                 val refToken = if (json.has("refreshToken")) json.optString("refreshToken") else null
-                val requiresVerification = json.optBoolean("requiresEmailVerification", false)
-                val emailSent = json.optBoolean("verificationEmailSent", true)
+                val requiresVerification = json.optBoolean("requiresEmailVerification", true)
+                val emailSent = json.optBoolean("verificationEmailSent", false)
                 val respMessage = json.optString("message", "")
 
                 if (!requiresVerification && !token.isNullOrBlank()) {
@@ -584,12 +627,7 @@ class FastifyRestClient(
                     )
                 )
             } else {
-                val msg = try {
-                    JSONObject(response.body).optString("message", "Registration failed")
-                } catch (_: Exception) {
-                    "Registration failed (HTTP ${response.statusCode})"
-                }
-                Result.failure(Exception(msg))
+                Result.failure(buildHttpFailure(response, "Registration failed (HTTP ${response.statusCode})"))
             }
         } catch (e: Exception) {
             Result.failure(Exception(toUserFriendlyError(e)))

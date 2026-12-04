@@ -322,10 +322,11 @@ export function createParentRateLimiter(options: {
 }
 
 export const parentRegisterRateLimiter = createParentRateLimiter({
-  windowSeconds: 300, // 5 minutes
-  maxRequests: 5,
-  cooldownSeconds: 900, // 15 minutes lockout
+  windowSeconds: 300, // 5 minutes CGNAT-safe emergency network ceiling
+  maxRequests: Number(process.env.REGISTER_NET_EMERGENCY_MAX || 300),
+  cooldownSeconds: 60,
   prefix: 'rl:parent:register',
+  keyMode: 'ip_only',
 });
 
 export const parentLoginRateLimiter = createParentRateLimiter({
@@ -382,18 +383,19 @@ export const parentVerifyResetOtpRateLimiter = createParentRateLimiter({
 
 export const parentVerifyEmailRateLimiter = createParentRateLimiter({
   windowSeconds: 300, // 5 minutes
-  maxRequests: 3,
-  cooldownSeconds: 600, // 10 minutes lockout
+  maxRequests: 15,
+  cooldownSeconds: 300,
   prefix: 'rl:parent:verify-email',
   keyMode: 'acct_preferred',
+  ipEmergencyMax: Number(process.env.VERIFY_EMAIL_NET_EMERGENCY_MAX || 300),
 });
 
 export const parentResendVerificationRateLimiter = createParentRateLimiter({
-  windowSeconds: 300, // 5 minutes
-  maxRequests: 3,
-  cooldownSeconds: 900, // 15 minutes lockout
+  windowSeconds: 300, // 5 minutes CGNAT-safe emergency network ceiling
+  maxRequests: Number(process.env.EMAIL_VERIFY_NET_EMERGENCY_MAX || 300),
+  cooldownSeconds: 60,
   prefix: 'rl:parent:resend-verification',
-  keyMode: 'acct_preferred',
+  keyMode: 'ip_only',
 });
 
 export const parentResetPasswordRateLimiter = createParentRateLimiter({

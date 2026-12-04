@@ -21,9 +21,10 @@ declare module 'fastify' {
 }
 
 /**
- * Validates JWT access token for parent mobile application and enforces active account status.
+ * Validates JWT access token for parent mobile application, enforces active account status,
+ * and checks session-family revocation (sid). Unverified email accounts may continue using
+ * approved features until they verify their email via the canonical users.email_verified state.
  * Rejects suspended parents with HTTP 403.
- * Rejects unverified email accounts with HTTP 403 when email verification is configured.
  */
 export async function requireParentAuth(request: FastifyRequest, reply: FastifyReply) {
   const authHeader = request.headers.authorization;

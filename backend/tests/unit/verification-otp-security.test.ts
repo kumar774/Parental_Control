@@ -36,13 +36,11 @@ describe('Verification OTP key separation and legacy retirement', () => {
     assert.equal(isVerificationOtpMatch(code, 'email_verification', 'other@example.test', hash), false);
   });
 
-  it('accepts legacy SHA-256 only for email_verification before cutoff and rejects it for password_reset', () => {
+  it('rejects legacy plain SHA-256 for both email_verification and password_reset', () => {
     const legacyHash = crypto.createHash('sha256').update(code).digest('hex');
-    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), true);
+    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), false);
     assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff - 1), false);
     assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash), false);
-    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date(cutoff), cutoff - 1), false);
-    assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyHash, new Date('2026-01-01T00:00:00Z'), cutoff + 1), false);
   });
 
   it('verifies OTP generated under VERIFICATION_OTP_PREVIOUS_KEY during key rotation', () => {
@@ -88,7 +86,7 @@ describe('Verification OTP key separation and legacy retirement', () => {
     }
   });
 
-  it('accepts pre-migration HMAC hashes for email_verification during rollout and rejects them for password_reset', () => {
+  it('rejects pre-migration application-secret HMAC hashes for both email_verification and password_reset', () => {
     const legacySecret = 'transitional_legacy_encryption_master_key_for_testing_purposes_12345';
     const originalKey = process.env.ENCRYPTION_MASTER_KEY;
     try {
@@ -100,7 +98,7 @@ describe('Verification OTP key separation and legacy retirement', () => {
         .update(`password_reset:${email}:${code}`)
         .digest('hex');
 
-      assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac), true);
+      assert.equal(isVerificationOtpMatch(code, 'email_verification', email, legacyEmailHmac), false);
       assert.equal(isVerificationOtpMatch('123456', 'email_verification', email, legacyEmailHmac), false);
       assert.equal(isVerificationOtpMatch(code, 'password_reset', email, legacyResetHmac), false);
     } finally {

@@ -17,9 +17,9 @@ This document formalizes the proposed retention durations, separates active cred
 ### Table 1: `parent_rate_limits`
 
 - **Proposed Retention:** Immediate upon window expiration (`expires_at <= now`).
-- **Default TTL:** 900 seconds (15 minutes).
+- **Default TTL:** 900 seconds (15 minutes), with longer bounded TTLs for security-state rows (`24 hours` for rolling auth/OTP/registration admission events, `7 days` for `rl:register:event:inst_created` installation created-account quota and unknown-email terminal restrictions, and `365 days` rolling inactivity for `installation_binding`).
 - **Security Rationale:**
-  - Rate limit counters represent short-term sliding throttle windows.
+  - Rate limit counters and rolling event buckets represent short-term or bounded security throttle windows; `pruneExpiredRateLimits()` deletes strictly by `expires_at <= now` so 7-day registration creation quotas naturally survive 24-hour cleanups until their 7-day `expires_at` elapses.
   - Once a throttle window has elapsed, the record has no continuing operational or cryptographic significance.
   - Immediate pruning prevents unbounded table growth without impacting security posture.
 - **Production Status:** Continuously enabled.
