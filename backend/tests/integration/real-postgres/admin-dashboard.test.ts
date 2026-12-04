@@ -1072,30 +1072,52 @@ describe('Hybrid Admin Dashboard API — Real PostgreSQL Integration Suite', () 
     // Reset rate limits before rate limit test so preceding policy tests do not pollute sliding window
     await resetParentRateLimitsForTest();
 
-    // 15f. Registration rate limiting: allows 5 registrations, 6th returns HTTP 429
-    for (let i = 0; i < 5; i++) {
-      const regRes = await readyApp!.inject({
+    // 15f. Registration rate limiting: allows 3 verified-installation registrations in 24h, 4th returns HTTP 429
+    const regRateLimitKeyPair = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const regRateLimitInstallId = `inst-admin-rl-${Date.now()}`;
+    const postVerifiedRegistration = async (email: string) => {
+      const challengeRes = await readyApp!.inject({
+        method: 'POST',
+        url: '/api/v1/auth/challenge',
+        payload: {
+          operation: 'registration',
+          installationId: regRateLimitInstallId,
+          publicKeyPem: regRateLimitKeyPair.publicKey,
+        },
+      });
+      assert.equal(challengeRes.statusCode, 200);
+      const { challenge } = challengeRes.json() as { challenge: string };
+      const signer = crypto.createSign('SHA256');
+      signer.update(`registration|${regRateLimitInstallId}|${challenge}`);
+      signer.end();
+      const challengeSignature = signer.sign(regRateLimitKeyPair.privateKey, 'base64');
+      return readyApp!.inject({
         method: 'POST',
         url: '/api/v1/auth/register',
         payload: {
-          email: `ratelimit-${i}-${Date.now()}@example.test`,
+          email,
           password: 'ValidEnterprisePass2026!',
+          installationId: regRateLimitInstallId,
+          installationPublicKeyPem: regRateLimitKeyPair.publicKey,
+          challenge,
+          challengeSignature,
         },
       });
+    };
+
+    for (let i = 0; i < 3; i++) {
+      const regRes = await postVerifiedRegistration(`ratelimit-${i}-${Date.now()}@example.test`);
       assert.equal(regRes.statusCode, 201);
     }
 
-    const regExceeded = await readyApp!.inject({
-      method: 'POST',
-      url: '/api/v1/auth/register',
-      payload: {
-        email: `ratelimit-exceeded-${Date.now()}@example.test`,
-        password: 'ValidEnterprisePass2026!',
-      },
-    });
+    const regExceeded = await postVerifiedRegistration(`ratelimit-exceeded-${Date.now()}@example.test`);
     assert.equal(regExceeded.statusCode, 429);
     assert.ok(regExceeded.headers['retry-after']);
-    assert.ok(/too many requests|rate limit exceeded/i.test(regExceeded.json().message));
+    assert.ok(/too many|rate limit|try again/i.test(regExceeded.json().message));
 
     await resetParentRateLimitsForTest();
 
