@@ -186,3 +186,12 @@ class ChildMonitoringService : Service() {
         private const val NOTIFICATION_ID = 4001
     }
 }
+
+/** Passive accessibility service binding so Android Settings lists Child Guard for Usage Limits. */
+class ChildAccessibilityService : android.accessibilityservice.AccessibilityService() {
+    override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
+    override fun onInterrupt() = Unit
+}
+
+/** Passive notification listener binding so Android Settings lists Child Guard for Sync Notifications. */
+class ChildNotificationListenerService : android.service.notification.NotificationListenerService()

@@ -392,6 +392,129 @@ class DeviceStorageTest {
         assertTrue(restored.setupStarted)
     }
 
+    @Test
+    fun testPermissionsPendingStageAndAutoStartConfirmation() {
+        deviceStorage.setupStage = SetupStage.PERMISSIONS_PENDING
+        assertFalse(deviceStorage.isAutoStartConfirmed)
+        deviceStorage.isAutoStartConfirmed = true
+
+        val restored = DeviceStorage.createForTesting(mockSharedPreferences)
+        assertEquals(SetupStage.PERMISSIONS_PENDING, restored.setupStage)
+        assertTrue(restored.isAutoStartConfirmed)
+    }
+
+    @Test
+    fun testPermissionAuditGatingByOsOemAndAllVisibleGranted() {
+        val preQPixel = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 28,
+            manufacturer = "Google",
+            grantedItems = emptySet()
+        )
+        assertFalse(com.parentalcontrol.child.ui.pairing.ChildPermissionId.ACTIVITY_RECOGNITION in preQPixel.visibleItems)
+        assertFalse(com.parentalcontrol.child.ui.pairing.ChildPermissionId.AUTO_START in preQPixel.visibleItems)
+        assertFalse(preQPixel.allVisibleGranted)
+
+        val vivoAndroid15 = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet() -
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.DEVICE_ADMIN
+        )
+        assertTrue(com.parentalcontrol.child.ui.pairing.ChildPermissionId.ACTIVITY_RECOGNITION in vivoAndroid15.visibleItems)
+        assertTrue(com.parentalcontrol.child.ui.pairing.ChildPermissionId.AUTO_START in vivoAndroid15.visibleItems)
+        assertFalse(vivoAndroid15.allVisibleGranted)
+
+        val vivoAllGranted = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet()
+        )
+        assertTrue(vivoAllGranted.allVisibleGranted)
+        assertTrue(com.parentalcontrol.child.ui.pairing.buildAutoPromptQueue(vivoAllGranted).isEmpty())
+
+        val partialRuntime = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = setOf(
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.CAMERA,
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.LOCATION
+            )
+        )
+        assertEquals(
+            listOf(
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.MICROPHONE,
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.ACTIVITY_RECOGNITION
+            ),
+            com.parentalcontrol.child.ui.pairing.buildAutoPromptQueue(partialRuntime)
+        )
+    }
+
+    @Test
+    fun testSkippedAndDeniedOncePermissionsPersistenceAndAudit() {
+        deviceStorage.deniedOncePermissions = setOf("CAMERA", "MICROPHONE")
+        deviceStorage.skippedPermissions = setOf("CAMERA")
+        val restored = DeviceStorage.createForTesting(mockSharedPreferences)
+        assertEquals(setOf("CAMERA", "MICROPHONE"), restored.deniedOncePermissions)
+        assertEquals(setOf("CAMERA"), restored.skippedPermissions)
+
+        val allGrantedExceptSkippedCamera = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet() -
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.CAMERA,
+            skippedNames = restored.skippedPermissions
+        )
+        assertTrue(allGrantedExceptSkippedCamera.allVisibleGranted)
+        assertFalse(
+            com.parentalcontrol.child.ui.pairing.ChildPermissionId.CAMERA in
+                com.parentalcontrol.child.ui.pairing.buildAutoPromptQueue(allGrantedExceptSkippedCamera)
+        )
+    }
+
+    @Test
+    fun testPostChecklistStagesAndUsageSafetyStatus() {
+        deviceStorage.setupStage = SetupStage.USAGE_SAFETY_PENDING
+        deviceStorage.hasOpenedUsageSafety = true
+        deviceStorage.isAppIconHidden = true
+        deviceStorage.hasViewedKeepRunningGuide = true
+        deviceStorage.parentEmail = "parent@example.com"
+
+        val restored = DeviceStorage.createForTesting(mockSharedPreferences)
+        assertEquals(SetupStage.USAGE_SAFETY_PENDING, restored.setupStage)
+        assertTrue(restored.hasOpenedUsageSafety)
+        assertTrue(restored.isAppIconHidden)
+        assertTrue(restored.hasViewedKeepRunningGuide)
+        assertEquals("parent@example.com", restored.parentEmail)
+
+        restored.setupStage = SetupStage.HIDE_ICON_PENDING
+        assertEquals(SetupStage.HIDE_ICON_PENDING, DeviceStorage.createForTesting(mockSharedPreferences).setupStage)
+        restored.setupStage = SetupStage.BASIC_COMPLETE_PENDING
+        assertEquals(SetupStage.BASIC_COMPLETE_PENDING, DeviceStorage.createForTesting(mockSharedPreferences).setupStage)
+
+        assertEquals("Not enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(0, 5))
+        assertEquals("Partially enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(2, 5))
+        assertEquals("All enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(5, 5))
+
+        val noneBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(35, "vivo", emptySet())
+        assertEquals("Not enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(noneBasic))
+
+        val skippedBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet() -
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.CAMERA,
+            skippedNames = setOf("CAMERA")
+        )
+        assertEquals("Partially enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(skippedBasic))
+
+        val allBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet()
+        )
+        assertEquals("All enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(allBasic))
+    }
+
     // In-memory SharedPreferences test implementation
     private class MockSharedPreferences : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()

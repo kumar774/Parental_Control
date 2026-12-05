@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">Child Guard</string>
     <string name="device_admin_description">Device Administrator permissions required for Anti-Tamper and Parental Protection.</string>
+    <string name="accessibility_service_description">Used by Child Guard to enforce screen time and app usage limits configured by the guardian.</string>
 </resources>

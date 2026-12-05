@@ -325,9 +325,19 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return ackChildWithDeviceAuth(device.id, device.parentId, body.data.sessionId);
   });
 
-  app.get('/setup', {preHandler:[requireChildDeviceAuth]}, async request => ({
-    status:'associated',deviceId:request.childDevice!.id,parentId:request.childDevice!.parentId,
-  }));
+  app.get('/setup', {preHandler:[requireChildDeviceAuth]}, async request => {
+    const [parent] = await db
+      .select({ email: parentUsers.email })
+      .from(parentUsers)
+      .where(eq(parentUsers.id, request.childDevice!.parentId))
+      .limit(1);
+    return {
+      status: 'associated',
+      deviceId: request.childDevice!.id,
+      parentId: request.childDevice!.parentId,
+      parentEmail: parent?.email ?? null,
+    };
+  });
 
   app.post('/consent', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
     const parsed = z.object({ policyVersion: z.literal('v1.0') }).safeParse(request.body);
