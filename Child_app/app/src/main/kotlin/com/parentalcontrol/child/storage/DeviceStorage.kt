@@ -203,6 +203,10 @@ class DeviceStorage internal constructor(
         refreshToken: String? = null,
         sessionId: String? = null
     ) {
+        val prevDeviceId = prefs.getString(KEY_DEVICE_ID, null)
+        val prevParentId = prefs.getString(KEY_PARENT_ID, null)
+        val associationChanged = (prevDeviceId != null && prevDeviceId != deviceId) ||
+            (prevParentId != null && prevParentId != parentId)
         val editor = prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
@@ -210,6 +214,23 @@ class DeviceStorage internal constructor(
             .putString(KEY_CHILD_NAME, childName)
             .putString(KEY_STATUS, PairingStatus.PAIRED.name)
             .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
+
+        if (associationChanged) {
+            editor.remove(KEY_PARENT_EMAIL)
+                .remove(KEY_COMPLETED_BASIC_SETUP)
+                .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
+                .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
+                .remove(KEY_OPENED_USAGE_SAFETY)
+                .remove(KEY_AUTO_PROMPTS_DONE)
+                .remove(KEY_SKIPPED_PERMISSIONS)
+                .remove(KEY_SKIP_HISTORY_INITIALIZED)
+                .remove(KEY_DENIED_ONCE_PERMISSIONS)
+                .remove(KEY_AUTO_START_CONFIRMED)
+                .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
+                .remove(KEY_PENDING_PERMISSION_SYNC)
+                .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
+                .remove(KEY_LAST_SYNCED_PERMISSION_REVISION)
+        }
 
         if (!refreshToken.isNullOrBlank()) {
             editor.putString(KEY_REFRESH_TOKEN, refreshToken)
@@ -299,11 +320,13 @@ class DeviceStorage internal constructor(
             .remove(KEY_OPENED_USAGE_SAFETY)
             .remove(KEY_AUTO_PROMPTS_DONE)
             .remove(KEY_SKIPPED_PERMISSIONS)
+            .remove(KEY_SKIP_HISTORY_INITIALIZED)
             .remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_AUTO_START_CONFIRMED)
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
+            .remove(KEY_LAST_SYNCED_PERMISSION_REVISION)
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
             .putString(KEY_PARENT_ID, parentId)
@@ -329,7 +352,7 @@ class DeviceStorage internal constructor(
     fun clearPairingSession() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
-            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
+            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_SKIP_HISTORY_INITIALIZED).remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_PARENT_EMAIL)
             .remove(KEY_COMPLETED_BASIC_SETUP)
             .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
@@ -339,6 +362,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
+            .remove(KEY_LAST_SYNCED_PERMISSION_REVISION)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -361,7 +385,7 @@ class DeviceStorage internal constructor(
     fun markPairingRequiresRepair() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
-            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
+            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_SKIP_HISTORY_INITIALIZED).remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_PARENT_EMAIL)
             .remove(KEY_COMPLETED_BASIC_SETUP)
             .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
@@ -371,6 +395,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
+            .remove(KEY_LAST_SYNCED_PERMISSION_REVISION)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -519,6 +544,31 @@ class DeviceStorage internal constructor(
             check(prefs.edit().putString(KEY_LAST_SYNCED_PERMISSION_HASH, value).commit())
         }
 
+    var lastSyncedPermissionRevision: Int
+        get() = prefs.getInt(KEY_LAST_SYNCED_PERMISSION_REVISION, 0).coerceAtLeast(0)
+        set(value) {
+            check(prefs.edit().putInt(KEY_LAST_SYNCED_PERMISSION_REVISION, value.coerceAtLeast(0)).commit())
+        }
+
+    var skipHistoryInitialized: Boolean
+        get() {
+            if (prefs.contains(KEY_SKIP_HISTORY_INITIALIZED)) {
+                return prefs.getBoolean(KEY_SKIP_HISTORY_INITIALIZED, false)
+            }
+            // Pre-upgrade compatibility: existing installations with stored skips or synced hash already initialized local state.
+            return (prefs.getStringSet(KEY_SKIPPED_PERMISSIONS, null)?.isNotEmpty() == true) ||
+                !prefs.getString(KEY_LAST_SYNCED_PERMISSION_HASH, null).isNullOrBlank()
+        }
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_SKIP_HISTORY_INITIALIZED, value).commit())
+        }
+
+    fun currentAssociationKey(): String? {
+        val s = getSession()
+        if (s.status != PairingStatus.PAIRED || s.deviceId.isNullOrBlank() || s.parentId.isNullOrBlank()) return null
+        return "${s.deviceId}:${s.parentId}"
+    }
+
     companion object {
         const val POLICY_VERSION = "v1.0"
         private const val TAG = "DeviceStorage"
@@ -549,6 +599,8 @@ class DeviceStorage internal constructor(
         const val KEY_PENDING_SETUP_COMPLETE_SYNC = "pending_setup_complete_sync"
         const val KEY_PENDING_PERMISSION_SYNC = "pending_permission_sync"
         const val KEY_LAST_SYNCED_PERMISSION_HASH = "last_synced_permission_hash"
+        const val KEY_LAST_SYNCED_PERMISSION_REVISION = "last_synced_permission_revision"
+        const val KEY_SKIP_HISTORY_INITIALIZED = "skip_history_initialized"
 
         @Volatile
         private var instance: DeviceStorage? = null

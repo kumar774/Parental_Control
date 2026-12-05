@@ -481,7 +481,9 @@ class ChildRestClient(
 
     suspend fun verifyAssociation(storage: DeviceStorage): AssociationCheckOutcome = withContext(Dispatchers.IO) {
         val session = storage.getSession()
-        if (session.deviceToken.isNullOrBlank() || session.deviceId.isNullOrBlank() || session.parentId.isNullOrBlank()) {
+        val startDeviceId = session.deviceId
+        val startParentId = session.parentId
+        if (session.deviceToken.isNullOrBlank() || startDeviceId.isNullOrBlank() || startParentId.isNullOrBlank()) {
             return@withContext AssociationCheckOutcome.CredentialsInvalid(401, "Missing device credentials.")
         }
         try {
@@ -491,23 +493,45 @@ class ChildRestClient(
                 response.code == 200 -> {
                     val json = JSONObject(response.body)
                     if (json.optString("status") == "associated" &&
-                        json.optString("deviceId") == session.deviceId &&
-                        json.optString("parentId") == session.parentId
+                        json.optString("deviceId") == startDeviceId &&
+                        json.optString("parentId") == startParentId
                     ) {
+                        val currentSession = storage.getSession()
+                        if (currentSession.deviceId != startDeviceId ||
+                            currentSession.parentId != startParentId ||
+                            currentSession.status != com.parentalcontrol.child.storage.PairingStatus.PAIRED
+                        ) {
+                            return@withContext AssociationCheckOutcome.TransientError(
+                                null,
+                                "Association changed while verifying setup."
+                            )
+                        }
                         json.optionalText("parentEmail")?.takeIf { it.isNotBlank() }?.let { email ->
                             storage.parentEmail = email
                         }
                         val serverCompleted = json.optBoolean("basicSetupCompleted", false)
-                        val serverSkips = buildSet {
-                            val arr = json.optJSONArray("skippedPermissions")
-                            if (arr != null) {
-                                for (i in 0 until arr.length()) {
-                                    arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                        val hasSkippedField = json.has("skippedPermissions") && !json.isNull("skippedPermissions")
+                        if (hasSkippedField && !storage.skipHistoryInitialized && !storage.pendingPermissionSync) {
+                            val serverSkips = buildSet {
+                                val arr = json.optJSONArray("skippedPermissions")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                                    }
                                 }
                             }
-                        }
-                        if (storage.skippedPermissions.isEmpty() && serverSkips.isNotEmpty()) {
                             storage.skippedPermissions = serverSkips
+                            storage.skipHistoryInitialized = true
+                        }
+                        if (json.has("permissionSnapshotRevision") &&
+                            !json.isNull("permissionSnapshotRevision") &&
+                            !storage.pendingPermissionSync &&
+                            storage.lastSyncedPermissionRevision == 0
+                        ) {
+                            val rev = json.optInt("permissionSnapshotRevision", 0)
+                            if (rev > 0) {
+                                storage.lastSyncedPermissionRevision = rev
+                            }
                         }
                         if (serverCompleted) {
                             storage.basicSetupCompletedServerConfirmed = true
@@ -580,14 +604,15 @@ class ChildRestClient(
 
     suspend fun completeBasicSetup(storage: DeviceStorage): Boolean = withContext(Dispatchers.IO) {
         if (!storage.isPairingFinalized()) return@withContext false
+        val startAssoc = storage.currentAssociationKey() ?: return@withContext false
         try {
-            val body = JSONObject().apply {
-                put("skippedPermissions", org.json.JSONArray(storage.skippedPermissions.toList()))
-            }.toString()
-            val response = authenticated(storage, "/api/v1/child/setup/complete", body)
+            val response = authenticated(storage, "/api/v1/child/setup/complete", "{}")
+            if (storage.currentAssociationKey() != startAssoc || !storage.isPairingFinalized()) {
+                return@withContext false
+            }
             if (response.code == 200) {
-                val json = JSONObject(response.body)
-                if (json.optBoolean("basicSetupCompleted", false)) {
+                val json = runCatching { JSONObject(response.body) }.getOrNull()
+                if (json?.optBoolean("basicSetupCompleted", false) == true) {
                     storage.basicSetupCompletedServerConfirmed = true
                     storage.pendingSetupCompleteSync = false
                     storage.hasCompletedBasicSetup = true
@@ -597,8 +622,74 @@ class ChildRestClient(
             storage.pendingSetupCompleteSync = true
             false
         } catch (_: Exception) {
-            storage.pendingSetupCompleteSync = true
+            if (storage.currentAssociationKey() == startAssoc) {
+                storage.pendingSetupCompleteSync = true
+            }
             false
+        }
+    }
+
+    sealed class PermissionSyncOutcome {
+        data class Accepted(val revision: Int) : PermissionSyncOutcome()
+        data class StaleConflict(val serverRevision: Int?) : PermissionSyncOutcome()
+        data object RetryableError : PermissionSyncOutcome()
+        data object TerminalAuthError : PermissionSyncOutcome()
+    }
+
+    internal fun parsePermissionSyncResponse(
+        httpCode: Int,
+        body: String,
+        errorCode: String? = null
+    ): PermissionSyncOutcome {
+        if (httpCode == 200) {
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: return PermissionSyncOutcome.RetryableError
+            return when (json.optString("status")) {
+                "ok" -> {
+                    val rev = if (json.has("revision") && !json.isNull("revision")) {
+                        json.optInt("revision", -1)
+                    } else {
+                        -1
+                    }
+                    PermissionSyncOutcome.Accepted(rev)
+                }
+                "stale_ignored" -> {
+                    val serverRev = if (json.has("revision") && !json.isNull("revision")) {
+                        json.optInt("revision", -1).takeIf { it >= 0 }
+                    } else {
+                        null
+                    }
+                    PermissionSyncOutcome.StaleConflict(serverRev)
+                }
+                else -> PermissionSyncOutcome.RetryableError
+            }
+        }
+        val parsedCode = errorCode ?: runCatching { JSONObject(body).optString("code") }.getOrNull()
+        if (httpCode in setOf(401, 403) && parsedCode in setOf(
+                "ASSOCIATION_REVOKED",
+                "PARENT_INACTIVE",
+                "CHILD_TOKEN_REVOKED",
+                "CHILD_TOKEN_EXPIRED",
+                "INVALID_CHILD_TOKEN",
+                "INVALID_DEVICE",
+                "REFRESH_TOKEN_REVOKED",
+                "REFRESH_TOKEN_INVALID"
+            )
+        ) {
+            return PermissionSyncOutcome.TerminalAuthError
+        }
+        return PermissionSyncOutcome.RetryableError
+    }
+
+    suspend fun submitPermissionSnapshot(
+        storage: DeviceStorage,
+        payloadJson: String
+    ): PermissionSyncOutcome = withContext(Dispatchers.IO) {
+        if (!storage.isPairingFinalized()) return@withContext PermissionSyncOutcome.TerminalAuthError
+        try {
+            val response = authenticated(storage, "/api/v1/child/permissions", payloadJson)
+            parsePermissionSyncResponse(response.code, response.body, response.errorCode)
+        } catch (_: Exception) {
+            PermissionSyncOutcome.RetryableError
         }
     }
 
@@ -608,21 +699,38 @@ class ChildRestClient(
         snapshotHash: String
     ): Boolean = withContext(Dispatchers.IO) {
         if (!storage.isPairingFinalized()) return@withContext false
+        val startAssoc = storage.currentAssociationKey() ?: return@withContext false
         if (!storage.pendingPermissionSync && storage.lastSyncedPermissionHash == snapshotHash) {
             return@withContext true
         }
-        try {
-            val response = authenticated(storage, "/api/v1/child/permissions", payloadJson)
-            if (response.code == 200) {
+        when (val outcome = submitPermissionSnapshot(storage, payloadJson)) {
+            is PermissionSyncOutcome.Accepted -> {
+                if (storage.currentAssociationKey() != startAssoc || !storage.isPairingFinalized()) {
+                    return@withContext false
+                }
+                if (outcome.revision >= 0) {
+                    storage.lastSyncedPermissionRevision = outcome.revision
+                }
                 storage.lastSyncedPermissionHash = snapshotHash
                 storage.pendingPermissionSync = false
-                return@withContext true
+                true
             }
-            storage.pendingPermissionSync = true
-            false
-        } catch (_: Exception) {
-            storage.pendingPermissionSync = true
-            false
+            is PermissionSyncOutcome.StaleConflict -> {
+                if (storage.currentAssociationKey() == startAssoc) {
+                    if (outcome.serverRevision != null && outcome.serverRevision > storage.lastSyncedPermissionRevision) {
+                        storage.lastSyncedPermissionRevision = outcome.serverRevision
+                    }
+                    storage.pendingPermissionSync = true
+                }
+                false
+            }
+            PermissionSyncOutcome.RetryableError -> {
+                if (storage.currentAssociationKey() == startAssoc) {
+                    storage.pendingPermissionSync = true
+                }
+                false
+            }
+            PermissionSyncOutcome.TerminalAuthError -> false
         }
     }
 

@@ -418,6 +418,86 @@ class ChildRestClientTest {
         } catch (_: java.io.IOException) {}
     }
 
+    @Test
+    fun verifyAssociation_skipHistoryReconciliationRespectsInitializedEmptyAndPendingSync() = runBlocking {
+        val (storage, _) = newPairedStorage()
+        storage.clearPendingPairAck()
+        val client = ChildRestClient("https://test.invalid")
+
+        // 1. Uninitialized local + nonempty server -> initializes from server
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(
+                200,
+                """{"status":"associated","deviceId":"11111111-1111-4111-8111-111111111111","parentId":"22222222-2222-4222-8222-222222222222","basicSetupCompleted":true,"skippedPermissions":["CAMERA"],"permissionSnapshotRevision":3}"""
+            )
+        }
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.Associated)
+        assertTrue(storage.skipHistoryInitialized)
+        assertEquals(setOf("CAMERA"), storage.skippedPermissions)
+        assertEquals(3, storage.lastSyncedPermissionRevision)
+
+        // 2. Camera subsequently granted locally -> local skip history becomes empty (awaiting sync)
+        storage.skippedPermissions = emptySet()
+        storage.pendingPermissionSync = true
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.Associated)
+        assertTrue(storage.skippedPermissions.isEmpty()) // MUST NOT restore CAMERA
+
+        // 3. Initialized empty local (even with pendingPermissionSync=false) + stale server -> never restores CAMERA
+        storage.pendingPermissionSync = false
+        assertTrue(client.verifyAssociation(storage) is AssociationCheckOutcome.Associated)
+        assertTrue(storage.skippedPermissions.isEmpty())
+    }
+
+    @Test
+    fun syncPermissionSnapshot_handlesStaleMalformedAndMidFlightAssociationChange() = runBlocking {
+        val (storage, _) = newPairedStorage()
+        storage.clearPendingPairAck()
+        storage.pendingPermissionSync = true
+        val client = ChildRestClient("https://test.invalid")
+
+        // 1. stale_ignored must keep pendingPermissionSync=true and not save hash
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(200, """{"status":"stale_ignored","changed":false,"revision":4}""")
+        }
+        assertFalse(client.syncPermissionSnapshot(storage, "{}", "hash-1"))
+        assertTrue(storage.pendingPermissionSync)
+        assertEquals(4, storage.lastSyncedPermissionRevision)
+        assertNull(storage.lastSyncedPermissionHash)
+
+        // 2. Malformed JSON on HTTP 200 must keep pendingPermissionSync=true
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(200, "{broken")
+        }
+        assertFalse(client.syncPermissionSnapshot(storage, "{}", "hash-1"))
+        assertTrue(storage.pendingPermissionSync)
+
+        // 3. Association replacement during in-flight request must not apply old ACK to new association
+        client.requestOverride = { _, _, _, _, _ ->
+            storage.savePairingSession(
+                deviceId = "44444444-4444-4444-8444-444444444444",
+                deviceToken = "access-2",
+                parentId = "55555555-5555-4555-8555-555555555555",
+                childName = "Kid 2",
+                refreshToken = "refresh-2"
+            )
+            storage.pendingPermissionSync = true
+            ChildRestClient.HttpResponse(200, """{"status":"ok","changed":true,"revision":9}""")
+        }
+        assertFalse(client.syncPermissionSnapshot(storage, "{}", "hash-1"))
+        assertTrue(storage.pendingPermissionSync)
+        assertEquals(0, storage.lastSyncedPermissionRevision)
+        assertNull(storage.lastSyncedPermissionHash)
+
+        // 4. Valid HTTP 200 ok updates revision and clears pendingPermissionSync
+        client.requestOverride = { _, _, _, _, _ ->
+            ChildRestClient.HttpResponse(200, """{"status":"ok","changed":true,"revision":2}""")
+        }
+        assertTrue(client.syncPermissionSnapshot(storage, "{}", "hash-2"))
+        assertFalse(storage.pendingPermissionSync)
+        assertEquals(2, storage.lastSyncedPermissionRevision)
+        assertEquals("hash-2", storage.lastSyncedPermissionHash)
+    }
+
     private class InMemoryPrefs : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

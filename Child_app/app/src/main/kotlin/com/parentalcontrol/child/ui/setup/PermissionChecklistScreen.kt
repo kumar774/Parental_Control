@@ -229,7 +229,7 @@ fun PermissionChecklistScreen(
         while (watchSpecialPermission == target && System.currentTimeMillis() < deadline) {
             delay(400L)
             val updated = auditChildPermissions(context, storage)
-            if (target in updated.grantedItems) {
+            if (updated.isItemSatisfied(target)) {
                 watchSpecialPermission = null
                 lastRequestedSpecial = null
                 audit = updated
@@ -256,7 +256,7 @@ fun PermissionChecklistScreen(
         val pending = lastRequestedSpecial
         if (pending != null) {
             lastRequestedSpecial = null
-            if (pending !in updated.grantedItems && !isFromDashboard) {
+            if (!updated.isItemSatisfied(pending) && !isFromDashboard) {
                 if ((pending == ChildPermissionId.ACCESSIBILITY || pending == ChildPermissionId.NOTIFICATIONS_ACCESS) &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 ) {
@@ -326,7 +326,7 @@ fun PermissionChecklistScreen(
         }
 
         if (autoIndex !in autoQueue.indices) {
-            if (manualPerm != null && manualPerm !in updated.grantedItems) {
+            if (manualPerm != null && !updated.isItemSatisfied(manualPerm)) {
                 storage.deniedOncePermissions = storage.deniedOncePermissions + manualPerm.name
                 goEnableDialogPerm = manualPerm
             }
@@ -395,8 +395,11 @@ fun PermissionChecklistScreen(
                 )
             }
             ChildPermissionId.AUTO_START -> {
-                awaitingAutoStartConfirmation = true
-                openOemAutoStartSettings(context)
+                if (openOemAutoStartSettings(context)) {
+                    awaitingAutoStartConfirmation = true
+                } else if (!isFromDashboard) {
+                    notEnabledPermission = ChildPermissionId.AUTO_START
+                }
             }
             ChildPermissionId.DEVICE_ADMIN -> {
                 val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
@@ -484,6 +487,7 @@ fun PermissionChecklistScreen(
                         onClick = {
                             showAutoStartConfirmDialog = false
                             storage.isAutoStartConfirmed = true
+                            storage.pendingPermissionSync = true
                             audit = auditChildPermissions(context, storage)
                             coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
                         },
@@ -629,6 +633,8 @@ fun PermissionChecklistScreen(
             onNotNow = {
                 notEnabledPermission = null
                 storage.skippedPermissions = storage.skippedPermissions + perm.name
+                storage.skipHistoryInitialized = true
+                storage.pendingPermissionSync = true
                 audit = auditChildPermissions(context, storage)
                 coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
             }
@@ -928,7 +934,7 @@ fun PermissionChecklistScreen(
             PERMISSION_GROUPS.forEach { group ->
                 val visibleGroupItems = group.items.filter {
                     it in audit.visibleItems &&
-                        it !in audit.grantedItems &&
+                        !audit.isItemSatisfied(it) &&
                         (isFromDashboard || it !in audit.skippedItems)
                 }
                 if (visibleGroupItems.isNotEmpty()) {
@@ -968,7 +974,7 @@ fun PermissionChecklistScreen(
                             HorizontalDivider(color = Color(0xFFF1F5F9))
 
                             visibleGroupItems.forEach { item ->
-                                val isGranted = item in audit.grantedItems
+                                val isGranted = audit.isItemSatisfied(item)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()

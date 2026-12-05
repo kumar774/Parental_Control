@@ -75,8 +75,15 @@ data class PermissionAuditResult(
     val skippedItems: Set<ChildPermissionId> = emptySet(),
     val autoStartStatus: AutoStartStatus = AutoStartStatus.NOT_APPLICABLE
 ) {
+    val isAutoStartHandled: Boolean
+        get() = autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED ||
+            autoStartStatus == AutoStartStatus.VERIFIED_ENABLED
+
+    fun isItemSatisfied(id: ChildPermissionId): Boolean =
+        id in grantedItems || (id == ChildPermissionId.AUTO_START && isAutoStartHandled)
+
     val allRequiredHandled: Boolean
-        get() = visibleItems.all { it in grantedItems || it in skippedItems }
+        get() = visibleItems.all { isItemSatisfied(it) || it in skippedItems }
 
     // Preserved alias for existing callers and tests.
     val allVisibleGranted: Boolean
@@ -85,8 +92,11 @@ data class PermissionAuditResult(
 
 enum class AutoStartStatus {
     NOT_APPLICABLE,
+    UNKNOWN,
     AVAILABLE_UNVERIFIABLE,
-    MANUALLY_CONFIRMED
+    MANUALLY_CONFIRMED,
+    VERIFIED_ENABLED,
+    VERIFIED_DISABLED
 }
 
 enum class PermissionApplicability {
@@ -106,7 +116,8 @@ enum class PermissionVerificationType {
     ANDROID_SYSTEM,
     OEM_SETTINGS,
     MANUAL_CONFIRMATION,
-    NOT_APPLICABLE
+    NOT_APPLICABLE,
+    UNKNOWN
 }
 
 data class PermissionReportEntry(
@@ -161,11 +172,11 @@ internal val PERMISSION_GROUPS = listOf(
 )
 
 internal fun computeBasicPermissionsStatus(audit: PermissionAuditResult): String {
-    val grantedCount = audit.grantedItems.size
+    val satisfiedCount = audit.visibleItems.count { audit.isItemSatisfied(it) }
     val totalCount = audit.visibleItems.size
     return when {
-        grantedCount <= 0 -> "Not enabled"
-        grantedCount >= totalCount -> "All enabled"
+        satisfiedCount <= 0 -> "Not enabled"
+        satisfiedCount >= totalCount -> "All enabled"
         else -> "Partially enabled"
     }
 }

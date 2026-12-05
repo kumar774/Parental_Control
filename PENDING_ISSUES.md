@@ -1,7 +1,7 @@
 # Pending issues
 
-- Real PostgreSQL `test:real-pg` (including Test 21 in `real-pairing-and-consent.test.ts`) and GitHub Actions CI run for the final `feat/child-onboarding-permissions-dashboard` commit need to complete and pass on CI.
-- Physical device end-to-end re-verification of fresh QR/manual pairing, Clear Data/reinstall reconciliation, and unpair/re-pair with Parent A -> Parent B on unlocked Vivo `I2220` (final post-modularization `app-debug.apk` installed cleanly while device screen was asleep).
+- Real PostgreSQL `test:real-pg` (including updated Test 21 in `real-pairing-and-consent.test.ts`) and GitHub Actions CI run for the latest `feat/child-onboarding-permissions-dashboard` commit need to complete and pass on CI.
+- Physical device interactive acceptance testing (Tests A–F: existing completed device, skip history round-trip, permission status reporting, OEM auto-start behavior, fresh QR/manual pairing, and Parent A -> Parent B association replacement) on unlocked Vivo `I2220` (`app-debug.apk` installed cleanly while device screen was asleep/locked `mAwake=false`).
 - Parent App Dashboard UI consumption of `permissionStatusSnapshot` / permission-change alert notifications (backend summary & transition detection are in place; Parent UI alerts remain a subsequent task).
 - Verify exact final SHA in GitHub Actions; baseline had one real PostgreSQL failure in cross-family reassignment following unbind. The immediate database assertion remains unchanged.
 - Verify physical Android QR and manual enrollment, existing-device startup, Clear Data/reinstall, and authorized unbind/revoke with before/after synthetic database records. No physical or persistent database access in the direct GitHub correction environment.

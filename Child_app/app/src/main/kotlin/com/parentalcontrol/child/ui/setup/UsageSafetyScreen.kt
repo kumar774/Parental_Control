@@ -111,6 +111,8 @@ fun UsageSafetyScreen(
         val cleared = storage.skippedPermissions intersect grantedNames
         if (cleared.isNotEmpty()) {
             storage.skippedPermissions = storage.skippedPermissions - cleared
+            storage.skipHistoryInitialized = true
+            storage.pendingPermissionSync = true
         }
         coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
     }

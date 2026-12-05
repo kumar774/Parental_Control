@@ -527,7 +527,7 @@ class DeviceStorageTest {
         )
         assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.AUTO_START in noSeparateAutoStart.visibleItems)
         assertEquals(
-            com.parentalcontrol.child.permissions.AutoStartStatus.NOT_APPLICABLE,
+            com.parentalcontrol.child.permissions.AutoStartStatus.UNKNOWN,
             noSeparateAutoStart.autoStartStatus
         )
         assertTrue(noSeparateAutoStart.allRequiredHandled)
@@ -564,9 +564,10 @@ class DeviceStorageTest {
         assertFalse(deviceStorage.isAutoStartConfirmed)
         assertTrue(deviceStorage.isAppIconHidden)
     }
+}
 
-    // In-memory SharedPreferences test implementation
-    private class MockSharedPreferences : SharedPreferences {
+// In-memory SharedPreferences test implementation
+internal class MockSharedPreferences : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
 
         override fun getAll(): MutableMap<String, *> = HashMap(data)
@@ -663,4 +664,3 @@ class DeviceStorageTest {
             }
         }
     }
-}

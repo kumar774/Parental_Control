@@ -16,9 +16,13 @@ import com.parentalcontrol.child.admin.ChildDeviceAdminReceiver
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.service.ChildAccessibilityService
 import com.parentalcontrol.child.storage.DeviceStorage
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+
+private val permissionSyncMutex = Mutex()
 
 internal val AUTO_START_OEMS = setOf("xiaomi", "redmi", "poco", "oppo", "realme", "oneplus", "vivo", "iqoo", "huawei", "honor")
 
@@ -58,13 +62,25 @@ internal fun openOemAutoStartSettings(context: Context): Boolean {
     return false
 }
 
+internal fun resolveAutoStartStatus(
+    manufacturer: String,
+    hasAutoStartSetting: Boolean,
+    isAutoStartConfirmed: Boolean
+): AutoStartStatus = when {
+    hasAutoStartSetting && isAutoStartConfirmed -> AutoStartStatus.MANUALLY_CONFIRMED
+    hasAutoStartSetting -> AutoStartStatus.AVAILABLE_UNVERIFIABLE
+    manufacturer.trim().lowercase() in AUTO_START_OEMS -> AutoStartStatus.UNKNOWN
+    else -> AutoStartStatus.NOT_APPLICABLE
+}
+
 internal fun buildPermissionAuditResult(
     sdkInt: Int,
     manufacturer: String,
     grantedItems: Set<ChildPermissionId>,
     skippedNames: Set<String> = emptySet(),
     hasAutoStartSetting: Boolean = manufacturer.trim().lowercase() in AUTO_START_OEMS,
-    isAutoStartConfirmed: Boolean = ChildPermissionId.AUTO_START in grantedItems
+    isAutoStartConfirmed: Boolean = ChildPermissionId.AUTO_START in grantedItems,
+    autoStartStatusOverride: AutoStartStatus? = null
 ): PermissionAuditResult {
     val visible = linkedSetOf(
         ChildPermissionId.ACCESSIBILITY,
@@ -77,24 +93,36 @@ internal fun buildPermissionAuditResult(
         ChildPermissionId.DEVICE_ADMIN
     )
     if (sdkInt >= Build.VERSION_CODES.Q) visible += ChildPermissionId.ACTIVITY_RECOGNITION
-    val autoStartStatus = when {
-        !hasAutoStartSetting -> AutoStartStatus.NOT_APPLICABLE
-        isAutoStartConfirmed -> AutoStartStatus.MANUALLY_CONFIRMED
-        else -> AutoStartStatus.AVAILABLE_UNVERIFIABLE
-    }
-    if (hasAutoStartSetting) {
+    val autoStartStatus = autoStartStatusOverride ?: resolveAutoStartStatus(
+        manufacturer = manufacturer,
+        hasAutoStartSetting = hasAutoStartSetting,
+        isAutoStartConfirmed = isAutoStartConfirmed
+    )
+    val autoStartActionable = autoStartStatus in setOf(
+        AutoStartStatus.AVAILABLE_UNVERIFIABLE,
+        AutoStartStatus.MANUALLY_CONFIRMED,
+        AutoStartStatus.VERIFIED_ENABLED,
+        AutoStartStatus.VERIFIED_DISABLED
+    )
+    if (autoStartActionable) {
         visible += ChildPermissionId.AUTO_START
     }
-    val effectiveGranted = buildSet {
-        addAll(grantedItems intersect visible)
-        if (autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED) {
+    // Keep grantedItems strictly for genuine system-verified grants; manual auto-start confirmation stays in autoStartStatus.
+    val systemGranted = buildSet {
+        addAll((grantedItems - ChildPermissionId.AUTO_START) intersect visible)
+        if (autoStartStatus == AutoStartStatus.VERIFIED_ENABLED) {
             add(ChildPermissionId.AUTO_START)
         }
     }
-    val skipped = ChildPermissionId.entries.filterTo(mutableSetOf()) { it.name in skippedNames && it in visible }
+    val skipped = ChildPermissionId.entries.filterTo(mutableSetOf()) {
+        it.name in skippedNames &&
+            it in visible &&
+            it !in systemGranted &&
+            !(it == ChildPermissionId.AUTO_START && autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED)
+    }
     return PermissionAuditResult(
         visibleItems = visible,
-        grantedItems = effectiveGranted,
+        grantedItems = systemGranted,
         skippedItems = skipped,
         autoStartStatus = autoStartStatus
     )
@@ -147,14 +175,17 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
 
     val autoStartAvailable = hasOemAutoStartSetting(context)
     val autoStartConfirmed = autoStartAvailable && storage.isAutoStartConfirmed
-    if (autoStartConfirmed) {
-        granted += ChildPermissionId.AUTO_START
-    }
 
-    // Clear stale skip entries only after actual audit confirms a genuine grant.
-    val newlyGrantedSkips = granted.map { it.name }.toSet() intersect storage.skippedPermissions
-    if (newlyGrantedSkips.isNotEmpty()) {
-        storage.skippedPermissions = storage.skippedPermissions - newlyGrantedSkips
+    // Clear stale skip entries only after actual audit confirms a genuine grant (or confirmed manual auto-start).
+    val handledNames = buildSet {
+        granted.forEach { add(it.name) }
+        if (autoStartConfirmed) add(ChildPermissionId.AUTO_START.name)
+    }
+    val newlyClearedSkips = handledNames intersect storage.skippedPermissions
+    if (newlyClearedSkips.isNotEmpty()) {
+        storage.skippedPermissions = storage.skippedPermissions - newlyClearedSkips
+        storage.skipHistoryInitialized = true
+        storage.pendingPermissionSync = true
     }
 
     return buildPermissionAuditResult(
@@ -219,6 +250,13 @@ internal fun buildPermissionReportEntries(context: Context, storage: DeviceStora
                     skippedDuringSetup = false,
                     verificationType = PermissionVerificationType.NOT_APPLICABLE
                 )
+                AutoStartStatus.UNKNOWN -> PermissionReportEntry(
+                    permission = perm.name,
+                    applicability = PermissionApplicability.UNKNOWN,
+                    grantStatus = PermissionGrantStatus.UNKNOWN,
+                    skippedDuringSetup = false,
+                    verificationType = PermissionVerificationType.UNKNOWN
+                )
                 AutoStartStatus.MANUALLY_CONFIRMED -> PermissionReportEntry(
                     permission = perm.name,
                     applicability = PermissionApplicability.APPLICABLE,
@@ -230,6 +268,20 @@ internal fun buildPermissionReportEntries(context: Context, storage: DeviceStora
                     permission = perm.name,
                     applicability = PermissionApplicability.APPLICABLE,
                     grantStatus = PermissionGrantStatus.UNKNOWN,
+                    skippedDuringSetup = perm.name in skipped,
+                    verificationType = PermissionVerificationType.OEM_SETTINGS
+                )
+                AutoStartStatus.VERIFIED_ENABLED -> PermissionReportEntry(
+                    permission = perm.name,
+                    applicability = PermissionApplicability.APPLICABLE,
+                    grantStatus = PermissionGrantStatus.GRANTED,
+                    skippedDuringSetup = false,
+                    verificationType = PermissionVerificationType.OEM_SETTINGS
+                )
+                AutoStartStatus.VERIFIED_DISABLED -> PermissionReportEntry(
+                    permission = perm.name,
+                    applicability = PermissionApplicability.APPLICABLE,
+                    grantStatus = PermissionGrantStatus.DENIED,
                     skippedDuringSetup = perm.name in skipped,
                     verificationType = PermissionVerificationType.OEM_SETTINGS
                 )
@@ -282,25 +334,69 @@ internal fun computePermissionSnapshotHash(
     return digest.joinToString("") { "%02x".format(it) }
 }
 
-internal suspend fun syncPermissionsWithBackend(context: Context, storage: DeviceStorage): Boolean {
-    if (!storage.isPairingFinalized()) return false
-    val entries = buildPermissionReportEntries(context, storage)
-    val skipped = storage.skippedPermissions
-    val hash = computePermissionSnapshotHash(entries, skipped)
-    val payload = JSONObject().apply {
-        put("clientReportedAtMs", System.currentTimeMillis())
-        put("skippedPermissions", JSONArray(skipped.sorted()))
-        put("permissions", JSONArray().apply {
-            entries.forEach { e ->
-                put(JSONObject().apply {
-                    put("permission", e.permission)
-                    put("applicability", e.applicability.name)
-                    put("grantStatus", e.grantStatus.name)
-                    put("skippedDuringSetup", e.skippedDuringSetup)
-                    put("verificationType", e.verificationType.name)
-                })
+internal suspend fun syncPermissionsWithBackend(context: Context, storage: DeviceStorage): Boolean =
+    permissionSyncMutex.withLock {
+        for (attempt in 0 until 2) {
+            if (!storage.isPairingFinalized()) return@withLock false
+            val startAssoc = storage.currentAssociationKey() ?: return@withLock false
+            val entries = buildPermissionReportEntries(context, storage)
+            val skipped = storage.skippedPermissions
+            val hash = computePermissionSnapshotHash(entries, skipped)
+            if (!storage.pendingPermissionSync && storage.lastSyncedPermissionHash == hash) {
+                return@withLock true
             }
-        })
-    }.toString()
-    return ChildRestClient.instance.syncPermissionSnapshot(storage, payload, hash)
-}
+            val payload = JSONObject().apply {
+                put("expectedRevision", storage.lastSyncedPermissionRevision)
+                put("skippedPermissions", JSONArray(skipped.sorted()))
+                put("permissions", JSONArray().apply {
+                    entries.forEach { e ->
+                        put(JSONObject().apply {
+                            put("permission", e.permission)
+                            put("applicability", e.applicability.name)
+                            put("grantStatus", e.grantStatus.name)
+                            put("skippedDuringSetup", e.skippedDuringSetup)
+                            put("verificationType", e.verificationType.name)
+                        })
+                    }
+                })
+            }.toString()
+
+            val outcome = ChildRestClient.instance.submitPermissionSnapshot(storage, payload)
+            if (storage.currentAssociationKey() != startAssoc || !storage.isPairingFinalized()) {
+                return@withLock false
+            }
+            when (outcome) {
+                is ChildRestClient.PermissionSyncOutcome.Accepted -> {
+                    if (outcome.revision >= 0) {
+                        storage.lastSyncedPermissionRevision = outcome.revision
+                    }
+                    val latestEntries = buildPermissionReportEntries(context, storage)
+                    val latestHash = computePermissionSnapshotHash(latestEntries, storage.skippedPermissions)
+                    if (latestHash == hash) {
+                        storage.lastSyncedPermissionHash = hash
+                        storage.pendingPermissionSync = false
+                        return@withLock true
+                    } else {
+                        storage.lastSyncedPermissionHash = hash
+                        storage.pendingPermissionSync = true
+                    }
+                }
+                is ChildRestClient.PermissionSyncOutcome.StaleConflict -> {
+                    if (outcome.serverRevision != null &&
+                        outcome.serverRevision > storage.lastSyncedPermissionRevision
+                    ) {
+                        storage.lastSyncedPermissionRevision = outcome.serverRevision
+                    }
+                    storage.pendingPermissionSync = true
+                }
+                ChildRestClient.PermissionSyncOutcome.RetryableError -> {
+                    storage.pendingPermissionSync = true
+                    return@withLock false
+                }
+                ChildRestClient.PermissionSyncOutcome.TerminalAuthError -> {
+                    return@withLock false
+                }
+            }
+        }
+        false
+    }

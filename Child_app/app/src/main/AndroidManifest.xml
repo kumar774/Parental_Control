@@ -26,6 +26,16 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- Narrow package visibility for known OEM auto-start settings activities (no QUERY_ALL_PACKAGES). -->
+    <queries>
+        <package android:name="com.iqoo.secure" />
+        <package android:name="com.vivo.permissionmanager" />
+        <package android:name="com.miui.securitycenter" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.oplus.safecenter" />
+        <package android:name="com.huawei.systemmanager" />
+    </queries>
+
     <application
         android:name=".ChildApplication"
         android:allowBackup="false"

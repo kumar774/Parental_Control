@@ -140,7 +140,7 @@ fun ChildHomeScreen(
     val boundLabel = storage.parentEmail?.takeIf { it.isNotBlank() } ?: "Parent Account"
 
     val basicPermissionsStatus = computeBasicPermissionsStatus(basicAudit)
-    val allBasicEnabled = basicAudit.visibleItems.all { it in basicAudit.grantedItems }
+    val allBasicEnabled = basicAudit.visibleItems.all { basicAudit.isItemSatisfied(it) }
     val (statusText, statusBg, statusFg) = when {
         monitoringState is MonitoringState.CredentialsRevoked ->
             Triple("Requires attention", Color(0xFFFEE2E2), Color(0xFFB91C1C))
