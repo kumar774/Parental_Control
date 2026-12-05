@@ -26,6 +26,10 @@ enum class PairingStatus {
 enum class SetupStage {
     NOT_STARTED,
     STARTED,
+    PERMISSIONS_PENDING,
+    USAGE_SAFETY_PENDING,
+    HIDE_ICON_PENDING,
+    BASIC_COMPLETE_PENDING,
     COMPLETED,
     TEMPORARY_FAILURE
 }
@@ -312,7 +316,8 @@ class DeviceStorage internal constructor(
     @Synchronized
     fun clearPairingSession() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
-            .remove("policy").remove("acceptedAt")
+            .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
+            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -334,7 +339,8 @@ class DeviceStorage internal constructor(
     @Synchronized
     fun markPairingRequiresRepair() {
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
-            .remove("policy").remove("acceptedAt")
+            .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
+            .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -405,6 +411,54 @@ class DeviceStorage internal constructor(
         return prefs.getLong(KEY_LAST_SEEN_AT, 0L)
     }
 
+    var isAutoStartConfirmed: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_START_CONFIRMED, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_AUTO_START_CONFIRMED, value).commit())
+        }
+
+    var hasRunAutoPrompts: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PROMPTS_DONE, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_AUTO_PROMPTS_DONE, value).commit())
+        }
+
+    var skippedPermissions: Set<String>
+        get() = prefs.getStringSet(KEY_SKIPPED_PERMISSIONS, emptySet())?.toSet() ?: emptySet()
+        set(value) {
+            check(prefs.edit().putStringSet(KEY_SKIPPED_PERMISSIONS, value.toSet()).commit())
+        }
+
+    var deniedOncePermissions: Set<String>
+        get() = prefs.getStringSet(KEY_DENIED_ONCE_PERMISSIONS, emptySet())?.toSet() ?: emptySet()
+        set(value) {
+            check(prefs.edit().putStringSet(KEY_DENIED_ONCE_PERMISSIONS, value.toSet()).commit())
+        }
+
+    var hasOpenedUsageSafety: Boolean
+        get() = prefs.getBoolean(KEY_OPENED_USAGE_SAFETY, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_OPENED_USAGE_SAFETY, value).commit())
+        }
+
+    var isAppIconHidden: Boolean
+        get() = prefs.getBoolean(KEY_APP_ICON_HIDDEN, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_APP_ICON_HIDDEN, value).commit())
+        }
+
+    var hasViewedKeepRunningGuide: Boolean
+        get() = prefs.getBoolean(KEY_VIEWED_KEEP_RUNNING_GUIDE, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_VIEWED_KEEP_RUNNING_GUIDE, value).commit())
+        }
+
+    var parentEmail: String?
+        get() = prefs.getString(KEY_PARENT_EMAIL, null)
+        set(value) {
+            check(prefs.edit().putString(KEY_PARENT_EMAIL, value).commit())
+        }
+
     companion object {
         const val POLICY_VERSION = "v1.0"
         private const val TAG = "DeviceStorage"
@@ -422,6 +476,14 @@ class DeviceStorage internal constructor(
         const val KEY_PENDING_ACK_POLLING_TOKEN = "pending_ack_polling_token"
         const val KEY_ACTIVE_SESSION_ID = "active_pairing_session_id"
         const val KEY_LAST_SEEN_AT = "last_seen_at_epoch_ms"
+        const val KEY_AUTO_START_CONFIRMED = "auto_start_confirmed"
+        const val KEY_AUTO_PROMPTS_DONE = "auto_prompts_done"
+        const val KEY_SKIPPED_PERMISSIONS = "skipped_permissions"
+        const val KEY_DENIED_ONCE_PERMISSIONS = "denied_once_permissions"
+        const val KEY_OPENED_USAGE_SAFETY = "opened_usage_safety"
+        const val KEY_APP_ICON_HIDDEN = "app_icon_hidden"
+        const val KEY_VIEWED_KEEP_RUNNING_GUIDE = "viewed_keep_running_guide"
+        const val KEY_PARENT_EMAIL = "parent_email"
 
         @Volatile
         private var instance: DeviceStorage? = null

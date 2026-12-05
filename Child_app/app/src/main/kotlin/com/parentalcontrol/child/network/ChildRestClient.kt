@@ -493,6 +493,9 @@ class ChildRestClient(
                         json.optString("deviceId") == session.deviceId &&
                         json.optString("parentId") == session.parentId
                     ) {
+                        json.optionalText("parentEmail")?.takeIf { it.isNotBlank() }?.let { email ->
+                            storage.parentEmail = email
+                        }
                         AssociationCheckOutcome.Associated
                     } else {
                         AssociationCheckOutcome.TransientError(200, "Unexpected association verification response.")

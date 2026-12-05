@@ -2,6 +2,7 @@ package com.parentalcontrol.child.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -28,6 +29,7 @@ import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.storage.PairingStatus
 import com.parentalcontrol.child.storage.SetupStage
+import com.parentalcontrol.child.ui.home.ChildHomeScreen
 import com.parentalcontrol.child.ui.pairing.*
 import com.parentalcontrol.child.worker.HeartbeatWorker
 import kotlinx.coroutines.Dispatchers
@@ -344,6 +346,74 @@ class MainActivity : ComponentActivity() {
                             recheckAssociation()
                         }
                     )
+                    paired && setupStage == SetupStage.PERMISSIONS_PENDING -> {
+                        PermissionChecklistScreen(
+                            storage = storage,
+                            onAllConfirmed = {
+                                storage.setupStage = SetupStage.USAGE_SAFETY_PENDING
+                                setupStage = SetupStage.USAGE_SAFETY_PENDING
+                            }
+                        )
+                    }
+                    paired && setupStage == SetupStage.USAGE_SAFETY_PENDING -> {
+                        val shouldAutoSkip = remember {
+                            storage.hasOpenedUsageSafety && !hasAnyUsageSafetyPermissionGranted(this@MainActivity)
+                        }
+                        if (shouldAutoSkip) {
+                            LaunchedEffect(Unit) {
+                                storage.setupStage = SetupStage.HIDE_ICON_PENDING
+                                setupStage = SetupStage.HIDE_ICON_PENDING
+                            }
+                        } else {
+                            UsageSafetyScreen(
+                                storage = storage,
+                                onDone = {
+                                    storage.setupStage = SetupStage.HIDE_ICON_PENDING
+                                    setupStage = SetupStage.HIDE_ICON_PENDING
+                                }
+                            )
+                        }
+                    }
+                    paired && setupStage == SetupStage.HIDE_ICON_PENDING -> {
+                        HideIconScreen(
+                            storage = storage,
+                            onDone = {
+                                storage.setupStage = SetupStage.BASIC_COMPLETE_PENDING
+                                setupStage = SetupStage.BASIC_COMPLETE_PENDING
+                            }
+                        )
+                    }
+                    paired && setupStage == SetupStage.BASIC_COMPLETE_PENDING -> {
+                        BasicSettingCompleteScreen(
+                            onComplete = {
+                                storage.setupStage = SetupStage.COMPLETED
+                                setupStage = SetupStage.COMPLETED
+                            }
+                        )
+                    }
+                    paired && setupStage == SetupStage.COMPLETED -> {
+                        val session = storage.getSession()
+                        var dashboardSubScreen by remember { mutableStateOf<String?>(null) }
+                        when (dashboardSubScreen) {
+                            "usage_safety" -> UsageSafetyScreen(
+                                storage = storage,
+                                isFromDashboard = true,
+                                onDone = { dashboardSubScreen = null }
+                            )
+                            "hide_icon" -> HideIconScreen(
+                                storage = storage,
+                                isFromDashboard = true,
+                                onDone = { dashboardSubScreen = null }
+                            )
+                            else -> if (session != null) {
+                                ChildHomeScreen(
+                                    session = session,
+                                    onNavigateToUsageSafety = { dashboardSubScreen = "usage_safety" },
+                                    onNavigateToHideIcon = { dashboardSubScreen = "hide_icon" }
+                                )
+                            }
+                        }
+                    }
                     paired && setupStage != SetupStage.NOT_STARTED -> {
                         if (setupStage != SetupStage.COMPLETED) {
                             BackHandler {
@@ -391,6 +461,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+}
+
+class WifiDisguiseActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        runCatching {
+            startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        finish()
     }
 }
 
