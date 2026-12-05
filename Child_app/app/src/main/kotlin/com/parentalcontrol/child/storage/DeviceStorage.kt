@@ -459,6 +459,12 @@ class DeviceStorage internal constructor(
             check(prefs.edit().putString(KEY_PARENT_EMAIL, value).commit())
         }
 
+    var hasCompletedBasicSetup: Boolean
+        get() = prefs.getBoolean(KEY_COMPLETED_BASIC_SETUP, false) || setupStage == SetupStage.COMPLETED
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_COMPLETED_BASIC_SETUP, value).commit())
+        }
+
     companion object {
         const val POLICY_VERSION = "v1.0"
         private const val TAG = "DeviceStorage"
@@ -484,6 +490,7 @@ class DeviceStorage internal constructor(
         const val KEY_APP_ICON_HIDDEN = "app_icon_hidden"
         const val KEY_VIEWED_KEEP_RUNNING_GUIDE = "viewed_keep_running_guide"
         const val KEY_PARENT_EMAIL = "parent_email"
+        const val KEY_COMPLETED_BASIC_SETUP = "completed_basic_setup"
 
         @Volatile
         private var instance: DeviceStorage? = null

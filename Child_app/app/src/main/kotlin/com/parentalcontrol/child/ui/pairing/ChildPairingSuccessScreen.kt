@@ -152,20 +152,29 @@ fun InitialSetupScreen(
     var passed by remember { mutableStateOf<Boolean?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var checkStepText by remember { mutableStateOf("Verifying guardian connection...") }
+    var checkProgress by remember { mutableFloatStateOf(0.15f) }
 
     suspend fun finishAuditWithMinimumDisplay(startedAtMs: Long) {
         checkStepText = "Checking device & OS compatibility..."
+        checkProgress = 0.55f
         delay(650L)
         checkStepText = "Auditing required permissions..."
+        checkProgress = 0.90f
         val audit = auditChildPermissions(context, storage)
         val remainingMs = 2200L - (System.currentTimeMillis() - startedAtMs)
         if (remainingMs > 0L) delay(remainingMs)
-        if (audit.allVisibleGranted) {
-            onStageChanged(SetupStage.COMPLETED)
-            passed = true
-        } else {
-            onStageChanged(SetupStage.PERMISSIONS_PENDING)
+        checkProgress = 1f
+        val nextStage = when {
+            !audit.allVisibleGranted -> SetupStage.PERMISSIONS_PENDING
+            initialStage == SetupStage.COMPLETED -> SetupStage.COMPLETED
+            initialStage in setOf(
+                SetupStage.USAGE_SAFETY_PENDING,
+                SetupStage.HIDE_ICON_PENDING,
+                SetupStage.BASIC_COMPLETE_PENDING
+            ) -> initialStage
+            else -> SetupStage.USAGE_SAFETY_PENDING
         }
+        onStageChanged(nextStage)
     }
 
     LaunchedEffect(retry, initialStage, allowUnauthenticatedRecognized) {
@@ -244,6 +253,7 @@ fun InitialSetupScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 LinearProgressIndicator(
+                    progress = { checkProgress },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 24.dp)
@@ -573,6 +583,16 @@ internal fun buildAutoPromptQueue(audit: PermissionAuditResult): List<ChildPermi
     }
 }
 
+internal fun computeBasicPermissionsStatus(audit: PermissionAuditResult): String {
+    val grantedCount = audit.grantedItems.size
+    val totalCount = audit.visibleItems.size
+    return when {
+        grantedCount <= 0 -> "Not enabled"
+        grantedCount >= totalCount -> "All enabled"
+        else -> "Partially enabled"
+    }
+}
+
 internal fun openOemAutoStartSettings(context: Context) {
     val candidates = listOf(
         ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
@@ -711,8 +731,10 @@ private fun showAccessibilityFloatingGuide(context: Context) {
 @Composable
 fun PermissionChecklistScreen(
     storage: DeviceStorage,
+    isFromDashboard: Boolean = false,
     onAllConfirmed: () -> Unit
 ) {
+    BackHandler(enabled = isFromDashboard) { onAllConfirmed() }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var audit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
@@ -726,7 +748,6 @@ fun PermissionChecklistScreen(
     var watchSpecialPermission by remember { mutableStateOf<ChildPermissionId?>(null) }
     var goEnableDialogPerm by remember { mutableStateOf<ChildPermissionId?>(null) }
     var notEnabledPermission by remember { mutableStateOf<ChildPermissionId?>(null) }
-    var notNowCountdown by remember { mutableIntStateOf(5) }
     var restrictedSettingPerm by remember { mutableStateOf<ChildPermissionId?>(null) }
     var autoQueue by remember { mutableStateOf<List<ChildPermissionId>>(emptyList()) }
     var autoIndex by remember { mutableIntStateOf(-1) }
@@ -740,16 +761,6 @@ fun PermissionChecklistScreen(
             while (accessibilityCountdown > 0) {
                 delay(1000L)
                 accessibilityCountdown--
-            }
-        }
-    }
-
-    LaunchedEffect(notEnabledPermission) {
-        if (notEnabledPermission != null) {
-            notNowCountdown = 5
-            while (notNowCountdown > 0) {
-                delay(1000L)
-                notNowCountdown--
             }
         }
     }
@@ -780,7 +791,7 @@ fun PermissionChecklistScreen(
         val pending = lastRequestedSpecial
         if (pending != null) {
             lastRequestedSpecial = null
-            if (pending !in updated.grantedItems) {
+            if (pending !in updated.grantedItems && !isFromDashboard) {
                 if ((pending == ChildPermissionId.ACCESSIBILITY || pending == ChildPermissionId.NOTIFICATIONS_ACCESS) &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 ) {
@@ -948,7 +959,7 @@ fun PermissionChecklistScreen(
             return
         }
         when (id) {
-            ChildPermissionId.ACCESSIBILITY -> showAccessibilityPreDialog = true
+            ChildPermissionId.ACCESSIBILITY -> if (isFromDashboard) launchPermissionSettings(id) else showAccessibilityPreDialog = true
             ChildPermissionId.LOCATION -> showLocationPreDialog = true
             else -> launchPermissionSettings(id)
         }
@@ -962,7 +973,7 @@ fun PermissionChecklistScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (!storage.hasRunAutoPrompts) {
+        if (!isFromDashboard && !storage.hasRunAutoPrompts) {
             storage.hasRunAutoPrompts = true
             val queue = buildAutoPromptQueue(audit)
             if (queue.isNotEmpty()) {
@@ -979,8 +990,8 @@ fun PermissionChecklistScreen(
         }
     }
 
-    LaunchedEffect(audit.allVisibleGranted) {
-        if (audit.allVisibleGranted) {
+    LaunchedEffect(audit.allVisibleGranted, isFromDashboard) {
+        if (!isFromDashboard && audit.allVisibleGranted) {
             delay(350L)
             onAllConfirmed()
         }
@@ -1073,189 +1084,43 @@ fun PermissionChecklistScreen(
 
     if (goEnableDialogPerm != null) {
         val perm = goEnableDialogPerm!!
-        Dialog(
-            onDismissRequest = {
+        EnablePermissionGoDialog(
+            title = "Enable ${perm.title}",
+            onDismiss = {
                 goEnableDialogPerm = null
-                notEnabledPermission = perm
+                if (!isFromDashboard) notEnabledPermission = perm
             },
-            properties = nonDismissible
-        ) {
-            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        IconButton(
-                            onClick = {
-                                goEnableDialogPerm = null
-                                notEnabledPermission = perm
-                            },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    Box(modifier = Modifier.size(90.dp), contentAlignment = Alignment.Center) {
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp, 74.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFFF1F5F9))
-                                .border(2.dp, Color(0xFF94A3B8), RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Settings, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(24.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .offset(x = 22.dp, y = 4.dp)
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFF10B981)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Security, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        text = "Enable ${perm.title}",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = Color(0xFF0F172A),
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Tap \"Go\" to open the app details page in system settings, then enable it under \"Permissions.\"",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = Color(0xFF334155),
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(20.dp))
-                    Button(
-                        onClick = {
-                            goEnableDialogPerm = null
-                            openAppDetailsSettings(perm)
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(23.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-                    ) {
-                        Text("Go", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
+            onGo = {
+                goEnableDialogPerm = null
+                openAppDetailsSettings(perm)
             }
-        }
+        )
     }
 
     if (notEnabledPermission != null) {
         val perm = notEnabledPermission!!
-        Dialog(
-            onDismissRequest = { notEnabledPermission = null },
-            properties = nonDismissible
-        ) {
-            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+        PermissionNotEnabledDialog(
+            onDismiss = { notEnabledPermission = null },
+            onContinue = {
+                notEnabledPermission = null
+                if (perm in setOf(
+                        ChildPermissionId.CAMERA,
+                        ChildPermissionId.MICROPHONE,
+                        ChildPermissionId.ACTIVITY_RECOGNITION,
+                        ChildPermissionId.LOCATION
+                    )
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        IconButton(onClick = { notEnabledPermission = null }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    Box(modifier = Modifier.size(86.dp), contentAlignment = Alignment.Center) {
-                        Box(
-                            modifier = Modifier
-                                .offset(x = (-8).dp)
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(BrandPurple.copy(alpha = 0.12f))
-                                .border(1.5.dp, Color(0xFFCBD5E1), RoundedCornerShape(14.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Security, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(28.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .offset(x = 20.dp, y = (-6).dp)
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFFFBBF24)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF78350F), modifier = Modifier.size(16.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .offset(x = 6.dp, y = 18.dp)
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFEF4444)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "Permission Not Enabled",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = Color(0xFF0F172A)
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Permission not enabled. Due to device or system differences, if you can't find or modify this permission, just tap [Not Now] to skip. This won't affect normal app usage.",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = Color(0xFF334155)
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    Button(
-                        onClick = {
-                            notEnabledPermission = null
-                            if (perm in setOf(
-                                    ChildPermissionId.CAMERA,
-                                    ChildPermissionId.MICROPHONE,
-                                    ChildPermissionId.ACTIVITY_RECOGNITION,
-                                    ChildPermissionId.LOCATION
-                                )
-                            ) {
-                                goEnableDialogPerm = perm
-                            } else {
-                                launchPermissionSettings(perm)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(23.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-                    ) {
-                        Text("Continue to Enable", fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = {
-                            notEnabledPermission = null
-                            storage.skippedPermissions = storage.skippedPermissions + perm.name
-                            audit = auditChildPermissions(context, storage)
-                        },
-                        enabled = notNowCountdown == 0,
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
-                        shape = RoundedCornerShape(22.dp),
-                        border = BorderStroke(1.dp, if (notNowCountdown == 0) BrandPurple else Color(0xFFCBD5E1))
-                    ) {
-                        Text(
-                            text = if (notNowCountdown > 0) "Not now (${notNowCountdown}s)" else "Not now",
-                            color = if (notNowCountdown == 0) BrandPurple else Color(0xFF94A3B8)
-                        )
-                    }
+                    goEnableDialogPerm = perm
+                } else {
+                    launchPermissionSettings(perm)
                 }
+            },
+            onNotNow = {
+                notEnabledPermission = null
+                storage.skippedPermissions = storage.skippedPermissions + perm.name
+                audit = auditChildPermissions(context, storage)
             }
-        }
+        )
     }
 
     if (restrictedSettingPerm != null || showHelpDialog) {
@@ -1363,54 +1228,75 @@ fun PermissionChecklistScreen(
             .background(Color(0xFFF8FAFC))
             .systemBarsPadding()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.End
-        ) {
-            Box {
-                IconButton(onClick = { showMoreMenu = true }) {
-                    Icon(Icons.Default.MoreHoriz, contentDescription = "More", tint = BrandPurple)
+        if (isFromDashboard) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onAllConfirmed) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color(0xFF0F172A))
                 }
-                DropdownMenu(
-                    expanded = showMoreMenu,
-                    onDismissRequest = { showMoreMenu = false },
-                    containerColor = Color.White,
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Language", color = Color(0xFF0F172A)) },
-                        leadingIcon = { Icon(Icons.Default.Language, contentDescription = null, tint = BrandPurple) },
-                        onClick = {
-                            showMoreMenu = false
-                            moreDialogType = "Language"
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("About", color = Color(0xFF0F172A)) },
-                        leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, tint = Color(0xFF334155)) },
-                        onClick = {
-                            showMoreMenu = false
-                            moreDialogType = "About"
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Feedback", color = Color(0xFF0F172A)) },
-                        leadingIcon = { Icon(Icons.Default.EditNote, contentDescription = null, tint = Color(0xFF334155)) },
-                        onClick = {
-                            showMoreMenu = false
-                            moreDialogType = "Feedback"
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Uninstall", color = Color(0xFF0F172A)) },
-                        leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFF334155)) },
-                        onClick = {
-                            showMoreMenu = false
-                            moreDialogType = "Uninstall"
-                        }
-                    )
+                Text(
+                    text = "Basic permissions",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = Color(0xFF0F172A)
+                )
+            }
+            HorizontalDivider(color = Color(0xFFE2E8F0))
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Box {
+                    IconButton(onClick = { showMoreMenu = true }) {
+                        Icon(Icons.Default.MoreHoriz, contentDescription = "More", tint = BrandPurple)
+                    }
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        containerColor = Color.White,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Language", color = Color(0xFF0F172A)) },
+                            leadingIcon = { Icon(Icons.Default.Language, contentDescription = null, tint = BrandPurple) },
+                            onClick = {
+                                showMoreMenu = false
+                                moreDialogType = "Language"
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("About", color = Color(0xFF0F172A)) },
+                            leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, tint = Color(0xFF334155)) },
+                            onClick = {
+                                showMoreMenu = false
+                                moreDialogType = "About"
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Feedback", color = Color(0xFF0F172A)) },
+                            leadingIcon = { Icon(Icons.Default.EditNote, contentDescription = null, tint = Color(0xFF334155)) },
+                            onClick = {
+                                showMoreMenu = false
+                                moreDialogType = "Feedback"
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Uninstall", color = Color(0xFF0F172A)) },
+                            leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFF334155)) },
+                            onClick = {
+                                showMoreMenu = false
+                                moreDialogType = "Uninstall"
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1526,8 +1412,12 @@ fun PermissionChecklistScreen(
                 .padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            PermissionCheckHeroIllustration()
-            Spacer(Modifier.height(16.dp))
+            if (!isFromDashboard) {
+                PermissionCheckHeroIllustration()
+                Spacer(Modifier.height(16.dp))
+            } else {
+                Spacer(Modifier.height(16.dp))
+            }
             Text(
                 text = "To enable the following features of Child Guard to function correctly, please grant all the required permissions.",
                 color = Color(0xFF1E293B),
@@ -1536,11 +1426,15 @@ fun PermissionChecklistScreen(
             )
             Spacer(Modifier.height(16.dp))
 
+            var hasAnyPendingCard = false
             PERMISSION_GROUPS.forEach { group ->
                 val visibleGroupItems = group.items.filter {
-                    it in audit.visibleItems && it !in audit.grantedItems && it !in audit.skippedItems
+                    it in audit.visibleItems &&
+                        it !in audit.grantedItems &&
+                        (isFromDashboard || it !in audit.skippedItems)
                 }
                 if (visibleGroupItems.isNotEmpty()) {
+                    hasAnyPendingCard = true
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1605,29 +1499,48 @@ fun PermissionChecklistScreen(
                     }
                 }
             }
+            if (isFromDashboard && !hasAnyPendingCard) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(44.dp))
+                        Spacer(Modifier.height(10.dp))
+                        Text("All basic permissions are enabled", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
         }
 
-        Surface(color = Color.White, shadowElevation = 4.dp) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
-            ) {
-                Button(
-                    onClick = onAllConfirmed,
-                    enabled = audit.allVisibleGranted,
+        if (!isFromDashboard) {
+            Surface(color = Color.White, shadowElevation = 4.dp) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(25.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BrandPurple,
-                        disabledContainerColor = BrandPurple.copy(alpha = 0.35f),
-                        disabledContentColor = Color.White.copy(alpha = 0.85f)
-                    )
+                        .padding(horizontal = 20.dp, vertical = 14.dp)
                 ) {
-                    Text("Confirm all permissions", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = onAllConfirmed,
+                        enabled = audit.allVisibleGranted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp),
+                        shape = RoundedCornerShape(25.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BrandPurple,
+                            disabledContainerColor = BrandPurple.copy(alpha = 0.35f),
+                            disabledContentColor = Color.White.copy(alpha = 0.85f)
+                        )
+                    ) {
+                        Text("Confirm all permissions", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -1874,6 +1787,168 @@ internal fun KeepaliveGuideDialog(
 }
 
 @Composable
+private fun EnablePermissionGoDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    onGo: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
+    ) {
+        Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
+                    }
+                }
+                Box(modifier = Modifier.size(90.dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp, 74.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF1F5F9))
+                            .border(2.dp, Color(0xFF94A3B8), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(24.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = 22.dp, y = 4.dp)
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF10B981)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Color(0xFF0F172A), textAlign = TextAlign.Center)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Tap \"Go\" to open the app details page in system settings, then enable it under \"Permissions.\"",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = Color(0xFF334155),
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(20.dp))
+                Button(
+                    onClick = onGo,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(23.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
+                ) {
+                    Text("Go", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionNotEnabledDialog(
+    onDismiss: () -> Unit,
+    onContinue: () -> Unit,
+    onNotNow: () -> Unit
+) {
+    var countdown by remember { mutableIntStateOf(5) }
+    LaunchedEffect(Unit) {
+        while (countdown > 0) {
+            delay(1000L)
+            countdown--
+        }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
+    ) {
+        Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
+                    }
+                }
+                Box(modifier = Modifier.size(86.dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (-8).dp)
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BrandPurple.copy(alpha = 0.12f))
+                            .border(1.5.dp, Color(0xFFCBD5E1), RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(28.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = 20.dp, y = (-6).dp)
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFFBBF24)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF78350F), modifier = Modifier.size(16.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = 6.dp, y = 18.dp)
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Permission Not Enabled", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Color(0xFF0F172A))
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Permission not enabled. Due to device or system differences, if you can't find or modify this permission, just tap [Not Now] to skip. This won't affect normal app usage.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = Color(0xFF334155)
+                )
+                Spacer(Modifier.height(18.dp))
+                Button(
+                    onClick = onContinue,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(23.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
+                ) {
+                    Text("Continue to Enable", fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onNotNow,
+                    enabled = countdown == 0,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(1.dp, if (countdown == 0) BrandPurple else Color(0xFFCBD5E1))
+                ) {
+                    Text(
+                        text = if (countdown > 0) "Not now (${countdown}s)" else "Not now",
+                        color = if (countdown == 0) BrandPurple else Color(0xFF94A3B8)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun UsageSafetyScreen(
     storage: DeviceStorage,
     isFromDashboard: Boolean = false,
@@ -1888,7 +1963,6 @@ fun UsageSafetyScreen(
     var activePerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
     var goEnableDialogPerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
     var notEnabledPerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
-    var notNowCountdown by remember { mutableIntStateOf(5) }
     var requestStartedAtMs by remember { mutableLongStateOf(0L) }
 
     fun refreshGranted() {
@@ -1898,16 +1972,6 @@ fun UsageSafetyScreen(
     LaunchedEffect(Unit) {
         if (!isFromDashboard) {
             storage.hasOpenedUsageSafety = true
-        }
-    }
-
-    LaunchedEffect(notEnabledPerm) {
-        if (notEnabledPerm != null) {
-            notNowCountdown = 5
-            while (notNowCountdown > 0) {
-                delay(1000L)
-                notNowCountdown--
-            }
         }
     }
 
@@ -1930,7 +1994,7 @@ fun UsageSafetyScreen(
                 val pending = activePerm
                 if (pending != null && !pending.isGranted(context) && goEnableDialogPerm == null) {
                     activePerm = null
-                    notEnabledPerm = pending
+                    if (!isFromDashboard) notEnabledPerm = pending
                 } else if (pending != null && pending.isGranted(context)) {
                     activePerm = null
                 }
@@ -1983,129 +2047,34 @@ fun UsageSafetyScreen(
         runtimeLauncher.launch(perm.runtimePermissions(Build.VERSION.SDK_INT))
     }
 
-    val nonDismissible = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
-
     if (goEnableDialogPerm != null) {
         val perm = goEnableDialogPerm!!
-        Dialog(
-            onDismissRequest = {
+        EnablePermissionGoDialog(
+            title = "Enable ${perm.title}",
+            onDismiss = {
                 goEnableDialogPerm = null
-                notEnabledPerm = perm
+                if (!isFromDashboard) notEnabledPerm = perm
             },
-            properties = nonDismissible
-        ) {
-            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        IconButton(
-                            onClick = {
-                                goEnableDialogPerm = null
-                                notEnabledPerm = perm
-                            },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    Icon(Icons.Default.Security, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(44.dp))
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Enable ${perm.title}",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = Color(0xFF0F172A),
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Please enable ${perm.title} in Permissions on the App Info page.",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = Color(0xFF334155),
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    Button(
-                        onClick = {
-                            goEnableDialogPerm = null
-                            openAppInfoFor(perm)
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(23.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-                    ) {
-                        Text("Go", fontWeight = FontWeight.Bold)
-                    }
-                }
+            onGo = {
+                goEnableDialogPerm = null
+                openAppInfoFor(perm)
             }
-        }
+        )
     }
 
-    if (notEnabledPerm != null) {
+    if (notEnabledPerm != null && !isFromDashboard) {
         val perm = notEnabledPerm!!
-        Dialog(
-            onDismissRequest = { notEnabledPerm = null },
-            properties = nonDismissible
-        ) {
-            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, tonalElevation = 6.dp) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        IconButton(onClick = { notEnabledPerm = null }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(44.dp))
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Permission Not Enabled",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = Color(0xFF0F172A)
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Permission not enabled. Due to device or system differences, if you can't find or modify this permission, just tap [Not Now] to skip. This won't affect normal app usage.",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = Color(0xFF334155)
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    Button(
-                        onClick = {
-                            notEnabledPerm = null
-                            goEnableDialogPerm = perm
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(23.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
-                    ) {
-                        Text("Continue to Enable", fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = {
-                            notEnabledPerm = null
-                            storage.skippedPermissions = storage.skippedPermissions + perm.name
-                        },
-                        enabled = notNowCountdown == 0,
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
-                        shape = RoundedCornerShape(22.dp),
-                        border = BorderStroke(1.dp, if (notNowCountdown == 0) BrandPurple else Color(0xFFCBD5E1))
-                    ) {
-                        Text(
-                            text = if (notNowCountdown > 0) "Not now (${notNowCountdown}s)" else "Not now",
-                            color = if (notNowCountdown == 0) BrandPurple else Color(0xFF94A3B8)
-                        )
-                    }
-                }
+        PermissionNotEnabledDialog(
+            onDismiss = { notEnabledPerm = null },
+            onContinue = {
+                notEnabledPerm = null
+                goEnableDialogPerm = perm
+            },
+            onNotNow = {
+                notEnabledPerm = null
+                storage.skippedPermissions = storage.skippedPermissions + perm.name
             }
-        }
+        )
     }
 
     @Composable

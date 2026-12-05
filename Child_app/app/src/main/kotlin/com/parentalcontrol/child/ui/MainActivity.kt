@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
                 var pendingAck by remember { mutableStateOf(storage.getPendingPairAck() != null) }
                 var paired by remember { mutableStateOf(storage.isPairingFinalized()) }
                 var setupStage by remember { mutableStateOf(storage.setupStage) }
+                var ranStartupPermissionCheck by rememberSaveable { mutableStateOf(false) }
                 var ackTransientMessage by remember { mutableStateOf<String?>(null) }
                 var ackManualTrigger by remember { mutableIntStateOf(0) }
                 val client = remember { com.parentalcontrol.child.network.ChildRestClient.instance }
@@ -346,12 +347,37 @@ class MainActivity : ComponentActivity() {
                             recheckAssociation()
                         }
                     )
+                    paired && setupStage != SetupStage.NOT_STARTED && !ranStartupPermissionCheck -> {
+                        InitialSetupScreen(
+                            storage = storage,
+                            initialStage = setupStage,
+                            onStageChanged = { newStage ->
+                                if (newStage != SetupStage.TEMPORARY_FAILURE) {
+                                    ranStartupPermissionCheck = true
+                                }
+                                if (storage.setupStage == SetupStage.COMPLETED) {
+                                    storage.hasCompletedBasicSetup = true
+                                }
+                                storage.setupStage = newStage
+                                setupStage = newStage
+                            },
+                            onRevoked = {
+                                storage.clearPairingSession()
+                                recheckAssociation()
+                            }
+                        )
+                    }
                     paired && setupStage == SetupStage.PERMISSIONS_PENDING -> {
                         PermissionChecklistScreen(
                             storage = storage,
                             onAllConfirmed = {
-                                storage.setupStage = SetupStage.USAGE_SAFETY_PENDING
-                                setupStage = SetupStage.USAGE_SAFETY_PENDING
+                                val next = if (storage.hasCompletedBasicSetup) {
+                                    SetupStage.COMPLETED
+                                } else {
+                                    SetupStage.USAGE_SAFETY_PENDING
+                                }
+                                storage.setupStage = next
+                                setupStage = next
                             }
                         )
                     }
@@ -386,6 +412,7 @@ class MainActivity : ComponentActivity() {
                     paired && setupStage == SetupStage.BASIC_COMPLETE_PENDING -> {
                         BasicSettingCompleteScreen(
                             onComplete = {
+                                storage.hasCompletedBasicSetup = true
                                 storage.setupStage = SetupStage.COMPLETED
                                 setupStage = SetupStage.COMPLETED
                             }
@@ -395,6 +422,11 @@ class MainActivity : ComponentActivity() {
                         val session = storage.getSession()
                         var dashboardSubScreen by remember { mutableStateOf<String?>(null) }
                         when (dashboardSubScreen) {
+                            "basic_permissions" -> PermissionChecklistScreen(
+                                storage = storage,
+                                isFromDashboard = true,
+                                onAllConfirmed = { dashboardSubScreen = null }
+                            )
                             "usage_safety" -> UsageSafetyScreen(
                                 storage = storage,
                                 isFromDashboard = true,
@@ -408,6 +440,7 @@ class MainActivity : ComponentActivity() {
                             else -> if (session != null) {
                                 ChildHomeScreen(
                                     session = session,
+                                    onNavigateToBasicPermissions = { dashboardSubScreen = "basic_permissions" },
                                     onNavigateToUsageSafety = { dashboardSubScreen = "usage_safety" },
                                     onNavigateToHideIcon = { dashboardSubScreen = "hide_icon" }
                                 )

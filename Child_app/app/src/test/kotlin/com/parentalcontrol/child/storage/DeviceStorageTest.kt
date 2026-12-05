@@ -494,6 +494,25 @@ class DeviceStorageTest {
         assertEquals("Not enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(0, 5))
         assertEquals("Partially enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(2, 5))
         assertEquals("All enabled", com.parentalcontrol.child.ui.pairing.computeUsageSafetyStatus(5, 5))
+
+        val noneBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(35, "vivo", emptySet())
+        assertEquals("Not enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(noneBasic))
+
+        val skippedBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet() -
+                com.parentalcontrol.child.ui.pairing.ChildPermissionId.CAMERA,
+            skippedNames = setOf("CAMERA")
+        )
+        assertEquals("Partially enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(skippedBasic))
+
+        val allBasic = com.parentalcontrol.child.ui.pairing.buildPermissionAuditResult(
+            sdkInt = 35,
+            manufacturer = "vivo",
+            grantedItems = com.parentalcontrol.child.ui.pairing.ChildPermissionId.entries.toSet()
+        )
+        assertEquals("All enabled", com.parentalcontrol.child.ui.pairing.computeBasicPermissionsStatus(allBasic))
     }
 
     // In-memory SharedPreferences test implementation

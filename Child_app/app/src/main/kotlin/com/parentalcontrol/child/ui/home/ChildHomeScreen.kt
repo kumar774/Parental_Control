@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -40,15 +41,18 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.parentalcontrol.child.service.ChildMonitoringService
 import com.parentalcontrol.child.service.MonitoringState
 import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceSession
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.ui.pairing.*
+import com.parentalcontrol.child.worker.HeartbeatWorker
 
 @Composable
 fun ChildHomeScreen(
     session: DeviceSession,
+    onNavigateToBasicPermissions: () -> Unit = {},
     onNavigateToUsageSafety: () -> Unit = {},
     onNavigateToHideIcon: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -65,12 +69,23 @@ fun ChildHomeScreen(
 
     var hasViewedKeepRunning by remember { mutableStateOf(storage.hasViewedKeepRunningGuide) }
     var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
+    var basicAudit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
     var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
     val usageSafetyTotal = UsageSafetyPermissionId.entries.size
+
+    LaunchedEffect(Unit) {
+        if (storage.isPairingFinalized()) {
+            runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, ChildMonitoringService::class.java))
+                HeartbeatWorker.schedulePeriodic(context)
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                basicAudit = auditChildPermissions(context, storage)
                 usageSafetyGranted = usageSafetyGrantedCount(context)
                 isIconHidden = storage.isAppIconHidden
             }
@@ -119,24 +134,25 @@ fun ChildHomeScreen(
         ?: session.parentId?.takeIf { it.isNotBlank() }
         ?: "Parent Account"
 
-    val statusText = when (monitoringState) {
-        is MonitoringState.Online, is MonitoringState.LastSeen, is MonitoringState.Paired -> "Working normally"
-        is MonitoringState.Reconnecting -> "Reconnecting..."
-        is MonitoringState.Offline -> "Offline (Queued)"
-        is MonitoringState.CredentialsRevoked -> "Requires attention"
+    val basicPermissionsStatus = computeBasicPermissionsStatus(basicAudit)
+    val allBasicEnabled = basicAudit.visibleItems.all { it in basicAudit.grantedItems }
+    val (statusText, statusBg, statusFg) = when {
+        monitoringState is MonitoringState.CredentialsRevoked ->
+            Triple("Requires attention", Color(0xFFFEE2E2), Color(0xFFB91C1C))
+        !allBasicEnabled ->
+            Triple("Some functions are not enabled", Color(0xFFFEF3C7), Color(0xFFB45309))
+        else ->
+            Triple("Working normally", BrandPurple.copy(alpha = 0.10f), BrandPurple)
     }
 
+    fun permissionStatusColors(status: String): Pair<Color, Color> = when (status) {
+        "All enabled" -> Color(0xFFD1FAE5) to Color(0xFF047857)
+        "Partially enabled" -> Color(0xFFFEF3C7) to Color(0xFFB45309)
+        else -> Color(0xFFF1F5F9) to Color(0xFF64748B)
+    }
+    val (basicBadgeBg, basicBadgeFg) = permissionStatusColors(basicPermissionsStatus)
     val usageSafetyStatus = computeUsageSafetyStatus(usageSafetyGranted, usageSafetyTotal)
-    val usageSafetyBadgeBg = when (usageSafetyStatus) {
-        "All enabled" -> Color(0xFFD1FAE5)
-        "Partially enabled" -> Color(0xFFFEF3C7)
-        else -> Color(0xFFF1F5F9)
-    }
-    val usageSafetyBadgeFg = when (usageSafetyStatus) {
-        "All enabled" -> Color(0xFF047857)
-        "Partially enabled" -> Color(0xFFB45309)
-        else -> Color(0xFF64748B)
-    }
+    val (usageSafetyBadgeBg, usageSafetyBadgeFg) = permissionStatusColors(usageSafetyStatus)
 
     Box(
         modifier = modifier
@@ -230,7 +246,7 @@ fun ChildHomeScreen(
                         Spacer(Modifier.height(2.dp))
                         Text(boundLabel, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
                         Spacer(Modifier.height(6.dp))
-                        StatusPill(text = statusText, bg = BrandPurple.copy(alpha = 0.10f), fg = BrandPurple)
+                        StatusPill(text = statusText, bg = statusBg, fg = statusFg)
                     }
                 }
             }
@@ -267,6 +283,16 @@ fun ChildHomeScreen(
 
             // Manage permissions
             DashboardSectionCard(title = "Manage permissions") {
+                DashboardRowItem(
+                    icon = Icons.Default.VerifiedUser,
+                    iconBg = Color(0xFF10B981),
+                    title = "Basic permissions",
+                    badgeText = basicPermissionsStatus,
+                    badgeBg = basicBadgeBg,
+                    badgeFg = basicBadgeFg,
+                    onClick = onNavigateToBasicPermissions
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
                 DashboardRowItem(
                     icon = Icons.Default.Shield,
                     iconBg = Color(0xFF2563EB),
