@@ -1,5 +1,13 @@
 # Current status and verification ledger
 
+## 2026-12-05 — Child Onboarding Corrections, Server-Side Setup Completion & Permission Sync (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **Schema & APIs (`0029_child_setup_and_permissions.sql`)**: Added 5 backward-compatible columns to `child_devices` (`basic_setup_completed`, `basic_setup_completed_at`, `permission_skip_history`, `permission_status_snapshot`, `permission_reported_at`) with zero new tables. Extended `GET /api/v1/child/setup`, `GET /api/v1/devices`, and `GET /api/v1/devices/:deviceId`; added idempotent `POST /api/v1/child/setup/complete` and change-detected `POST /api/v1/child/permissions` (allowlisted permissions, transition detection without baseline false positives, stale/duplicate rejection).
+- **Child App Corrections & Modularization**:
+  - Split `ChildPairingSuccessScreen.kt` into `permissions/PermissionModels.kt`, `permissions/PermissionManager.kt`, `ui/setup/InitialSetupScreen.kt`, `ui/setup/PermissionChecklistScreen.kt`, `ui/setup/UsageSafetyScreen.kt`, and `ui/setup/BasicSettingCompleteScreen.kt`.
+  - Fixed association-scoped cleanup (`clearPairingSession`, `markPairingRequiresRepair`, `savePairingSessionWithPendingAck`), parent email fallback (`storage.parentEmail ?: "Parent Account"`), stale skip-history removal on confirmed Android grant, OEM auto-start applicability (`NOT_APPLICABLE` vs `AVAILABLE_UNVERIFIABLE` vs explicit `MANUALLY_CONFIRMED`), and pending setup/permission sync via `HeartbeatWorker` & `ChildMonitoringService`.
+- **Verification**: `backend` `tsc --noEmit` (0 errors), `npm run build` (0 errors), `npm test` (`198/198` unit/pg-mem + `22/22` database safety preflight), `Child_app` `:app:testDebugUnitTest :app:assembleDebug` (`BUILD SUCCESSFUL`), `Admin_panel` `npm run build` (`vite build` passed). `Parent_app` build/tests and GitHub Actions CI for final commit pending. Physical Vivo `I2220` (`100.80.27.76:55555`) installed `Child_app` `app-debug.apk` (`Success`; screen was asleep/locked during final post-modularization screenshot capture).
+
 Baseline: `62d061c834bfc9d488bf5923028eaa926ae45310` — PR #11, feat/onboarding-auth-pairing.
 
 The baseline remote run 46598477158 passed 169 unit and 22 database safety tests, and 196/197 real PostgreSQL tests. Test 10b failed on immediate post-unbind state (HTTP 200 before transaction commit). Android and Admin CI passed.

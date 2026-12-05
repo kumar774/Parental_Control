@@ -302,6 +302,13 @@ export const MIGRATION_GUARANTEES: Record<string, ObjectGuarantee[]> = {
       definitionIncludes: ['password_reset', 'password_reset_grant', 'email_verification'],
     },
   ],
+  '0029_child_setup_and_permissions.sql': [
+    { type: 'column', table: 'child_devices', name: 'basic_setup_completed', isNullable: 'NO' },
+    { type: 'column', table: 'child_devices', name: 'basic_setup_completed_at', isNullable: 'YES' },
+    { type: 'column', table: 'child_devices', name: 'permission_skip_history', isNullable: 'NO' },
+    { type: 'column', table: 'child_devices', name: 'permission_status_snapshot', isNullable: 'NO' },
+    { type: 'column', table: 'child_devices', name: 'permission_reported_at', isNullable: 'YES' },
+  ],
 };
 
 export async function checkObjectExists(client: any, obj: ObjectGuarantee): Promise<boolean> {

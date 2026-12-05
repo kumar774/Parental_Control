@@ -1,5 +1,10 @@
 # Development History
 
+## 2026-12-05 — Child Onboarding Corrections, Server-Side Setup Completion & Permission Sync (PR #12)
+
+- **Backend (`0029_child_setup_and_permissions.sql`, `child.routes.ts`, `device.routes.ts`, `migrate.ts`, `ci.yml`)**: Extended `child_devices` with `basic_setup_completed`, `basic_setup_completed_at`, `permission_skip_history`, `permission_status_snapshot`, and `permission_reported_at`. Added `POST /api/v1/child/setup/complete` (idempotent, server-timestamped, decoupled from `/setup/ack`) and `POST /api/v1/child/permissions` (allowlisted validation, stale/duplicate guards, baseline-safe transition detection), and exposed summary fields on `GET /api/v1/child/setup`, `GET /api/v1/devices`, and `GET /api/v1/devices/:deviceId`.
+- **Child App (`PermissionModels.kt`, `PermissionManager.kt`, `ui/setup/*`, `DeviceStorage.kt`, `ChildRestClient.kt`, `ChildHomeScreen.kt`, `HeartbeatWorker.kt`, `ChildMonitoringService.kt`)**: Modularized onboarding/setup screens without UI/flow regression, implemented association-scoped storage cleanup, removed `childName`/`parentId` fallbacks from Parent email display, fixed OEM auto-start applicability & explicit manual confirmation, cleared stale skip entries on confirmed Android grants, and wired pending setup/permission sync.
+
 ## 2026-12-04 — Final Targeted Corrections: Parent Registration & Email Verification Security
 
 - **Mandatory Registration & Resend Installation Proof (`auth.routes.ts`, `login-security.service.ts`, `FastifyRestClient.kt`)**: Enforced `requireVerifiedInstallationProof()` on `POST /register` (`'registration'`) and `POST /resend-verification` (`'email_verification'`), required `installationId` + `proofVerified: true` in `admitRegistrationRequest()` and `installationId` in `admitEmailVerificationSend()`, and unified Android challenge-retry via `executePostWithChallenge()`.

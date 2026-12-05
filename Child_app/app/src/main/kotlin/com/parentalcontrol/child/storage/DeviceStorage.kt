@@ -292,6 +292,18 @@ class DeviceStorage internal constructor(
         refreshToken: String? = null
     ) {
         val editor = prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
+            .remove(KEY_PARENT_EMAIL)
+            .remove(KEY_COMPLETED_BASIC_SETUP)
+            .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
+            .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
+            .remove(KEY_OPENED_USAGE_SAFETY)
+            .remove(KEY_AUTO_PROMPTS_DONE)
+            .remove(KEY_SKIPPED_PERMISSIONS)
+            .remove(KEY_DENIED_ONCE_PERMISSIONS)
+            .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
+            .remove(KEY_PENDING_PERMISSION_SYNC)
+            .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
             .putString(KEY_PARENT_ID, parentId)
@@ -318,6 +330,15 @@ class DeviceStorage internal constructor(
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
             .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
+            .remove(KEY_PARENT_EMAIL)
+            .remove(KEY_COMPLETED_BASIC_SETUP)
+            .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
+            .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
+            .remove(KEY_OPENED_USAGE_SAFETY)
+            .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
+            .remove(KEY_PENDING_PERMISSION_SYNC)
+            .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -341,6 +362,15 @@ class DeviceStorage internal constructor(
         prefs.edit().removeEnrollment().remove("setupStarted").remove(KEY_SETUP_STAGE)
             .remove("policy").remove("acceptedAt").remove(KEY_AUTO_PROMPTS_DONE)
             .remove(KEY_SKIPPED_PERMISSIONS).remove(KEY_DENIED_ONCE_PERMISSIONS)
+            .remove(KEY_PARENT_EMAIL)
+            .remove(KEY_COMPLETED_BASIC_SETUP)
+            .remove(KEY_BASIC_SETUP_SERVER_CONFIRMED)
+            .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
+            .remove(KEY_OPENED_USAGE_SAFETY)
+            .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
+            .remove(KEY_PENDING_PERMISSION_SYNC)
+            .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
             .remove(KEY_DEVICE_ID)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
@@ -465,6 +495,30 @@ class DeviceStorage internal constructor(
             check(prefs.edit().putBoolean(KEY_COMPLETED_BASIC_SETUP, value).commit())
         }
 
+    var basicSetupCompletedServerConfirmed: Boolean
+        get() = prefs.getBoolean(KEY_BASIC_SETUP_SERVER_CONFIRMED, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_BASIC_SETUP_SERVER_CONFIRMED, value).commit())
+        }
+
+    var pendingSetupCompleteSync: Boolean
+        get() = prefs.getBoolean(KEY_PENDING_SETUP_COMPLETE_SYNC, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_PENDING_SETUP_COMPLETE_SYNC, value).commit())
+        }
+
+    var pendingPermissionSync: Boolean
+        get() = prefs.getBoolean(KEY_PENDING_PERMISSION_SYNC, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_PENDING_PERMISSION_SYNC, value).commit())
+        }
+
+    var lastSyncedPermissionHash: String?
+        get() = prefs.getString(KEY_LAST_SYNCED_PERMISSION_HASH, null)
+        set(value) {
+            check(prefs.edit().putString(KEY_LAST_SYNCED_PERMISSION_HASH, value).commit())
+        }
+
     companion object {
         const val POLICY_VERSION = "v1.0"
         private const val TAG = "DeviceStorage"
@@ -491,6 +545,10 @@ class DeviceStorage internal constructor(
         const val KEY_VIEWED_KEEP_RUNNING_GUIDE = "viewed_keep_running_guide"
         const val KEY_PARENT_EMAIL = "parent_email"
         const val KEY_COMPLETED_BASIC_SETUP = "completed_basic_setup"
+        const val KEY_BASIC_SETUP_SERVER_CONFIRMED = "basic_setup_server_confirmed"
+        const val KEY_PENDING_SETUP_COMPLETE_SYNC = "pending_setup_complete_sync"
+        const val KEY_PENDING_PERMISSION_SYNC = "pending_permission_sync"
+        const val KEY_LAST_SYNCED_PERMISSION_HASH = "last_synced_permission_hash"
 
         @Volatile
         private var instance: DeviceStorage? = null

@@ -16,6 +16,7 @@
 - Enrollment credentials are delivered only for the current authorized enrollment. Manual enrollment requires an existing Parent-initiated session; the existing permanent code UI remains unchanged. Temporary delivery capabilities are scoped to the session, and only digests are persisted in the database. No recovery-code mechanism or new database structure is introduced.
 - Obsolete WebAuthn restore tables (`child_device_restore_credentials`, `child_restore_challenges`) are retired via migration `0020`.
 - Child policy consent is recorded separately from parent supervision consent (`child_device_consents`).
+- **Child Basic Setup & Permission Sync (`0029_child_setup_and_permissions.sql`)**: Server-authoritative Child basic setup completion (`child_devices.basic_setup_completed`, `basic_setup_completed_at`, `POST /api/v1/child/setup/complete`) is decoupled from enrollment ACK (`/child/setup/ack`). Android remains the source of truth for actual permission grants (`PermissionManager.kt`), while `POST /api/v1/child/permissions` records association-scoped skip history and change-detected permission snapshots (`permission_status_snapshot`, `permission_reported_at`).
 
 ## Local Rules
 

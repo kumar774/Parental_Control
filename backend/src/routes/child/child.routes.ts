@@ -325,18 +325,255 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     return ackChildWithDeviceAuth(device.id, device.parentId, body.data.sessionId);
   });
 
-  app.get('/setup', {preHandler:[requireChildDeviceAuth]}, async request => {
+  const ALLOWED_CHILD_PERMISSIONS = [
+    'ACCESSIBILITY',
+    'OVERLAY',
+    'CAMERA',
+    'MICROPHONE',
+    'NOTIFICATIONS_ACCESS',
+    'LOCATION',
+    'ACTIVITY_RECOGNITION',
+    'BATTERY_OPTIMIZATION',
+    'AUTO_START',
+    'DEVICE_ADMIN',
+    'CALL_LOGS',
+    'PHONE',
+    'CONTACTS',
+    'SMS',
+    'STORAGE',
+  ] as const;
+
+  const permissionEntrySchema = z.object({
+    permission: z.enum(ALLOWED_CHILD_PERMISSIONS),
+    applicability: z.enum(['APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN']),
+    grantStatus: z.enum(['GRANTED', 'DENIED', 'UNKNOWN', 'MANUALLY_CONFIRMED']),
+    skippedDuringSetup: z.boolean(),
+    verificationType: z.enum(['ANDROID_SYSTEM', 'OEM_SETTINGS', 'MANUAL_CONFIRMATION', 'NOT_APPLICABLE']),
+  });
+
+  app.get('/setup', { preHandler: [requireChildDeviceAuth] }, async (request) => {
+    const device = request.childDevice!;
     const [parent] = await db
       .select({ email: parentUsers.email })
       .from(parentUsers)
-      .where(eq(parentUsers.id, request.childDevice!.parentId))
+      .where(eq(parentUsers.id, device.parentId))
+      .limit(1);
+    const [deviceRow] = await db
+      .select({
+        basicSetupCompleted: childDevices.basicSetupCompleted,
+        basicSetupCompletedAt: childDevices.basicSetupCompletedAt,
+        permissionSkipHistory: childDevices.permissionSkipHistory,
+        permissionReportedAt: childDevices.permissionReportedAt,
+      })
+      .from(childDevices)
+      .where(and(eq(childDevices.id, device.id), eq(childDevices.parentId, device.parentId), eq(childDevices.isUnpaired, false)))
       .limit(1);
     return {
       status: 'associated',
-      deviceId: request.childDevice!.id,
-      parentId: request.childDevice!.parentId,
+      deviceId: device.id,
+      parentId: device.parentId,
       parentEmail: parent?.email ?? null,
+      basicSetupCompleted: deviceRow?.basicSetupCompleted ?? false,
+      basicSetupCompletedAt: deviceRow?.basicSetupCompletedAt ? deviceRow.basicSetupCompletedAt.toISOString() : null,
+      skippedPermissions: Array.isArray(deviceRow?.permissionSkipHistory) ? deviceRow.permissionSkipHistory : [],
+      permissionReportedAt: deviceRow?.permissionReportedAt ? deviceRow.permissionReportedAt.toISOString() : null,
     };
+  });
+
+  app.post('/setup/complete', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
+    const bodySchema = z.object({
+      skippedPermissions: z.array(z.enum(ALLOWED_CHILD_PERMISSIONS)).max(20).optional(),
+    });
+    const parsed = bodySchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ code: 'INVALID_SETUP_PAYLOAD', message: 'Invalid setup completion payload' });
+    }
+    const device = request.childDevice!;
+    return db.transaction(async (tx) => {
+      const [parent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, device.parentId), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!parent) return reply.code(403).send({ code: 'PARENT_INACTIVE', message: 'Parent account is no longer active' });
+
+      const [activeDevice] = await tx
+        .select({
+          id: childDevices.id,
+          basicSetupCompleted: childDevices.basicSetupCompleted,
+          basicSetupCompletedAt: childDevices.basicSetupCompletedAt,
+          permissionSkipHistory: childDevices.permissionSkipHistory,
+        })
+        .from(childDevices)
+        .where(and(eq(childDevices.id, device.id), eq(childDevices.parentId, device.parentId), eq(childDevices.isUnpaired, false)))
+        .for('update')
+        .limit(1);
+      if (!activeDevice) {
+        return reply.code(403).send({ code: 'ASSOCIATION_REVOKED', message: 'Device association is no longer active' });
+      }
+
+      const completedAt = activeDevice.basicSetupCompletedAt ?? new Date();
+      const skipList = parsed.data.skippedPermissions
+        ? Array.from(new Set(parsed.data.skippedPermissions)).sort()
+        : (Array.isArray(activeDevice.permissionSkipHistory) ? activeDevice.permissionSkipHistory : []);
+
+      await tx
+        .update(childDevices)
+        .set({
+          basicSetupCompleted: true,
+          basicSetupCompletedAt: completedAt,
+          permissionSkipHistory: skipList,
+        })
+        .where(eq(childDevices.id, activeDevice.id));
+
+      return {
+        status: 'ok',
+        deviceId: activeDevice.id,
+        basicSetupCompleted: true,
+        basicSetupCompletedAt: completedAt.toISOString(),
+        skippedPermissions: skipList,
+      };
+    });
+  });
+
+  app.post('/permissions', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {
+    const bodySchema = z.object({
+      clientReportedAtMs: z.number().int().nonnegative().optional(),
+      skippedPermissions: z.array(z.enum(ALLOWED_CHILD_PERMISSIONS)).max(20).optional(),
+      permissions: z.array(permissionEntrySchema).min(1).max(20),
+    });
+    const parsed = bodySchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.code(400).send({ code: 'INVALID_PERMISSION_REPORT', message: 'Malformed permission report payload' });
+    }
+    const entries = parsed.data.permissions;
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      if (seen.has(entry.permission)) {
+        return reply.code(400).send({ code: 'DUPLICATE_PERMISSION_ENTRY', message: `Duplicate permission: ${entry.permission}` });
+      }
+      seen.add(entry.permission);
+    }
+
+    const device = request.childDevice!;
+    return db.transaction(async (tx) => {
+      const [parent] = await tx.select({ id: parentUsers.id }).from(parentUsers)
+        .where(and(eq(parentUsers.id, device.parentId), eq(parentUsers.status, 'active'))).for('update').limit(1);
+      if (!parent) return reply.code(403).send({ code: 'PARENT_INACTIVE', message: 'Parent account is no longer active' });
+
+      const [activeDevice] = await tx
+        .select({
+          id: childDevices.id,
+          permissionStatusSnapshot: childDevices.permissionStatusSnapshot,
+          permissionSkipHistory: childDevices.permissionSkipHistory,
+          permissionReportedAt: childDevices.permissionReportedAt,
+        })
+        .from(childDevices)
+        .where(and(eq(childDevices.id, device.id), eq(childDevices.parentId, device.parentId), eq(childDevices.isUnpaired, false)))
+        .for('update')
+        .limit(1);
+      if (!activeDevice) {
+        return reply.code(403).send({ code: 'ASSOCIATION_REVOKED', message: 'Device association is no longer active' });
+      }
+
+      if (
+        parsed.data.clientReportedAtMs !== undefined &&
+        activeDevice.permissionReportedAt &&
+        parsed.data.clientReportedAtMs + 5000 < activeDevice.permissionReportedAt.getTime()
+      ) {
+        return {
+          status: 'stale_ignored',
+          changed: false,
+          transitions: [],
+          permissionReportedAt: activeDevice.permissionReportedAt.toISOString(),
+        };
+      }
+
+      const sortedEntries = [...entries].sort((a, b) => a.permission.localeCompare(b.permission));
+      const nextSkipHistory = parsed.data.skippedPermissions
+        ? Array.from(new Set(parsed.data.skippedPermissions)).sort()
+        : sortedEntries.filter((e) => e.skippedDuringSetup && e.grantStatus !== 'GRANTED').map((e) => e.permission);
+
+      const prevSnapshot = (activeDevice.permissionStatusSnapshot || {}) as {
+        entries?: Array<{
+          permission: string;
+          applicability: string;
+          grantStatus: string;
+          skippedDuringSetup: boolean;
+          verificationType?: string | null;
+        }>;
+      };
+      const prevEntries = Array.isArray(prevSnapshot.entries) ? prevSnapshot.entries : [];
+      const prevMap = new Map(prevEntries.map((e) => [e.permission, e]));
+
+      const isBaseline = prevEntries.length === 0;
+      const transitions: Array<{ permission: string; transition: 'ENABLED' | 'DISABLED' }> = [];
+      if (!isBaseline) {
+        for (const next of sortedEntries) {
+          const prev = prevMap.get(next.permission);
+          if (!prev) continue;
+          if (prev.applicability !== 'APPLICABLE' || next.applicability !== 'APPLICABLE') continue;
+          if (prev.grantStatus === 'GRANTED' && next.grantStatus === 'DENIED') {
+            transitions.push({ permission: next.permission, transition: 'DISABLED' });
+          } else if (prev.grantStatus === 'DENIED' && next.grantStatus === 'GRANTED') {
+            transitions.push({ permission: next.permission, transition: 'ENABLED' });
+          }
+        }
+      }
+
+      const nextSnapshot = {
+        entries: sortedEntries,
+        hasBaseline: true,
+      };
+      const prevSkips = Array.isArray(activeDevice.permissionSkipHistory) ? activeDevice.permissionSkipHistory : [];
+      // PostgreSQL jsonb reorders object keys lexicographically, so compare fields explicitly rather than raw JSON.stringify
+      const entriesMatch =
+        prevEntries.length === sortedEntries.length &&
+        sortedEntries.every((next, i) => {
+          const prev = prevEntries[i];
+          return (
+            prev !== undefined &&
+            prev.permission === next.permission &&
+            prev.applicability === next.applicability &&
+            prev.grantStatus === next.grantStatus &&
+            Boolean(prev.skippedDuringSetup) === Boolean(next.skippedDuringSetup) &&
+            (prev.verificationType ?? null) === (next.verificationType ?? null)
+          );
+        });
+      const skipsMatch =
+        prevSkips.length === nextSkipHistory.length &&
+        nextSkipHistory.every((s, i) => prevSkips[i] === s);
+      const unchanged = entriesMatch && skipsMatch;
+
+      if (unchanged && activeDevice.permissionReportedAt) {
+        return {
+          status: 'ok',
+          changed: false,
+          transitions: [],
+          permissionReportedAt: activeDevice.permissionReportedAt.toISOString(),
+        };
+      }
+
+      const reportedAt = new Date();
+      const a11yEntry = sortedEntries.find((e) => e.permission === 'ACCESSIBILITY');
+      const adminEntry = sortedEntries.find((e) => e.permission === 'DEVICE_ADMIN');
+      const updateFields: Record<string, any> = {
+        permissionStatusSnapshot: nextSnapshot,
+        permissionSkipHistory: nextSkipHistory,
+        permissionReportedAt: reportedAt,
+      };
+      if (a11yEntry && a11yEntry.applicability === 'APPLICABLE') {
+        updateFields.accessibilityHealthy = a11yEntry.grantStatus === 'GRANTED';
+      }
+      if (adminEntry && adminEntry.applicability === 'APPLICABLE') {
+        updateFields.deviceAdminActive = adminEntry.grantStatus === 'GRANTED';
+      }
+
+      await tx.update(childDevices).set(updateFields).where(eq(childDevices.id, activeDevice.id));
+      return {
+        status: 'ok',
+        changed: true,
+        transitions,
+        permissionReportedAt: reportedAt.toISOString(),
+      };
+    });
   });
 
   app.post('/consent', { preHandler: [requireChildDeviceAuth] }, async (request, reply) => {

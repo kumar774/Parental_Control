@@ -75,7 +75,7 @@
         </activity-alias>
 
         <activity
-            android:name=".ui.pairing.AccessibilityGuideActivity"
+            android:name=".ui.setup.AccessibilityGuideActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

@@ -2,6 +2,7 @@ package com.parentalcontrol.child.network
 
 import android.os.Build
 import com.parentalcontrol.child.storage.DeviceStorage
+import com.parentalcontrol.child.storage.SetupStage
 import com.parentalcontrol.child.storage.Enrollment
 import java.io.IOException
 import java.time.Instant
@@ -496,6 +497,29 @@ class ChildRestClient(
                         json.optionalText("parentEmail")?.takeIf { it.isNotBlank() }?.let { email ->
                             storage.parentEmail = email
                         }
+                        val serverCompleted = json.optBoolean("basicSetupCompleted", false)
+                        val serverSkips = buildSet {
+                            val arr = json.optJSONArray("skippedPermissions")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                                }
+                            }
+                        }
+                        if (storage.skippedPermissions.isEmpty() && serverSkips.isNotEmpty()) {
+                            storage.skippedPermissions = serverSkips
+                        }
+                        if (serverCompleted) {
+                            storage.basicSetupCompletedServerConfirmed = true
+                            storage.pendingSetupCompleteSync = false
+                            storage.hasCompletedBasicSetup = true
+                            if (storage.setupStage != SetupStage.COMPLETED) {
+                                storage.setupStage = SetupStage.COMPLETED
+                            }
+                        } else if (storage.hasCompletedBasicSetup) {
+                            storage.pendingSetupCompleteSync = true
+                            completeBasicSetup(storage)
+                        }
                         AssociationCheckOutcome.Associated
                     } else {
                         AssociationCheckOutcome.TransientError(200, "Unexpected association verification response.")
@@ -553,6 +577,54 @@ class ChildRestClient(
 
     suspend fun checkAssociation(storage: DeviceStorage): Boolean =
         verifyAssociation(storage) is AssociationCheckOutcome.Associated
+
+    suspend fun completeBasicSetup(storage: DeviceStorage): Boolean = withContext(Dispatchers.IO) {
+        if (!storage.isPairingFinalized()) return@withContext false
+        try {
+            val body = JSONObject().apply {
+                put("skippedPermissions", org.json.JSONArray(storage.skippedPermissions.toList()))
+            }.toString()
+            val response = authenticated(storage, "/api/v1/child/setup/complete", body)
+            if (response.code == 200) {
+                val json = JSONObject(response.body)
+                if (json.optBoolean("basicSetupCompleted", false)) {
+                    storage.basicSetupCompletedServerConfirmed = true
+                    storage.pendingSetupCompleteSync = false
+                    storage.hasCompletedBasicSetup = true
+                    return@withContext true
+                }
+            }
+            storage.pendingSetupCompleteSync = true
+            false
+        } catch (_: Exception) {
+            storage.pendingSetupCompleteSync = true
+            false
+        }
+    }
+
+    suspend fun syncPermissionSnapshot(
+        storage: DeviceStorage,
+        payloadJson: String,
+        snapshotHash: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!storage.isPairingFinalized()) return@withContext false
+        if (!storage.pendingPermissionSync && storage.lastSyncedPermissionHash == snapshotHash) {
+            return@withContext true
+        }
+        try {
+            val response = authenticated(storage, "/api/v1/child/permissions", payloadJson)
+            if (response.code == 200) {
+                storage.lastSyncedPermissionHash = snapshotHash
+                storage.pendingPermissionSync = false
+                return@withContext true
+            }
+            storage.pendingPermissionSync = true
+            false
+        } catch (_: Exception) {
+            storage.pendingPermissionSync = true
+            false
+        }
+    }
 
     /**
      * Check status of a genuine server-issued pairing session using scoped polling token.

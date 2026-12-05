@@ -129,6 +129,12 @@ class ChildMonitoringService : Service() {
                     storage.saveLastSeen(now)
                     MonitoringStateManager.updateState(MonitoringState.Online)
                     MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
+                    if (storage.pendingSetupCompleteSync) {
+                        ChildRestClient.instance.completeBasicSetup(storage)
+                    }
+                    runCatching {
+                        com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
+                    }
                 }
                 is HeartbeatOutcome.TokenExpiredOrRevoked -> {
                     Log.w(TAG, "Initial heartbeat rejected with ${outcome.statusCode}. Attempting token refresh...")

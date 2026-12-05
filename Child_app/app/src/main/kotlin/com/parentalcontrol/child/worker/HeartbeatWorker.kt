@@ -70,6 +70,12 @@ class HeartbeatWorker(
                     storage.saveLastSeen(now)
                     MonitoringStateManager.updateState(MonitoringState.Online)
                     MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
+                    if (storage.pendingSetupCompleteSync) {
+                        ChildRestClient.instance.completeBasicSetup(storage)
+                    }
+                    runCatching {
+                        com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
+                    }
                     Result.success()
                 }
                 is HeartbeatOutcome.TokenExpiredOrRevoked -> {

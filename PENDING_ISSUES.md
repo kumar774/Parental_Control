@@ -1,5 +1,8 @@
 # Pending issues
 
+- Real PostgreSQL `test:real-pg` (including Test 21 in `real-pairing-and-consent.test.ts`) and GitHub Actions CI run for the final `feat/child-onboarding-permissions-dashboard` commit need to complete and pass on CI.
+- Physical device end-to-end re-verification of fresh QR/manual pairing, Clear Data/reinstall reconciliation, and unpair/re-pair with Parent A -> Parent B on unlocked Vivo `I2220` (final post-modularization `app-debug.apk` installed cleanly while device screen was asleep).
+- Parent App Dashboard UI consumption of `permissionStatusSnapshot` / permission-change alert notifications (backend summary & transition detection are in place; Parent UI alerts remain a subsequent task).
 - Verify exact final SHA in GitHub Actions; baseline had one real PostgreSQL failure in cross-family reassignment following unbind. The immediate database assertion remains unchanged.
 - Verify physical Android QR and manual enrollment, existing-device startup, Clear Data/reinstall, and authorized unbind/revoke with before/after synthetic database records. No physical or persistent database access in the direct GitHub correction environment.
 - Full authenticated restoration after complete trusted-credential loss remains blocked under the owner's constraints. Recognition and routing are separate from authentication. Do not add recovery codes, Parent recovery UI, or identifier-only authentication.

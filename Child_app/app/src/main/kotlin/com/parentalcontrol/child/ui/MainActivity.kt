@@ -23,6 +23,9 @@ import com.parentalcontrol.child.network.AckOutcome
 import com.parentalcontrol.child.network.AckRetryResult
 import com.parentalcontrol.child.network.AssociationCheckOutcome
 import com.parentalcontrol.child.network.PairAckRetryManager
+import com.parentalcontrol.child.network.ChildRestClient
+import com.parentalcontrol.child.permissions.hasAnyUsageSafetyPermissionGranted
+import com.parentalcontrol.child.permissions.syncPermissionsWithBackend
 import com.parentalcontrol.child.service.ChildMonitoringService
 import com.parentalcontrol.child.service.MonitoringState
 import com.parentalcontrol.child.service.MonitoringStateManager
@@ -31,6 +34,7 @@ import com.parentalcontrol.child.storage.PairingStatus
 import com.parentalcontrol.child.storage.SetupStage
 import com.parentalcontrol.child.ui.home.ChildHomeScreen
 import com.parentalcontrol.child.ui.pairing.*
+import com.parentalcontrol.child.ui.setup.*
 import com.parentalcontrol.child.worker.HeartbeatWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -413,8 +417,13 @@ class MainActivity : ComponentActivity() {
                         BasicSettingCompleteScreen(
                             onComplete = {
                                 storage.hasCompletedBasicSetup = true
+                                storage.pendingSetupCompleteSync = true
                                 storage.setupStage = SetupStage.COMPLETED
                                 setupStage = SetupStage.COMPLETED
+                                coroutineScope.launch {
+                                    ChildRestClient.instance.completeBasicSetup(storage)
+                                    syncPermissionsWithBackend(this@MainActivity, storage)
+                                }
                             }
                         )
                     }

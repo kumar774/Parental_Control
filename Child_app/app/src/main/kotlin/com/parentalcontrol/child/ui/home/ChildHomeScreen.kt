@@ -41,13 +41,16 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.parentalcontrol.child.permissions.*
 import com.parentalcontrol.child.service.ChildMonitoringService
 import com.parentalcontrol.child.service.MonitoringState
 import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceSession
 import com.parentalcontrol.child.storage.DeviceStorage
-import com.parentalcontrol.child.ui.pairing.*
+import com.parentalcontrol.child.ui.pairing.BrandPurple
+import com.parentalcontrol.child.ui.setup.KeepaliveGuideDialog
 import com.parentalcontrol.child.worker.HeartbeatWorker
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChildHomeScreen(
@@ -73,12 +76,14 @@ fun ChildHomeScreen(
     var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
     val usageSafetyTotal = UsageSafetyPermissionId.entries.size
 
+    val coroutineScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         if (storage.isPairingFinalized()) {
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, ChildMonitoringService::class.java))
                 HeartbeatWorker.schedulePeriodic(context)
             }
+            syncPermissionsWithBackend(context, storage)
         }
     }
 
@@ -88,6 +93,9 @@ fun ChildHomeScreen(
                 basicAudit = auditChildPermissions(context, storage)
                 usageSafetyGranted = usageSafetyGrantedCount(context)
                 isIconHidden = storage.isAppIconHidden
+                if (storage.isPairingFinalized()) {
+                    coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -129,10 +137,7 @@ fun ChildHomeScreen(
         )
     }
 
-    val boundLabel = storage.parentEmail?.takeIf { it.isNotBlank() }
-        ?: session.childName?.takeIf { it.isNotBlank() }
-        ?: session.parentId?.takeIf { it.isNotBlank() }
-        ?: "Parent Account"
+    val boundLabel = storage.parentEmail?.takeIf { it.isNotBlank() } ?: "Parent Account"
 
     val basicPermissionsStatus = computeBasicPermissionsStatus(basicAudit)
     val allBasicEnabled = basicAudit.visibleItems.all { it in basicAudit.grantedItems }
