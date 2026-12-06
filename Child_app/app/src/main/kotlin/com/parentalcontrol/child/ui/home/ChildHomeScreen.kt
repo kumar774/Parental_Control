@@ -69,10 +69,14 @@ fun ChildHomeScreen(
     var moreDialogType by remember { mutableStateOf<String?>(null) }
     var showKeepaliveGuide by remember { mutableStateOf(false) }
     var showLivePainting by remember { mutableStateOf(false) }
+    var showScreenTimeDisclosure by remember { mutableStateOf(false) }
 
     var hasViewedKeepRunning by remember { mutableStateOf(storage.hasViewedKeepRunningGuide) }
     var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
     var basicAudit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
+    var ownNotificationsEnabled by remember { mutableStateOf(isOwnNotificationsEnabled(context)) }
+    var usageAccessAuthorized by remember { mutableStateOf(storage.isUsageAccessAuthorized) }
+    var screenTimeSummary by remember { mutableStateOf(queryDailyScreenTimeSummary(context, storage)) }
     var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
     val usageSafetyTotal = remember(context) { com.parentalcontrol.child.permissions.applicableUsageSafetyItems(context).size }
 
@@ -91,6 +95,9 @@ fun ChildHomeScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 basicAudit = auditChildPermissions(context, storage)
+                ownNotificationsEnabled = isOwnNotificationsEnabled(context)
+                usageAccessAuthorized = storage.isUsageAccessAuthorized
+                screenTimeSummary = queryDailyScreenTimeSummary(context, storage)
                 usageSafetyGranted = usageSafetyGrantedCount(context)
                 isIconHidden = storage.isAppIconHidden
                 if (storage.isPairingFinalized()) {
@@ -110,6 +117,37 @@ fun ChildHomeScreen(
     if (showKeepaliveGuide) {
         KeepaliveGuideScreen(onBack = { showKeepaliveGuide = false })
         return
+    }
+
+    if (showScreenTimeDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showScreenTimeDisclosure = false },
+            title = { Text("Enable Daily Screen Time", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Child Guard can calculate an aggregate daily screen-time total (minutes used today) using Android Usage Access. " +
+                        "Individual app names, browsing history, and personal content are not collected."
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showScreenTimeDisclosure = false }) {
+                    Text("Cancel")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showScreenTimeDisclosure = false
+                        storage.isUsageAccessAuthorized = true
+                        usageAccessAuthorized = true
+                        basicAudit = auditChildPermissions(context, storage)
+                        safeLaunchSettingsIntentResult(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    }
+                ) {
+                    Text("Enable & Grant Access", color = BrandPurple)
+                }
+            }
+        )
     }
 
     if (moreDialogType != null) {
@@ -307,6 +345,17 @@ fun ChildHomeScreen(
                     badgeFg = usageSafetyBadgeFg,
                     onClick = onNavigateToUsageSafety
                 )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                DashboardRowItem(
+                    icon = Icons.Default.Notifications,
+                    iconBg = Color(0xFF8B5CF6),
+                    title = "App notifications",
+                    subtitle = "Supervision status and setup alerts",
+                    badgeText = if (ownNotificationsEnabled) "Enabled" else "Disabled",
+                    badgeBg = if (ownNotificationsEnabled) Color(0xFFD1FAE5) else Color(0xFFF1F5F9),
+                    badgeFg = if (ownNotificationsEnabled) Color(0xFF047857) else Color(0xFF64748B),
+                    onClick = { openAppNotificationSettingsResult(context) }
+                )
             }
 
             Spacer(Modifier.height(14.dp))
@@ -333,6 +382,33 @@ fun ChildHomeScreen(
                     iconBg = BrandPurple,
                     title = "Live Painting",
                     onClick = { showLivePainting = true }
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                val screenTimeSubtitle = when {
+                    !usageAccessAuthorized -> "Tap to review disclosure & enable aggregate total"
+                    screenTimeSummary != null -> "Total today: ${screenTimeSummary!!.totalMinutesToday} min (${screenTimeSummary!!.activeAppsToday} apps)"
+                    else -> "Usage Access permission required in Settings"
+                }
+                val (stBadgeText, stBadgeBg, stBadgeFg) = when {
+                    !usageAccessAuthorized -> Triple("Off", Color(0xFFF1F5F9), Color(0xFF64748B))
+                    screenTimeSummary != null -> Triple("Active", Color(0xFFD1FAE5), Color(0xFF047857))
+                    else -> Triple("Permission required", Color(0xFFFEF3C7), Color(0xFFB45309))
+                }
+                DashboardRowItem(
+                    icon = Icons.Default.AccessTime,
+                    iconBg = Color(0xFF0EA5E9),
+                    title = "Daily screen time",
+                    subtitle = screenTimeSubtitle,
+                    badgeText = stBadgeText,
+                    badgeBg = stBadgeBg,
+                    badgeFg = stBadgeFg,
+                    onClick = {
+                        if (!usageAccessAuthorized) {
+                            showScreenTimeDisclosure = true
+                        } else {
+                            safeLaunchSettingsIntentResult(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        }
+                    }
                 )
             }
 

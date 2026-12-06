@@ -503,13 +503,60 @@ class DeviceStorageTest {
         )
         assertTrue(audit.allRequiredHandled)
         assertEquals("All enabled", com.parentalcontrol.child.permissions.computeBasicPermissionsStatus(audit))
-        val appNotifGroup = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "App Notifications" }
-        assertTrue(appNotifGroup.description.contains("supervision status"))
-        assertTrue(com.parentalcontrol.child.permissions.filterChecklistGroupItems(appNotifGroup, audit, isFromDashboard = false).isEmpty())
-        assertEquals(
-            listOf(com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS),
-            com.parentalcontrol.child.permissions.filterChecklistGroupItems(appNotifGroup, audit, isFromDashboard = true)
+        assertTrue(
+            com.parentalcontrol.child.permissions.PERMISSION_GROUPS.none {
+                com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS in it.items
+            }
         )
+        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
+        assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS in audit.requiredItems)
+    }
+
+    @Test
+    fun testUsageAccessAuthorizationPersistenceAndAssociationReset() {
+        assertFalse(deviceStorage.isUsageAccessAuthorized)
+        deviceStorage.isUsageAccessAuthorized = true
+        assertTrue(DeviceStorage.createForTesting(mockSharedPreferences).isUsageAccessAuthorized)
+
+        val unauthorizedAudit = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+            profile = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
+                sdkInt = 35,
+                manufacturer = "Google",
+                hasAutoStartSetting = false,
+                isUsageAccessFeatureEnabled = true,
+                isUsageAccessAuthorized = false
+            ),
+            grantedItems = setOf(
+                com.parentalcontrol.child.permissions.ChildPermissionId.ACCESSIBILITY,
+                com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
+                com.parentalcontrol.child.permissions.ChildPermissionId.NOTIFICATIONS_ACCESS,
+                com.parentalcontrol.child.permissions.ChildPermissionId.BATTERY_OPTIMIZATION,
+                com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN
+            )
+        )
+        assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in unauthorizedAudit.visibleItems)
+        assertTrue(unauthorizedAudit.allRequiredHandled)
+
+        val authorizedDenied = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+            profile = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
+                sdkInt = 35,
+                manufacturer = "Google",
+                hasAutoStartSetting = false,
+                isUsageAccessFeatureEnabled = true,
+                isUsageAccessAuthorized = true
+            ),
+            grantedItems = emptySet()
+        )
+        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in authorizedDenied.visibleItems)
+        assertFalse(authorizedDenied.isItemSatisfied(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS))
+        val usageLimits = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "Usage Limits" }
+        assertTrue(
+            com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in
+                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, authorizedDenied, isFromDashboard = true)
+        )
+
+        deviceStorage.clearPairingSession()
+        assertFalse(deviceStorage.isUsageAccessAuthorized)
     }
 
     @Test

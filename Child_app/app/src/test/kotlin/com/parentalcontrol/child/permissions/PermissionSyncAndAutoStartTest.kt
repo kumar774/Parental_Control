@@ -388,12 +388,9 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.POST_NOTIFICATIONS in buildAutoPromptQueue(audit))
 
         val bgGroup = PERMISSION_GROUPS.first { it.title == "Keep running in the background" }
-        val appNotificationsGroup = PERMISSION_GROUPS.first { it.title == "App Notifications" }
         assertFalse(ChildPermissionId.POST_NOTIFICATIONS in bgGroup.items)
-        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), appNotificationsGroup.items)
+        assertTrue(PERMISSION_GROUPS.none { ChildPermissionId.POST_NOTIFICATIONS in it.items })
         assertTrue(filterChecklistGroupItems(bgGroup, audit, isFromDashboard = false).isEmpty())
-        assertTrue(filterChecklistGroupItems(appNotificationsGroup, audit, isFromDashboard = false).isEmpty())
-        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), filterChecklistGroupItems(appNotificationsGroup, audit, isFromDashboard = true))
         assertTrue(filterChecklistGroupItems(bgGroup, audit, isFromDashboard = true).isEmpty())
 
         // Unimplemented hardware features stay excluded even when hardware exists
@@ -407,11 +404,9 @@ class PermissionSyncAndAutoStartTest {
     @Test
     fun notificationCapabilitiesRemainIndependentAcrossApi32AndApi33() {
         val bgGroup = PERMISSION_GROUPS.first { it.title == "Keep running in the background" }
-        val appNotificationsGroup = PERMISSION_GROUPS.first { it.title == "App Notifications" }
         val syncNotificationsGroup = PERMISSION_GROUPS.first { it.title == "Sync Notifications" }
         assertEquals(listOf(ChildPermissionId.NOTIFICATIONS_ACCESS), syncNotificationsGroup.items)
-        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), appNotificationsGroup.items)
-        assertFalse(ChildPermissionId.POST_NOTIFICATIONS in bgGroup.items)
+        assertTrue(PERMISSION_GROUPS.none { ChildPermissionId.POST_NOTIFICATIONS in it.items })
         val otherRequired = setOf(
             ChildPermissionId.ACCESSIBILITY,
             ChildPermissionId.OVERLAY,
@@ -424,7 +419,6 @@ class PermissionSyncAndAutoStartTest {
         val api32Audit = buildPermissionAuditResult(profile = api32Profile, grantedItems = otherRequired)
         assertFalse(ChildPermissionId.POST_NOTIFICATIONS in api32Audit.visibleItems)
         assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in api32Audit.requiredItems)
-        assertTrue(filterChecklistGroupItems(appNotificationsGroup, api32Audit, isFromDashboard = true).isEmpty())
         assertEquals("Partially enabled", computeBasicPermissionsStatus(api32Audit))
 
         // API 33: POST_NOTIFICATIONS granted alone does not satisfy NOTIFICATIONS_ACCESS
@@ -434,8 +428,8 @@ class PermissionSyncAndAutoStartTest {
             grantedItems = otherRequired + ChildPermissionId.POST_NOTIFICATIONS
         )
         assertFalse(ChildPermissionId.NOTIFICATIONS_ACCESS in postOnlyAudit.grantedItems)
+        assertTrue(ChildPermissionId.POST_NOTIFICATIONS in postOnlyAudit.grantedItems)
         assertEquals("Partially enabled", computeBasicPermissionsStatus(postOnlyAudit))
-        assertTrue(filterChecklistGroupItems(appNotificationsGroup, postOnlyAudit, isFromDashboard = true).isEmpty())
         assertEquals(listOf(ChildPermissionId.NOTIFICATIONS_ACCESS), filterChecklistGroupItems(syncNotificationsGroup, postOnlyAudit, isFromDashboard = true))
 
         // API 33: NOTIFICATIONS_ACCESS granted while POST_NOTIFICATIONS denied -> mandatory readiness complete
@@ -444,8 +438,8 @@ class PermissionSyncAndAutoStartTest {
             grantedItems = otherRequired + ChildPermissionId.NOTIFICATIONS_ACCESS
         )
         assertEquals("All enabled", computeBasicPermissionsStatus(listenerOnlyAudit))
-        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), filterChecklistGroupItems(appNotificationsGroup, listenerOnlyAudit, isFromDashboard = true))
-        assertTrue(filterChecklistGroupItems(appNotificationsGroup, listenerOnlyAudit, isFromDashboard = false).isEmpty())
+        assertTrue(ChildPermissionId.POST_NOTIFICATIONS in listenerOnlyAudit.visibleItems)
+        assertFalse(ChildPermissionId.POST_NOTIFICATIONS in listenerOnlyAudit.grantedItems)
         assertTrue(filterChecklistGroupItems(bgGroup, listenerOnlyAudit, isFromDashboard = true).isEmpty())
     }
 

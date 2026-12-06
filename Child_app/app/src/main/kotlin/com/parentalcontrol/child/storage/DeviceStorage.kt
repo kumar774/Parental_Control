@@ -226,6 +226,7 @@ class DeviceStorage internal constructor(
                 .remove(KEY_SKIP_HISTORY_INITIALIZED)
                 .remove(KEY_DENIED_ONCE_PERMISSIONS)
                 .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_USAGE_ACCESS_AUTHORIZED)
                 .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
                 .remove(KEY_PENDING_PERMISSION_SYNC)
                 .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
@@ -323,6 +324,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_SKIP_HISTORY_INITIALIZED)
             .remove(KEY_DENIED_ONCE_PERMISSIONS)
             .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_USAGE_ACCESS_AUTHORIZED)
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
@@ -359,6 +361,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
             .remove(KEY_OPENED_USAGE_SAFETY)
             .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_USAGE_ACCESS_AUTHORIZED)
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
@@ -392,6 +395,7 @@ class DeviceStorage internal constructor(
             .remove(KEY_PENDING_SETUP_COMPLETE_SYNC)
             .remove(KEY_OPENED_USAGE_SAFETY)
             .remove(KEY_AUTO_START_CONFIRMED)
+            .remove(KEY_USAGE_ACCESS_AUTHORIZED)
             .remove(KEY_VIEWED_KEEP_RUNNING_GUIDE)
             .remove(KEY_PENDING_PERMISSION_SYNC)
             .remove(KEY_LAST_SYNCED_PERMISSION_HASH)
@@ -470,6 +474,12 @@ class DeviceStorage internal constructor(
         get() = prefs.getBoolean(KEY_AUTO_START_CONFIRMED, false)
         set(value) {
             check(prefs.edit().putBoolean(KEY_AUTO_START_CONFIRMED, value).commit())
+        }
+
+    var isUsageAccessAuthorized: Boolean
+        get() = prefs.getBoolean(KEY_USAGE_ACCESS_AUTHORIZED, false)
+        set(value) {
+            check(prefs.edit().putBoolean(KEY_USAGE_ACCESS_AUTHORIZED, value).commit())
         }
 
     var hasRunAutoPrompts: Boolean
@@ -587,6 +597,7 @@ class DeviceStorage internal constructor(
         const val KEY_ACTIVE_SESSION_ID = "active_pairing_session_id"
         const val KEY_LAST_SEEN_AT = "last_seen_at_epoch_ms"
         const val KEY_AUTO_START_CONFIRMED = "auto_start_confirmed"
+        const val KEY_USAGE_ACCESS_AUTHORIZED = "usage_access_authorized"
         const val KEY_AUTO_PROMPTS_DONE = "auto_prompts_done"
         const val KEY_SKIPPED_PERMISSIONS = "skipped_permissions"
         const val KEY_DENIED_ONCE_PERMISSIONS = "denied_once_permissions"

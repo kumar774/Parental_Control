@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
+import android.app.usage.UsageStatsManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -117,6 +118,20 @@ internal fun openOemAutoStartSettingsResult(context: Context): SettingsLaunchOut
 internal fun openOemAutoStartSettings(context: Context): Boolean =
     openOemAutoStartSettingsResult(context) == SettingsLaunchOutcome.OPENED_REQUESTED
 
+internal fun isOwnNotificationsEnabled(context: Context): Boolean =
+    NotificationManagerCompat.from(context).areNotificationsEnabled()
+
+internal fun openAppNotificationSettingsResult(context: Context): SettingsLaunchOutcome {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    }
+    return safeLaunchSettingsIntentResult(context, intent)
+}
+
 internal fun buildDeviceCompatibilityProfile(
     context: Context,
     storage: DeviceStorage? = null
@@ -150,7 +165,9 @@ internal fun buildDeviceCompatibilityProfile(
         hasVoiceCalling = hasVoiceCalling,
         hasSmsCapability = hasSmsCapability,
         isLowRamDevice = am?.isLowRamDevice == true,
-        hasAutoStartSetting = hasOemAutoStartSetting(context)
+        hasAutoStartSetting = hasOemAutoStartSetting(context),
+        isUsageAccessFeatureEnabled = true,
+        isUsageAccessAuthorized = storage?.isUsageAccessAuthorized == true
     )
 }
 
@@ -178,6 +195,31 @@ internal fun hasUsageAccessPermissionStatus(context: Context): PermissionGrantSt
 
 internal fun hasUsageAccessPermission(context: Context): Boolean =
     hasUsageAccessPermissionStatus(context) == PermissionGrantStatus.GRANTED
+
+internal fun queryDailyScreenTimeSummary(
+    context: Context,
+    storage: DeviceStorage
+): DailyScreenTimeSummary? {
+    if (!storage.isUsageAccessAuthorized || !hasUsageAccessPermission(context)) return null
+    val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
+    val nowMs = System.currentTimeMillis()
+    val cal = java.util.Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(java.util.Calendar.HOUR_OF_DAY, 0)
+        set(java.util.Calendar.MINUTE, 0)
+        set(java.util.Calendar.SECOND, 0)
+        set(java.util.Calendar.MILLISECOND, 0)
+    }
+    val stats = runCatching {
+        usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, nowMs)
+    }.getOrNull().orEmpty()
+    val active = stats.filter { it.totalTimeInForeground > 0L }
+    val totalMinutes = active.sumOf { it.totalTimeInForeground } / 60_000L
+    return DailyScreenTimeSummary(
+        totalMinutesToday = totalMinutes,
+        activeAppsToday = active.size
+    )
+}
 
 internal fun resolveAutoStartStatus(
     manufacturer: String,

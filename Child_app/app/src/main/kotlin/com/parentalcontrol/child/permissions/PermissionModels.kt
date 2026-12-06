@@ -13,7 +13,6 @@ import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -107,13 +106,18 @@ internal data class DeviceCompatibilityProfile(
     val hasSmsCapability: Boolean = true,
     val isLowRamDevice: Boolean = false,
     val hasAutoStartSetting: Boolean = false,
-    val isUsageAccessFeatureEnabled: Boolean = false,
+    val isUsageAccessFeatureEnabled: Boolean = true,
     val isUsageAccessAuthorized: Boolean = false,
     val isCameraFeatureEnabled: Boolean = false,
     val isMicrophoneFeatureEnabled: Boolean = false,
     val isLocationFeatureEnabled: Boolean = false,
     val isActivityRecognitionFeatureEnabled: Boolean = false,
     val isOwnNotificationRequired: Boolean = false
+)
+
+internal data class DailyScreenTimeSummary(
+    val totalMinutesToday: Long,
+    val activeAppsToday: Int
 )
 
 internal enum class SettingsLaunchOutcome {
@@ -225,12 +229,6 @@ internal val PERMISSION_GROUPS = listOf(
         description = "View this device's live location and route history, and set geofences.",
         icon = Icons.Default.LocationOn,
         items = listOf(ChildPermissionId.LOCATION, ChildPermissionId.ACTIVITY_RECOGNITION)
-    ),
-    PermissionGroupSpec(
-        title = "App Notifications",
-        description = "Show Child Guard supervision status and setup notifications on this device.",
-        icon = Icons.Default.Notifications,
-        items = listOf(ChildPermissionId.POST_NOTIFICATIONS)
     ),
     PermissionGroupSpec(
         title = "Keep running in the background",
