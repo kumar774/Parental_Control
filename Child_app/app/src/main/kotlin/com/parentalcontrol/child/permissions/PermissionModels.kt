@@ -134,7 +134,8 @@ data class PermissionAuditResult(
     val grantedItems: Set<ChildPermissionId>,
     val skippedItems: Set<ChildPermissionId> = emptySet(),
     val autoStartStatus: AutoStartStatus = AutoStartStatus.NOT_APPLICABLE,
-    val requiredItems: Set<ChildPermissionId> = visibleItems
+    val requiredItems: Set<ChildPermissionId> = visibleItems,
+    val dashboardPresentableItems: Set<ChildPermissionId> = visibleItems
 ) {
     val isAutoStartHandled: Boolean
         get() = autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED ||

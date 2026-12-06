@@ -496,8 +496,16 @@ class PermissionSyncAndAutoStartTest {
         val defaultProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
         assertFalse(defaultProfile.isUsageAccessFeatureEnabled)
         assertFalse(defaultProfile.isUsageAccessAuthorized)
-        val inactiveAudit = buildPermissionAuditResult(profile = defaultProfile, grantedItems = emptySet())
+        val inactiveAudit = buildPermissionAuditResult(
+            profile = defaultProfile,
+            grantedItems = setOf(ChildPermissionId.USAGE_ACCESS)
+        )
+        // Excluded from applicability, readiness, and onboarding, yet presentable as unavailable in Dashboard Usage Limits
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.visibleItems)
-        assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = true))
+        assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.requiredItems)
+        assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.grantedItems)
+        assertTrue(ChildPermissionId.USAGE_ACCESS in inactiveAudit.dashboardPresentableItems)
+        assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = false))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = true))
     }
 }

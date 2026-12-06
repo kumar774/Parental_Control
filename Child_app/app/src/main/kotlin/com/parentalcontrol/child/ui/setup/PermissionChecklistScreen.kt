@@ -1040,24 +1040,44 @@ fun PermissionChecklistScreen(
                             HorizontalDivider(color = Color(0xFFF1F5F9))
 
                             visibleGroupItems.forEach { item ->
-                                val isGranted = audit.isItemSatisfied(item)
+                                val isUnavailable = item !in audit.visibleItems
+                                val isGranted = !isUnavailable && audit.isItemSatisfied(item)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable(enabled = !isGranted) { triggerPermission(item) }
+                                        .clickable(enabled = !isGranted) {
+                                            if (isUnavailable) {
+                                                settingsFallbackNotice = "Usage Access will be enabled when screen-time limits are activated."
+                                            } else {
+                                                triggerPermission(item)
+                                            }
+                                        }
                                         .padding(vertical = 10.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = item.title,
-                                        fontSize = 14.sp,
-                                        color = Color(0xFF1E293B),
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title,
+                                            fontSize = 14.sp,
+                                            color = if (isUnavailable) Color(0xFF64748B) else Color(0xFF1E293B)
+                                        )
+                                        if (isUnavailable) {
+                                            Text(
+                                                text = "Not yet active",
+                                                fontSize = 12.sp,
+                                                color = Color(0xFF94A3B8)
+                                            )
+                                        }
+                                    }
                                     Switch(
                                         checked = isGranted,
-                                        onCheckedChange = { if (!isGranted) triggerPermission(item) },
+                                        enabled = !isUnavailable,
+                                        onCheckedChange = if (isUnavailable) {
+                                            null
+                                        } else {
+                                            { if (!isGranted) triggerPermission(item) }
+                                        },
                                         colors = SwitchDefaults.colors(
                                             checkedThumbColor = Color.White,
                                             checkedTrackColor = BrandPurple

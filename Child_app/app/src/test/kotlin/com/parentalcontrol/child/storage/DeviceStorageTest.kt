@@ -535,6 +535,8 @@ class DeviceStorageTest {
             )
         )
         assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in unauthorizedAudit.visibleItems)
+        assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in unauthorizedAudit.requiredItems)
+        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in unauthorizedAudit.dashboardPresentableItems)
         assertTrue(unauthorizedAudit.allRequiredHandled)
 
         val authorizedDenied = com.parentalcontrol.child.permissions.buildPermissionAuditResult(

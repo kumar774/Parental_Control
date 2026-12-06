@@ -273,12 +273,14 @@ internal fun buildPermissionAuditResult(
             remove(ChildPermissionId.POST_NOTIFICATIONS)
         }
     }
+    val dashboardPresentable = visible + ChildPermissionId.USAGE_ACCESS
     return PermissionAuditResult(
         visibleItems = visible,
         grantedItems = systemGranted,
         skippedItems = skipped,
         autoStartStatus = autoStartStatus,
-        requiredItems = required
+        requiredItems = required,
+        dashboardPresentableItems = dashboardPresentable
     )
 }
 
@@ -383,7 +385,7 @@ internal fun filterChecklistGroupItems(
     audit: PermissionAuditResult,
     isFromDashboard: Boolean
 ): List<ChildPermissionId> = group.items.filter { item ->
-    val inScope = if (isFromDashboard) item in audit.visibleItems else item in audit.requiredItems
+    val inScope = if (isFromDashboard) item in audit.dashboardPresentableItems else item in audit.requiredItems
     inScope && !audit.isItemSatisfied(item) && (isFromDashboard || item !in audit.skippedItems)
 }
 
