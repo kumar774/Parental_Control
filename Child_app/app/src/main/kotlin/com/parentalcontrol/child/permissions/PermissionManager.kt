@@ -272,9 +272,6 @@ internal fun buildPermissionAuditResult(
         if (!profile.isOwnNotificationRequired) {
             remove(ChildPermissionId.POST_NOTIFICATIONS)
         }
-        if (!profile.isUsageAccessRequired) {
-            remove(ChildPermissionId.USAGE_ACCESS)
-        }
     }
     val dashboardPresentable = visible + ChildPermissionId.USAGE_ACCESS
     return PermissionAuditResult(

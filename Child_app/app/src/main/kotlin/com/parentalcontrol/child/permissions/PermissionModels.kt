@@ -112,8 +112,7 @@ internal data class DeviceCompatibilityProfile(
     val isMicrophoneFeatureEnabled: Boolean = false,
     val isLocationFeatureEnabled: Boolean = false,
     val isActivityRecognitionFeatureEnabled: Boolean = false,
-    val isOwnNotificationRequired: Boolean = false,
-    val isUsageAccessRequired: Boolean = false
+    val isOwnNotificationRequired: Boolean = false
 )
 
 internal enum class SettingsLaunchOutcome {

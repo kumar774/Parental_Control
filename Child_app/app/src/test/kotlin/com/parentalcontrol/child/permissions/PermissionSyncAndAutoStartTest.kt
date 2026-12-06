@@ -155,7 +155,8 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
-                ChildPermissionId.DEVICE_ADMIN
+                ChildPermissionId.DEVICE_ADMIN,
+                ChildPermissionId.USAGE_ACCESS
             ),
             hasAutoStartSetting = false,
             isAutoStartConfirmed = false
@@ -181,7 +182,8 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
-                ChildPermissionId.DEVICE_ADMIN
+                ChildPermissionId.DEVICE_ADMIN,
+                ChildPermissionId.USAGE_ACCESS
             ),
             hasAutoStartSetting = false,
             isAutoStartConfirmed = false
@@ -220,7 +222,8 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
-                ChildPermissionId.DEVICE_ADMIN
+                ChildPermissionId.DEVICE_ADMIN,
+                ChildPermissionId.USAGE_ACCESS
             ),
             hasAutoStartSetting = true,
             isAutoStartConfirmed = true
@@ -358,7 +361,7 @@ class PermissionSyncAndAutoStartTest {
         assertTrue(ChildPermissionId.USAGE_ACCESS in usageDeniedAudit.visibleItems)
         assertFalse(usageDeniedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
         val usageLimitsGroup = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = true))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = false))
 
         val usageGrantedAudit = buildPermissionAuditResult(
             profile = featureAndAuthorized,
@@ -375,7 +378,8 @@ class PermissionSyncAndAutoStartTest {
             ChildPermissionId.CAMERA,
             ChildPermissionId.NOTIFICATIONS_ACCESS,
             ChildPermissionId.BATTERY_OPTIMIZATION,
-            ChildPermissionId.DEVICE_ADMIN
+            ChildPermissionId.DEVICE_ADMIN,
+            ChildPermissionId.USAGE_ACCESS
         )
         // POST_NOTIFICATIONS denied on API 35, but isOwnNotificationRequired = false ->
         // mandatory readiness complete AND onboarding checklist does not render optional POST_NOTIFICATIONS card
@@ -411,7 +415,8 @@ class PermissionSyncAndAutoStartTest {
             ChildPermissionId.ACCESSIBILITY,
             ChildPermissionId.OVERLAY,
             ChildPermissionId.BATTERY_OPTIMIZATION,
-            ChildPermissionId.DEVICE_ADMIN
+            ChildPermissionId.DEVICE_ADMIN,
+            ChildPermissionId.USAGE_ACCESS
         )
 
         // API 32: POST_NOTIFICATIONS not applicable; NOTIFICATIONS_ACCESS remains required
@@ -459,7 +464,8 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.OVERLAY,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
-                ChildPermissionId.DEVICE_ADMIN
+                ChildPermissionId.DEVICE_ADMIN,
+                ChildPermissionId.USAGE_ACCESS
             ),
             autoStartStatusOverride = AutoStartStatus.UNKNOWN
         )
@@ -498,7 +504,9 @@ class PermissionSyncAndAutoStartTest {
         assertTrue(activeProfile.isUsageAccessAuthorized)
         val activeDeniedAudit = buildPermissionAuditResult(profile = activeProfile, grantedItems = emptySet())
         assertTrue(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.visibleItems)
+        assertTrue(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.requiredItems)
         assertFalse(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.grantedItems)
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, activeDeniedAudit, isFromDashboard = false))
         assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, activeDeniedAudit, isFromDashboard = true))
 
         // Inactive feature remains excluded from applicability, readiness, onboarding, and grantedItems

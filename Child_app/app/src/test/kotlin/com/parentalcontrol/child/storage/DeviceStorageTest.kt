@@ -490,7 +490,8 @@ class DeviceStorageTest {
             com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
             com.parentalcontrol.child.permissions.ChildPermissionId.NOTIFICATIONS_ACCESS,
             com.parentalcontrol.child.permissions.ChildPermissionId.BATTERY_OPTIMIZATION,
-            com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN
+            com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN,
+            com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS
         )
         val audit = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
             profile = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
@@ -541,7 +542,7 @@ class DeviceStorageTest {
         assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in unauthorizedAudit.dashboardPresentableItems)
         assertTrue(unauthorizedAudit.allRequiredHandled)
 
-        val authorizedDenied = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+        val activeDenied = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
             profile = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
                 sdkInt = 35,
                 manufacturer = "Google",
@@ -551,12 +552,17 @@ class DeviceStorageTest {
             ),
             grantedItems = emptySet()
         )
-        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in authorizedDenied.visibleItems)
-        assertFalse(authorizedDenied.isItemSatisfied(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS))
+        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in activeDenied.visibleItems)
+        assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in activeDenied.requiredItems)
+        assertFalse(activeDenied.isItemSatisfied(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS))
         val usageLimits = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "Usage Limits" }
         assertTrue(
             com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in
-                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, authorizedDenied, isFromDashboard = true)
+                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, activeDenied, isFromDashboard = false)
+        )
+        assertTrue(
+            com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in
+                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, activeDenied, isFromDashboard = true)
         )
 
         deviceStorage.isUsageAccessAuthorized = false
