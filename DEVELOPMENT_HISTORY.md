@@ -3,7 +3,7 @@
 ## 2026-12-06 — Child QR Responsibility Cleanup & Final Acceptance Verification (PR #12)
 
 - **QR Code Display Only (`Child_app`)**: Confirmed `ConnectToParentScreen.kt` displays the QR code via `QrCodeGenerator.generateQrBitmap` (`com.google.zxing:core:3.5.3`) and deleted dead `CameraQrScanner.kt`, removed CameraX/ML Kit Barcode/Guava dependencies from `Child_app/app/build.gradle.kts`, removed `CAMERA` permission/feature from `Child_app/app/src/main/AndroidManifest.xml`, and set `isCameraFeatureEnabled = false` in `PermissionModels.kt`.
-- **Verification**: `Child_app` `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` (`0 errors, 101 warnings`), `Parent_app` `:app:testDebugUnitTest :app:assembleDebug`, `Admin_panel` `npm run build`, `backend` `typecheck`/`build`/`npm test` (`198/198` + `22/22`), and physical `vivo I2220` (API 37) `adb install -r` (`Success`, SHA-256 `221236D114FD7E3EC9A7BCB8806335367843BAEE3842EB20F94CF4FC2587F65F`).
+- **Verification**: `Child_app` `:app:testDebugUnitTest` (`76/76` passed, including independent API 32/33 notification & OEM Auto-Start state tests), `:app:assembleDebug`, `:app:lintDebug` (`0 errors, 101 warnings`), `Parent_app` `:app:testDebugUnitTest :app:assembleDebug`, `Admin_panel` `npm run build`, `backend` `typecheck`/`build`/`npm test` (`198/198` + `22/22`), and physical `vivo I2220` (API 37) `adb install -r` (`Success`, SHA-256 `221236D114FD7E3EC9A7BCB8806335367843BAEE3842EB20F94CF4FC2587F65F`).
 
 ## 2026-12-06 — Final Child App Permission Presentation, Feature Applicability & Settings Result Integration (PR #12)
 

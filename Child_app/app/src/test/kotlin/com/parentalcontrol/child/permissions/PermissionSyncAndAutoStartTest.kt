@@ -398,4 +398,78 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
         assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
     }
+
+    @Test
+    fun notificationCapabilitiesRemainIndependentAcrossApi32AndApi33() {
+        val bgGroup = PERMISSION_GROUPS.first { it.title == "Keep running in the background" }
+        val otherRequired = setOf(
+            ChildPermissionId.ACCESSIBILITY,
+            ChildPermissionId.OVERLAY,
+            ChildPermissionId.BATTERY_OPTIMIZATION,
+            ChildPermissionId.DEVICE_ADMIN
+        )
+
+        // API 32: POST_NOTIFICATIONS not applicable; NOTIFICATIONS_ACCESS remains required
+        val api32Profile = DeviceCompatibilityProfile(sdkInt = 32, manufacturer = "Google", hasAutoStartSetting = false)
+        val api32Audit = buildPermissionAuditResult(profile = api32Profile, grantedItems = otherRequired)
+        assertFalse(ChildPermissionId.POST_NOTIFICATIONS in api32Audit.visibleItems)
+        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in api32Audit.requiredItems)
+        assertEquals("Partially enabled", computeBasicPermissionsStatus(api32Audit))
+
+        // API 33: POST_NOTIFICATIONS granted alone does not satisfy NOTIFICATIONS_ACCESS
+        val api33Profile = DeviceCompatibilityProfile(sdkInt = 33, manufacturer = "Google", hasAutoStartSetting = false)
+        val postOnlyAudit = buildPermissionAuditResult(
+            profile = api33Profile,
+            grantedItems = otherRequired + ChildPermissionId.POST_NOTIFICATIONS
+        )
+        assertFalse(ChildPermissionId.NOTIFICATIONS_ACCESS in postOnlyAudit.grantedItems)
+        assertEquals("Partially enabled", computeBasicPermissionsStatus(postOnlyAudit))
+        assertTrue(filterChecklistGroupItems(bgGroup, postOnlyAudit, isFromDashboard = true).isEmpty())
+
+        // API 33: NOTIFICATIONS_ACCESS granted while POST_NOTIFICATIONS denied -> mandatory readiness complete
+        val listenerOnlyAudit = buildPermissionAuditResult(
+            profile = api33Profile,
+            grantedItems = otherRequired + ChildPermissionId.NOTIFICATIONS_ACCESS
+        )
+        assertEquals("All enabled", computeBasicPermissionsStatus(listenerOnlyAudit))
+        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), filterChecklistGroupItems(bgGroup, listenerOnlyAudit, isFromDashboard = true))
+        assertTrue(filterChecklistGroupItems(bgGroup, listenerOnlyAudit, isFromDashboard = false).isEmpty())
+    }
+
+    @Test
+    fun oemAutoStartStatesCoverUnknownNonApplicableAndManualConfirmationWithoutDeadlock() {
+        // Non-OEM -> NOT_APPLICABLE
+        val pixelProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
+        val pixelAudit = buildPermissionAuditResult(profile = pixelProfile, grantedItems = emptySet())
+        assertEquals(AutoStartStatus.NOT_APPLICABLE, pixelAudit.autoStartStatus)
+        assertFalse(ChildPermissionId.AUTO_START in pixelAudit.visibleItems)
+
+        // Unknown OEM applicability does not block onboarding readiness
+        val unknownAudit = buildPermissionAuditResult(
+            profile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Xiaomi", hasAutoStartSetting = false),
+            grantedItems = setOf(
+                ChildPermissionId.ACCESSIBILITY,
+                ChildPermissionId.OVERLAY,
+                ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.BATTERY_OPTIMIZATION,
+                ChildPermissionId.DEVICE_ADMIN
+            ),
+            autoStartStatusOverride = AutoStartStatus.UNKNOWN
+        )
+        assertEquals(AutoStartStatus.UNKNOWN, unknownAudit.autoStartStatus)
+        assertTrue(unknownAudit.allRequiredHandled)
+
+        // Documented Vivo setting without manual confirmation -> AVAILABLE_UNVERIFIABLE, not granted
+        val vivoProfile = DeviceCompatibilityProfile(sdkInt = 37, manufacturer = "vivo", hasAutoStartSetting = true)
+        val unconfirmedVivo = buildPermissionAuditResult(profile = vivoProfile, grantedItems = emptySet(), isAutoStartConfirmed = false)
+        assertEquals(AutoStartStatus.AVAILABLE_UNVERIFIABLE, unconfirmedVivo.autoStartStatus)
+        assertFalse(ChildPermissionId.AUTO_START in unconfirmedVivo.grantedItems)
+        assertFalse(unconfirmedVivo.isItemSatisfied(ChildPermissionId.AUTO_START))
+
+        // Explicit manual confirmation satisfies checklist without fabricating system-verified grant
+        val confirmedVivo = buildPermissionAuditResult(profile = vivoProfile, grantedItems = emptySet(), isAutoStartConfirmed = true)
+        assertEquals(AutoStartStatus.MANUALLY_CONFIRMED, confirmedVivo.autoStartStatus)
+        assertFalse(ChildPermissionId.AUTO_START in confirmedVivo.grantedItems)
+        assertTrue(confirmedVivo.isItemSatisfied(ChildPermissionId.AUTO_START))
+    }
 }
