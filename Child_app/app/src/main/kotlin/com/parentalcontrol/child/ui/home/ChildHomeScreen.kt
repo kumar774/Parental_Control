@@ -50,7 +50,9 @@ import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.ui.pairing.BrandPurple
 import com.parentalcontrol.child.ui.setup.KeepaliveGuideDialog
 import com.parentalcontrol.child.worker.HeartbeatWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ChildHomeScreen(
@@ -70,13 +72,20 @@ fun ChildHomeScreen(
     var showKeepaliveGuide by remember { mutableStateOf(false) }
     var showLivePainting by remember { mutableStateOf(false) }
     var showScreenTimeDisclosure by remember { mutableStateOf(false) }
+    var showScreenTimeManageDialog by remember { mutableStateOf(false) }
+    var usageAccessNavNotice by remember { mutableStateOf<String?>(null) }
 
     var hasViewedKeepRunning by remember { mutableStateOf(storage.hasViewedKeepRunningGuide) }
     var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
     var basicAudit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
     var ownNotificationsEnabled by remember { mutableStateOf(isOwnNotificationsEnabled(context)) }
     var usageAccessAuthorized by remember { mutableStateOf(storage.isUsageAccessAuthorized) }
-    var screenTimeSummary by remember { mutableStateOf(queryDailyScreenTimeSummary(context, storage)) }
+    var screenTimeRefreshTick by remember { mutableIntStateOf(0) }
+    var screenTimeState by remember {
+        mutableStateOf<DailyScreenTimeState>(
+            if (storage.isUsageAccessAuthorized) DailyScreenTimeState.Loading else DailyScreenTimeState.Inactive
+        )
+    }
     var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
     val usageSafetyTotal = remember(context) { com.parentalcontrol.child.permissions.applicableUsageSafetyItems(context).size }
 
@@ -91,13 +100,46 @@ fun ChildHomeScreen(
         }
     }
 
+    LaunchedEffect(usageAccessAuthorized, screenTimeRefreshTick) {
+        if (!usageAccessAuthorized) {
+            screenTimeState = DailyScreenTimeState.Inactive
+            return@LaunchedEffect
+        }
+        val activeAssociation = session.deviceId
+        screenTimeState = DailyScreenTimeState.Loading
+        val result = withContext(Dispatchers.IO) {
+            queryDailyScreenTimeState(context, storage)
+        }
+        if (storage.isUsageAccessAuthorized && session.deviceId == activeAssociation) {
+            screenTimeState = result
+        }
+    }
+
+    fun launchUsageAccessSettings() {
+        val outcome = safeLaunchSettingsIntentResult(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        usageAccessNavNotice = when (outcome) {
+            SettingsLaunchOutcome.OPENED_REQUESTED -> null
+            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS ->
+                "Direct Usage Access settings could not be opened. Opened App Info instead."
+            SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY ->
+                "Usage Access settings screen is unavailable on this device."
+            SettingsLaunchOutcome.SECURITY_RESTRICTED ->
+                "Android restricted opening Usage Access settings from this screen."
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 basicAudit = auditChildPermissions(context, storage)
                 ownNotificationsEnabled = isOwnNotificationsEnabled(context)
-                usageAccessAuthorized = storage.isUsageAccessAuthorized
-                screenTimeSummary = queryDailyScreenTimeSummary(context, storage)
+                val currentAuthorized = storage.isUsageAccessAuthorized
+                usageAccessAuthorized = currentAuthorized
+                if (!currentAuthorized) {
+                    screenTimeState = DailyScreenTimeState.Inactive
+                } else {
+                    screenTimeRefreshTick++
+                }
                 usageSafetyGranted = usageSafetyGrantedCount(context)
                 isIconHidden = storage.isAppIconHidden
                 if (storage.isPairingFinalized()) {
@@ -125,8 +167,8 @@ fun ChildHomeScreen(
             title = { Text("Enable Daily Screen Time", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Child Guard can calculate an aggregate daily screen-time total (minutes used today) using Android Usage Access. " +
-                        "Individual app names, browsing history, and personal content are not collected."
+                    "Child Guard can calculate an aggregate app foreground total for today using Android Usage Access. " +
+                        "Individual app names, browsing history, and personal content are not collected or uploaded."
                 )
             },
             dismissButton = {
@@ -141,10 +183,65 @@ fun ChildHomeScreen(
                         storage.isUsageAccessAuthorized = true
                         usageAccessAuthorized = true
                         basicAudit = auditChildPermissions(context, storage)
-                        safeLaunchSettingsIntentResult(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        screenTimeRefreshTick++
+                        if (storage.isPairingFinalized()) {
+                            coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
+                        }
+                        launchUsageAccessSettings()
                     }
                 ) {
                     Text("Enable & Grant Access", color = BrandPurple)
+                }
+            }
+        )
+    }
+
+    if (showScreenTimeManageDialog) {
+        AlertDialog(
+            onDismissRequest = { showScreenTimeManageDialog = false },
+            title = { Text("Manage Daily Screen Time", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Aggregate app foreground summary is enabled. You can open Android Usage Access settings or withdraw authorization for this feature."
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showScreenTimeManageDialog = false
+                        withdrawUsageAccessAuthorization(storage)
+                        usageAccessAuthorized = false
+                        screenTimeState = DailyScreenTimeState.Inactive
+                        basicAudit = auditChildPermissions(context, storage)
+                        if (storage.isPairingFinalized()) {
+                            coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
+                        }
+                    }
+                ) {
+                    Text("Disable Feature", color = Color(0xFFB91C1C))
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showScreenTimeManageDialog = false
+                        launchUsageAccessSettings()
+                    }
+                ) {
+                    Text("Open Usage Access Settings", color = BrandPurple)
+                }
+            }
+        )
+    }
+
+    if (usageAccessNavNotice != null) {
+        AlertDialog(
+            onDismissRequest = { usageAccessNavNotice = null },
+            title = { Text("Usage Access Settings", fontWeight = FontWeight.Bold) },
+            text = { Text(usageAccessNavNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { usageAccessNavNotice = null }) {
+                    Text("OK", color = BrandPurple)
                 }
             }
         )
@@ -384,16 +481,33 @@ fun ChildHomeScreen(
                     onClick = { showLivePainting = true }
                 )
                 HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
-                val screenTimeSubtitle = when {
-                    !usageAccessAuthorized -> "Tap to review disclosure & enable aggregate total"
-                    screenTimeSummary != null -> "Total today: ${screenTimeSummary!!.totalMinutesToday} min (${screenTimeSummary!!.activeAppsToday} apps)"
-                    else -> "Usage Access permission required in Settings"
+                val (screenTimeSubtitle, stBadge) = when (val st = screenTimeState) {
+                    DailyScreenTimeState.Inactive ->
+                        "Tap to review disclosure & enable aggregate summary" to
+                            Triple("Off", Color(0xFFF1F5F9), Color(0xFF64748B))
+                    DailyScreenTimeState.PermissionDenied ->
+                        "Usage Access permission required in Settings" to
+                            Triple("Permission required", Color(0xFFFEF3C7), Color(0xFFB45309))
+                    DailyScreenTimeState.VerificationUnavailable ->
+                        "Usage Access status could not be verified" to
+                            Triple("Unavailable", Color(0xFFF1F5F9), Color(0xFF64748B))
+                    DailyScreenTimeState.Loading ->
+                        "Checking aggregate app foreground today..." to
+                            Triple("Loading", Color(0xFFE0F2FE), Color(0xFF0369A1))
+                    DailyScreenTimeState.DataUnavailable,
+                    DailyScreenTimeState.QueryFailed ->
+                        "Aggregate usage data is currently unavailable" to
+                            Triple("Unavailable", Color(0xFFF1F5F9), Color(0xFF64748B))
+                    is DailyScreenTimeState.Available -> {
+                        val sub = if (st.totalAppForegroundMinutesToday == 0L) {
+                            "App foreground today: 0 minutes (aggregate)"
+                        } else {
+                            "App foreground today: ${st.totalAppForegroundMinutesToday} min (${st.activeAppsToday} apps, aggregate)"
+                        }
+                        sub to Triple("Active", Color(0xFFD1FAE5), Color(0xFF047857))
+                    }
                 }
-                val (stBadgeText, stBadgeBg, stBadgeFg) = when {
-                    !usageAccessAuthorized -> Triple("Off", Color(0xFFF1F5F9), Color(0xFF64748B))
-                    screenTimeSummary != null -> Triple("Active", Color(0xFFD1FAE5), Color(0xFF047857))
-                    else -> Triple("Permission required", Color(0xFFFEF3C7), Color(0xFFB45309))
-                }
+                val (stBadgeText, stBadgeBg, stBadgeFg) = stBadge
                 DashboardRowItem(
                     icon = Icons.Default.AccessTime,
                     iconBg = Color(0xFF0EA5E9),
@@ -406,7 +520,7 @@ fun ChildHomeScreen(
                         if (!usageAccessAuthorized) {
                             showScreenTimeDisclosure = true
                         } else {
-                            safeLaunchSettingsIntentResult(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                            showScreenTimeManageDialog = true
                         }
                     }
                 )

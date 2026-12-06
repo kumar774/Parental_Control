@@ -1,5 +1,10 @@
 # Development History
 
+## 2026-12-06 — Own-Notification Separation & Usage Access Aggregate Screen-Time Lifecycle (PR #12)
+
+- **Own-Notification Management (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Separated `POST_NOTIFICATIONS` out of Basic Permissions `PERMISSION_GROUPS` and added an independent `"App notifications"` row on `ChildHomeScreen` opening `ACTION_APP_NOTIFICATION_SETTINGS`.
+- **Usage Access & Aggregate Screen-Time (`AndroidManifest.xml`, `DeviceStorage.kt`, `PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Declared `PACKAGE_USAGE_STATS`, added association-scoped `isUsageAccessAuthorized` with explicit disclosure activation & `"Disable Feature"` withdrawal, implemented `DailyScreenTimeState` + `aggregateDailyAppForegroundDurations()` + off-main-thread `Dispatchers.IO` query with `SettingsLaunchOutcome` handling, and verified `80/80` `Child_app` unit tests + `0`-error `:app:lintDebug`.
+
 ## 2026-12-06 — Child QR Responsibility Cleanup & Final Acceptance Verification (PR #12)
 
 - **QR Code Display Only (`Child_app`)**: Confirmed `ConnectToParentScreen.kt` displays the QR code via `QrCodeGenerator.generateQrBitmap` (`com.google.zxing:core:3.5.3`) and deleted dead `CameraQrScanner.kt`, removed CameraX/ML Kit Barcode/Guava dependencies from `Child_app/app/build.gradle.kts`, removed `CAMERA` permission/feature from `Child_app/app/src/main/AndroidManifest.xml`, and set `isCameraFeatureEnabled = false` in `PermissionModels.kt`.

@@ -115,10 +115,18 @@ internal data class DeviceCompatibilityProfile(
     val isOwnNotificationRequired: Boolean = false
 )
 
-internal data class DailyScreenTimeSummary(
-    val totalMinutesToday: Long,
-    val activeAppsToday: Int
-)
+internal sealed interface DailyScreenTimeState {
+    data object Inactive : DailyScreenTimeState
+    data object PermissionDenied : DailyScreenTimeState
+    data object VerificationUnavailable : DailyScreenTimeState
+    data object Loading : DailyScreenTimeState
+    data object DataUnavailable : DailyScreenTimeState
+    data object QueryFailed : DailyScreenTimeState
+    data class Available(
+        val totalAppForegroundMinutesToday: Long,
+        val activeAppsToday: Int
+    ) : DailyScreenTimeState
+}
 
 internal enum class SettingsLaunchOutcome {
     OPENED_REQUESTED,

@@ -1,5 +1,13 @@
 # Current status and verification ledger
 
+## 2026-12-06 — Usage Access Lifecycle, Aggregate Screen-Time State & Own-Notification Separation (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **Own-Notification Classification (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Removed `POST_NOTIFICATIONS` from Basic Permissions `PERMISSION_GROUPS`, added `isOwnNotificationsEnabled()` and `openAppNotificationSettingsResult()` (`ACTION_APP_NOTIFICATION_SETTINGS`) with a dedicated `"App notifications"` row on `ChildHomeScreen`, and kept `NOTIFICATIONS_ACCESS` and `POST_NOTIFICATIONS` independent across audit, readiness, and backend sync.
+- **Usage Access Lifecycle & Aggregate Screen-Time (`AndroidManifest.xml`, `DeviceStorage.kt`, `PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Declared `PACKAGE_USAGE_STATS`, added association-scoped `isUsageAccessAuthorized` (explicit disclosure enablement + user-facing `"Disable Feature"` withdrawal via `withdrawUsageAccessAuthorization()`), implemented `DailyScreenTimeState` (`Inactive`, `PermissionDenied`, `VerificationUnavailable`, `Loading`, `DataUnavailable`, `QueryFailed`, `Available`) with deduplicated `UsageStatsManager.queryUsageStats(INTERVAL_DAILY)` off the main thread (`Dispatchers.IO`) and association/authorization staleness checks, and wired `SettingsLaunchOutcome` feedback dialogs.
+- **Verification**:
+  - `Child_app`: `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` passed (`BUILD SUCCESSFUL`, exit `0`; **`80/80`** unit tests passed across 5 suites; `lint-results-debug.txt`: **`0 errors, 104 warnings`**; APK SHA-256: `06B24FF43D170F00661FA44DDB37775A8180D06D0BF6D616DD8C25AE9DF56E6C`).
+  - Physical `vivo I2220` (`OriginOS 7`, API `37`): `adb install -r` succeeded; interactive walkthrough remains blocked while `com.netflix.mediaclient` is active in foreground.
+
 ## 2026-12-06 — Child App QR Responsibility & Final Acceptance Verification (`feat/child-onboarding-permissions-dashboard`, PR #12)
 
 - **Child QR Pairing Responsibility (`ConnectToParentScreen.kt`, `PermissionModels.kt`, `AndroidManifest.xml`, `build.gradle.kts`)**: Verified `ConnectToParentScreen` generates and displays the QR code via `QrCodeGenerator.generateQrBitmap` (`com.google.zxing:core:3.5.3`). Removed dead `CameraQrScanner.kt` (zero callers), removed scanner-only dependencies (`androidx.camera:*`, `com.google.mlkit:barcode-scanning`, `com.google.guava:guava`), removed `android.permission.CAMERA` and `android.hardware.camera` from `AndroidManifest.xml`, and set `isCameraFeatureEnabled = false` in `DeviceCompatibilityProfile` (`PermissionModels.kt`). Updated `PermissionSyncAndAutoStartTest.kt` and `DeviceStorageTest.kt`.

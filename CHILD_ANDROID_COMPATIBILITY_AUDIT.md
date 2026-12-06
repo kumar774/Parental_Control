@@ -5,7 +5,7 @@
 **Branch:** `feat/child-onboarding-permissions-dashboard`  
 **Pull Request:** https://github.com/kumar774/Parental_Control/pull/12  
 **Audited Commit:** `45f08d5e4c37260f8d0690e408a603809467357d`  
-- **Audit Mode:** Strictly read-only inspection & architectural report at `45f08d5`, subsequently implemented in `b3bb69666`, `5f11fe39d`, and finalized with `filterChecklistGroupItems` presentation/readiness separation, honest feature-flag defaults (including `isCameraFeatureEnabled = false` and removal of dead `CameraQrScanner.kt` / `CAMERA` manifest permission), `USAGE_ACCESS` in `"Usage Limits"` (`DEFERRED_BY_APPROVED_SCOPE`), `SettingsLaunchOutcome` consumer integration, and `0`-error / `101`-warning `:app:lintDebug`.
+- **Audit Mode:** Strictly read-only inspection & architectural report at `45f08d5`, subsequently implemented in `b3bb69666`, `5f11fe39d`, `3730f7d22`, `37d0acef7`, `31a75481a`, and finalized with `POST_NOTIFICATIONS` separated from Basic Permissions `PERMISSION_GROUPS`, `PACKAGE_USAGE_STATS` + explicit association-scoped `isUsageAccessAuthorized` disclosure/withdrawal + `DailyScreenTimeState` off-main-thread aggregate app-foreground summary, and `0`-error / `104`-warning `:app:lintDebug` (`80/80` unit tests).
 
 ---
 

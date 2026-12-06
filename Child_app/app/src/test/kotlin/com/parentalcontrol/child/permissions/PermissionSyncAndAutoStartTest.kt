@@ -479,4 +479,30 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.AUTO_START in confirmedVivo.grantedItems)
         assertTrue(confirmedVivo.isItemSatisfied(ChildPermissionId.AUTO_START))
     }
+
+    @Test
+    fun aggregateDailyScreenTimeDistinguishesZeroUsageFailureNullAndDeduplicatesBuckets() {
+        // Null stats -> DataUnavailable (never 0 minutes)
+        assertEquals(DailyScreenTimeState.DataUnavailable, aggregateDailyAppForegroundDurations(null))
+
+        // Empty stats -> Available(0L, 0)
+        assertEquals(
+            DailyScreenTimeState.Available(totalAppForegroundMinutesToday = 0L, activeAppsToday = 0),
+            aggregateDailyAppForegroundDurations(emptyList())
+        )
+
+        // Duplicate package buckets summed into distinct active app count
+        val aggregated = aggregateDailyAppForegroundDurations(
+            listOf(
+                "com.example.a" to 90_000L,
+                "com.example.a" to 30_000L,
+                "com.example.b" to 120_000L,
+                "com.example.idle" to 0L
+            )
+        )
+        assertEquals(
+            DailyScreenTimeState.Available(totalAppForegroundMinutesToday = 4L, activeAppsToday = 2),
+            aggregated
+        )
+    }
 }
