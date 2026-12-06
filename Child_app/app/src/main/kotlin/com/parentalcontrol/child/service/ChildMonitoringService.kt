@@ -37,6 +37,9 @@ class ChildMonitoringService : Service() {
 
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+    @Volatile
+    private var activeStartId: Int = -1
+    private var activeSyncJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -46,11 +49,12 @@ class ChildMonitoringService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeStartId = startId
         val storage = DeviceStorage.getInstance(applicationContext)
         if (!storage.isPairingFinalized()) {
             Log.w(TAG, "ChildMonitoringService started while device pairing is not finalized. Stopping service immediately.")
             MonitoringStateManager.updateState(MonitoringState.Offline("Device pairing not finalized"))
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -61,9 +65,16 @@ class ChildMonitoringService : Service() {
         HeartbeatWorker.schedulePeriodic(applicationContext)
 
         // Perform bounded single initial sync on service start
-        performInitialSync(storage)
+        activeSyncJob?.cancel()
+        activeSyncJob = performInitialSync(storage, startId)
 
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached for startId=$startId fgsType=$fgsType; stopping bounded dataSync service.")
+        activeSyncJob?.cancel()
+        stopSelf(startId)
     }
 
     private fun startForegroundNotification() {
@@ -96,10 +107,9 @@ class ChildMonitoringService : Service() {
         }
     }
 
-    private fun performInitialSync(storage: DeviceStorage) {
-        serviceScope.launch {
+    private fun performInitialSync(storage: DeviceStorage, startId: Int): Job = serviceScope.launch {
+        try {
             if (!storage.isPairingFinalized()) {
-                stopSelf()
                 return@launch
             }
 
@@ -109,7 +119,6 @@ class ChildMonitoringService : Service() {
                 Log.w(TAG, "Missing device token in session. Marking repair and stopping service.")
                 storage.markPairingRequiresRepair()
                 MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked("Missing device token"))
-                stopSelf()
                 return@launch
             }
 
@@ -148,6 +157,12 @@ class ChildMonitoringService : Service() {
                             storage.saveLastSeen(now)
                             MonitoringStateManager.updateState(MonitoringState.Online)
                             MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
+                            if (storage.pendingSetupCompleteSync) {
+                                ChildRestClient.instance.completeBasicSetup(storage)
+                            }
+                            runCatching {
+                                com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
+                            }
                             return@launch
                         }
                     }
@@ -155,12 +170,15 @@ class ChildMonitoringService : Service() {
                     storage.markPairingRequiresRepair()
                     MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked(outcome.message))
                     HeartbeatWorker.cancelPeriodic(applicationContext)
-                    stopSelf()
                 }
                 is HeartbeatOutcome.TransientError -> {
                     Log.w(TAG, "Transient error during initial sync: ${outcome.message}")
                     MonitoringStateManager.updateState(MonitoringState.Offline(outcome.message))
                 }
+            }
+        } finally {
+            if (activeStartId == startId) {
+                stopSelf(startId)
             }
         }
     }

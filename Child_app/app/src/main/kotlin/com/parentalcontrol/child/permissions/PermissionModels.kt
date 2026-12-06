@@ -24,11 +24,13 @@ enum class ChildPermissionId(val title: String) {
     CAMERA("Camera Permission"),
     MICROPHONE("Microphone Permission"),
     NOTIFICATIONS_ACCESS("Notifications Access"),
+    POST_NOTIFICATIONS("Allow Notifications"),
     LOCATION("Location Permission"),
     ACTIVITY_RECOGNITION("Physical Activity Permission"),
     BATTERY_OPTIMIZATION("Ignore Battery Optimization"),
     AUTO_START("Allow auto-start"),
-    DEVICE_ADMIN("Device Admin Permission")
+    DEVICE_ADMIN("Device Admin Permission"),
+    USAGE_ACCESS("Usage Access Permission")
 }
 
 enum class UsageSafetyPermissionId(
@@ -50,17 +52,62 @@ enum class UsageSafetyPermissionId(
         )
         CONTACTS -> arrayOf(Manifest.permission.READ_CONTACTS)
         SMS -> arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
-        STORAGE -> if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        STORAGE -> when {
+            sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            sdkInt >= Build.VERSION_CODES.TIRAMISU -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
-    fun isGranted(context: Context): Boolean = runtimePermissions(Build.VERSION.SDK_INT).all { perm ->
-        ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    internal fun isApplicable(profile: DeviceCompatibilityProfile): Boolean = when (this) {
+        CALL_LOGS, PHONE -> profile.hasTelephony && profile.hasVoiceCalling
+        SMS -> profile.hasTelephony && profile.hasSmsCapability
+        CONTACTS, STORAGE -> true
+    }
+
+    fun grantStatus(context: Context): PermissionGrantStatus {
+        if (this == STORAGE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val fullImages = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+            if (fullImages) return PermissionGrantStatus.GRANTED
+            val partialSelected = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED
+            return if (partialSelected) PermissionGrantStatus.PARTIAL else PermissionGrantStatus.DENIED
+        }
+        return if (isGranted(context)) PermissionGrantStatus.GRANTED else PermissionGrantStatus.DENIED
+    }
+
+    fun isGranted(context: Context): Boolean {
+        if (this == STORAGE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return runtimePermissions(Build.VERSION.SDK_INT).all { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
     }
 }
+
+internal data class DeviceCompatibilityProfile(
+    val sdkInt: Int = Build.VERSION.SDK_INT,
+    val targetSdk: Int = Build.VERSION_CODES.VANILLA_ICE_CREAM,
+    val manufacturer: String = Build.MANUFACTURER.orEmpty(),
+    val hasCamera: Boolean = true,
+    val hasMicrophone: Boolean = true,
+    val hasLocationHardware: Boolean = true,
+    val hasTelephony: Boolean = true,
+    val hasVoiceCalling: Boolean = true,
+    val hasSmsCapability: Boolean = true,
+    val isLowRamDevice: Boolean = false,
+    val hasAutoStartSetting: Boolean = false,
+    val isUsageAccessFeatureEnabled: Boolean = false
+)
 
 data class PermissionGroupSpec(
     val title: String,
@@ -108,6 +155,7 @@ enum class PermissionApplicability {
 enum class PermissionGrantStatus {
     GRANTED,
     DENIED,
+    PARTIAL,
     UNKNOWN,
     MANUALLY_CONFIRMED
 }
@@ -164,6 +212,7 @@ internal val PERMISSION_GROUPS = listOf(
         description = "To ensure the stable operation of Child Guard in the background, you need to grant the following permissions.",
         icon = Icons.Default.BatteryChargingFull,
         items = listOf(
+            ChildPermissionId.POST_NOTIFICATIONS,
             ChildPermissionId.BATTERY_OPTIMIZATION,
             ChildPermissionId.AUTO_START,
             ChildPermissionId.DEVICE_ADMIN

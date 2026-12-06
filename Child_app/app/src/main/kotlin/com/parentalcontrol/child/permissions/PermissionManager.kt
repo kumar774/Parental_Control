@@ -1,7 +1,10 @@
 package com.parentalcontrol.child.permissions
 
 import android.Manifest
+import android.app.ActivityManager
+import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,7 +12,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.parentalcontrol.child.admin.ChildDeviceAdminReceiver
@@ -47,19 +52,95 @@ internal fun findOemAutoStartIntent(context: Context): Intent? {
 
 internal fun hasOemAutoStartSetting(context: Context): Boolean = findOemAutoStartIntent(context) != null
 
+internal fun safeLaunchSettingsIntent(
+    context: Context,
+    intent: Intent,
+    launcher: ((Intent) -> Unit)? = null
+): Boolean {
+    val prepared = Intent(intent).apply {
+        if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val canResolve = prepared.resolveActivity(context.packageManager) != null
+    if (canResolve) {
+        val launched = runCatching {
+            if (launcher != null) launcher(prepared) else context.startActivity(prepared)
+            true
+        }.getOrElse { ex ->
+            ex !is ActivityNotFoundException && ex !is SecurityException && false
+        }
+        if (launched) return true
+    }
+    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        .apply { if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+    runCatching {
+        if (launcher != null) launcher(fallback) else context.startActivity(fallback)
+    }
+    return false
+}
+
 internal fun openOemAutoStartSettings(context: Context): Boolean {
     val oemIntent = findOemAutoStartIntent(context)
     if (oemIntent != null) {
-        val launched = runCatching { context.startActivity(oemIntent); true }.getOrDefault(false)
-        if (launched) return true
+        return safeLaunchSettingsIntent(context, oemIntent)
     }
-    runCatching {
-        context.startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }
+    safeLaunchSettingsIntent(
+        context,
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    )
     return false
+}
+
+internal fun buildDeviceCompatibilityProfile(
+    context: Context,
+    storage: DeviceStorage? = null
+): DeviceCompatibilityProfile {
+    val pm = context.packageManager
+    val hasTelephony = pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+    val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+    val hasVoiceCalling = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING) || (hasTelephony && (tm?.isVoiceCapable != false))
+    } else {
+        hasTelephony && (tm?.isVoiceCapable ?: true)
+    }
+    val hasSmsCapability = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING) || (hasTelephony && (tm?.isSmsCapable ?: true))
+    } else {
+        hasTelephony && (tm?.isSmsCapable ?: true)
+    }
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val targetSdk = runCatching { context.applicationInfo.targetSdkVersion }.getOrDefault(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    val hasLocation = pm.hasSystemFeature(PackageManager.FEATURE_LOCATION) ||
+        pm.hasSystemFeature(PackageManager.FEATURE_LOCATION_GPS) ||
+        pm.hasSystemFeature(PackageManager.FEATURE_LOCATION_NETWORK)
+    return DeviceCompatibilityProfile(
+        sdkInt = Build.VERSION.SDK_INT,
+        targetSdk = targetSdk,
+        manufacturer = Build.MANUFACTURER.orEmpty(),
+        hasCamera = pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY),
+        hasMicrophone = pm.hasSystemFeature(PackageManager.FEATURE_MICROPHONE),
+        hasLocationHardware = hasLocation,
+        hasTelephony = hasTelephony,
+        hasVoiceCalling = hasVoiceCalling,
+        hasSmsCapability = hasSmsCapability,
+        isLowRamDevice = am?.isLowRamDevice == true,
+        hasAutoStartSetting = hasOemAutoStartSetting(context)
+    )
+}
+
+internal fun hasUsageAccessPermission(context: Context): Boolean {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+    } else {
+        @Suppress("DEPRECATION")
+        appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+    }
+    return if (mode == AppOpsManager.MODE_DEFAULT) {
+        ContextCompat.checkSelfPermission(context, "android.permission.PACKAGE_USAGE_STATS") ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        mode == AppOpsManager.MODE_ALLOWED
+    }
 }
 
 internal fun resolveAutoStartStatus(
@@ -74,28 +155,33 @@ internal fun resolveAutoStartStatus(
 }
 
 internal fun buildPermissionAuditResult(
-    sdkInt: Int,
-    manufacturer: String,
+    profile: DeviceCompatibilityProfile,
     grantedItems: Set<ChildPermissionId>,
     skippedNames: Set<String> = emptySet(),
-    hasAutoStartSetting: Boolean = manufacturer.trim().lowercase() in AUTO_START_OEMS,
     isAutoStartConfirmed: Boolean = ChildPermissionId.AUTO_START in grantedItems,
     autoStartStatusOverride: AutoStartStatus? = null
 ): PermissionAuditResult {
     val visible = linkedSetOf(
         ChildPermissionId.ACCESSIBILITY,
         ChildPermissionId.OVERLAY,
-        ChildPermissionId.CAMERA,
-        ChildPermissionId.MICROPHONE,
-        ChildPermissionId.NOTIFICATIONS_ACCESS,
-        ChildPermissionId.LOCATION,
         ChildPermissionId.BATTERY_OPTIMIZATION,
         ChildPermissionId.DEVICE_ADMIN
     )
-    if (sdkInt >= Build.VERSION_CODES.Q) visible += ChildPermissionId.ACTIVITY_RECOGNITION
+    if (profile.hasCamera) visible += ChildPermissionId.CAMERA
+    if (profile.hasMicrophone) visible += ChildPermissionId.MICROPHONE
+    if (!(profile.isLowRamDevice && profile.sdkInt < Build.VERSION_CODES.Q)) {
+        visible += ChildPermissionId.NOTIFICATIONS_ACCESS
+    }
+    if (profile.sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+        visible += ChildPermissionId.POST_NOTIFICATIONS
+    }
+    if (profile.hasLocationHardware) visible += ChildPermissionId.LOCATION
+    if (profile.sdkInt >= Build.VERSION_CODES.Q) visible += ChildPermissionId.ACTIVITY_RECOGNITION
+    if (profile.isUsageAccessFeatureEnabled) visible += ChildPermissionId.USAGE_ACCESS
+
     val autoStartStatus = autoStartStatusOverride ?: resolveAutoStartStatus(
-        manufacturer = manufacturer,
-        hasAutoStartSetting = hasAutoStartSetting,
+        manufacturer = profile.manufacturer,
+        hasAutoStartSetting = profile.hasAutoStartSetting,
         isAutoStartConfirmed = isAutoStartConfirmed
     )
     val autoStartActionable = autoStartStatus in setOf(
@@ -128,6 +214,26 @@ internal fun buildPermissionAuditResult(
     )
 }
 
+internal fun buildPermissionAuditResult(
+    sdkInt: Int,
+    manufacturer: String,
+    grantedItems: Set<ChildPermissionId>,
+    skippedNames: Set<String> = emptySet(),
+    hasAutoStartSetting: Boolean = manufacturer.trim().lowercase() in AUTO_START_OEMS,
+    isAutoStartConfirmed: Boolean = ChildPermissionId.AUTO_START in grantedItems,
+    autoStartStatusOverride: AutoStartStatus? = null
+): PermissionAuditResult = buildPermissionAuditResult(
+    profile = DeviceCompatibilityProfile(
+        sdkInt = sdkInt,
+        manufacturer = manufacturer,
+        hasAutoStartSetting = hasAutoStartSetting
+    ),
+    grantedItems = grantedItems,
+    skippedNames = skippedNames,
+    isAutoStartConfirmed = isAutoStartConfirmed,
+    autoStartStatusOverride = autoStartStatusOverride
+)
+
 internal fun auditChildPermissions(context: Context, storage: DeviceStorage): PermissionAuditResult {
     val granted = mutableSetOf<ChildPermissionId>()
     val enabledA11y = Settings.Secure.getString(
@@ -148,6 +254,11 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
     }
     if (NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)) {
         granted += ChildPermissionId.NOTIFICATIONS_ACCESS
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    ) {
+        granted += ChildPermissionId.POST_NOTIFICATIONS
     }
     val fineLocation = ContextCompat.checkSelfPermission(
         context, Manifest.permission.ACCESS_FINE_LOCATION
@@ -173,8 +284,8 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
         granted += ChildPermissionId.DEVICE_ADMIN
     }
 
-    val autoStartAvailable = hasOemAutoStartSetting(context)
-    val autoStartConfirmed = autoStartAvailable && storage.isAutoStartConfirmed
+    val profile = buildDeviceCompatibilityProfile(context, storage)
+    val autoStartConfirmed = profile.hasAutoStartSetting && storage.isAutoStartConfirmed
 
     // Clear stale skip entries only after actual audit confirms a genuine grant (or confirmed manual auto-start).
     val handledNames = buildSet {
@@ -189,11 +300,9 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
     }
 
     return buildPermissionAuditResult(
-        sdkInt = Build.VERSION.SDK_INT,
-        manufacturer = Build.MANUFACTURER.orEmpty(),
+        profile = profile,
         grantedItems = granted,
         skippedNames = storage.skippedPermissions,
-        hasAutoStartSetting = autoStartAvailable,
         isAutoStartConfirmed = autoStartConfirmed
     )
 }
@@ -203,15 +312,21 @@ internal fun buildAutoPromptQueue(audit: PermissionAuditResult): List<ChildPermi
         ChildPermissionId.CAMERA,
         ChildPermissionId.MICROPHONE,
         ChildPermissionId.LOCATION,
-        ChildPermissionId.ACTIVITY_RECOGNITION
+        ChildPermissionId.ACTIVITY_RECOGNITION,
+        ChildPermissionId.POST_NOTIFICATIONS
     )
     return orderedRuntime.filter {
         it in audit.visibleItems && it !in audit.grantedItems && it !in audit.skippedItems
     }
 }
 
+internal fun applicableUsageSafetyItems(context: Context): List<UsageSafetyPermissionId> {
+    val profile = buildDeviceCompatibilityProfile(context)
+    return UsageSafetyPermissionId.entries.filter { it.isApplicable(profile) }
+}
+
 internal fun usageSafetyGrantedCount(context: Context): Int =
-    UsageSafetyPermissionId.entries.count { it.isGranted(context) }
+    applicableUsageSafetyItems(context).count { it.isGranted(context) }
 
 internal fun hasAnyUsageSafetyPermissionGranted(context: Context): Boolean =
     usageSafetyGrantedCount(context) > 0
@@ -238,8 +353,13 @@ internal fun setAppIconHidden(context: Context, storage: DeviceStorage, hide: Bo
 }
 
 internal fun buildPermissionReportEntries(context: Context, storage: DeviceStorage): List<PermissionReportEntry> {
+    val profile = buildDeviceCompatibilityProfile(context, storage)
     val audit = auditChildPermissions(context, storage)
     val skipped = storage.skippedPermissions
+    val hasPartialLocation = ChildPermissionId.LOCATION in audit.visibleItems &&
+        ChildPermissionId.LOCATION !in audit.grantedItems &&
+        (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED)
     val basicEntries = ChildPermissionId.entries.map { perm ->
         when (perm) {
             ChildPermissionId.AUTO_START -> when (audit.autoStartStatus) {
@@ -286,6 +406,22 @@ internal fun buildPermissionReportEntries(context: Context, storage: DeviceStora
                     verificationType = PermissionVerificationType.OEM_SETTINGS
                 )
             }
+            ChildPermissionId.LOCATION -> {
+                val applicable = perm in audit.visibleItems
+                val isGranted = perm in audit.grantedItems
+                PermissionReportEntry(
+                    permission = perm.name,
+                    applicability = if (applicable) PermissionApplicability.APPLICABLE else PermissionApplicability.NOT_APPLICABLE,
+                    grantStatus = when {
+                        !applicable -> PermissionGrantStatus.UNKNOWN
+                        isGranted -> PermissionGrantStatus.GRANTED
+                        hasPartialLocation -> PermissionGrantStatus.PARTIAL
+                        else -> PermissionGrantStatus.DENIED
+                    },
+                    skippedDuringSetup = applicable && !isGranted && perm.name in skipped,
+                    verificationType = if (applicable) PermissionVerificationType.ANDROID_SYSTEM else PermissionVerificationType.NOT_APPLICABLE
+                )
+            }
             else -> {
                 val applicable = perm in audit.visibleItems
                 val isGranted = perm in audit.grantedItems
@@ -304,13 +440,14 @@ internal fun buildPermissionReportEntries(context: Context, storage: DeviceStora
         }
     }
     val usageEntries = UsageSafetyPermissionId.entries.map { perm ->
-        val isGranted = perm.isGranted(context)
+        val applicable = perm.isApplicable(profile)
+        val status = if (applicable) perm.grantStatus(context) else PermissionGrantStatus.UNKNOWN
         PermissionReportEntry(
             permission = perm.name,
-            applicability = PermissionApplicability.APPLICABLE,
-            grantStatus = if (isGranted) PermissionGrantStatus.GRANTED else PermissionGrantStatus.DENIED,
-            skippedDuringSetup = !isGranted && perm.name in skipped,
-            verificationType = PermissionVerificationType.ANDROID_SYSTEM
+            applicability = if (applicable) PermissionApplicability.APPLICABLE else PermissionApplicability.NOT_APPLICABLE,
+            grantStatus = status,
+            skippedDuringSetup = applicable && status != PermissionGrantStatus.GRANTED && perm.name in skipped,
+            verificationType = if (applicable) PermissionVerificationType.ANDROID_SYSTEM else PermissionVerificationType.NOT_APPLICABLE
         )
     }
     return (basicEntries + usageEntries).sortedBy { it.permission }

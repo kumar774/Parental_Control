@@ -1,5 +1,19 @@
 # Current status and verification ledger
 
+## 2026-12-06 — Child App Android 8–17 Compatibility, Hardware Applicability & Bounded FGS Lifecycle (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **SDK & Zero Schema Changes**: Retained `minSdk = 26`, `targetSdk = 35`, `compileSdk = 36` in `Child_app/app/build.gradle.kts`. Zero new database tables, columns, or migrations.
+- **Shared Compatibility & Hardware Applicability (`PermissionModels.kt`, `PermissionManager.kt`, `AndroidManifest.xml`)**:
+  - Added `DeviceCompatibilityProfile` (`sdkInt`, `targetSdk`, `manufacturer`, camera/mic/location/telephony/voice/SMS hardware flags, `isLowRamDevice`, `hasAutoStartSetting`, `isUsageAccessFeatureEnabled`).
+  - Gated `CAMERA`, `MICROPHONE`, `LOCATION`, `NOTIFICATIONS_ACCESS` (low-RAM < API 29), `POST_NOTIFICATIONS` (API 33+), `ACTIVITY_RECOGNITION` (API 29+), and `UsageSafetyPermissionId` (`CALL_LOGS`, `PHONE`, `SMS`) by OS version and `PackageManager.hasSystemFeature(...)`; added `<uses-feature android:name="android.hardware.telephony" android:required="false" />` and `READ_MEDIA_VISUAL_USER_SELECTED` to `AndroidManifest.xml`.
+  - Added `PermissionGrantStatus.PARTIAL` for Android 14+ Selected Photos Access (`READ_MEDIA_VISUAL_USER_SELECTED`) and foreground/approximate-only Location; added `ChildPermissionId.USAGE_ACCESS` prep (inactive until screen-time feature is activated).
+  - Added `safeLaunchSettingsIntent()` across `PermissionChecklistScreen`, `UsageSafetyScreen`, `ChildHomeScreen`, and `openOemAutoStartSettings()` to prevent `ActivityNotFoundException` / `SecurityException` crashes or stale pending states.
+- **Device Admin & Background Lifecycle (`device_admin.xml`, `ChildMonitoringService.kt`)**:
+  - Trimmed `device_admin.xml` to `<force-lock />` and `<watch-login />` (removed `wipe-data`, `reset-password`, `disable-keyguard-features`).
+  - Updated `ChildMonitoringService` to track `activeStartId`, call `stopSelf(startId)` when bounded `performInitialSync()` completes, and implement Android 15+ `onTimeout(startId, fgsType)`.
+- **Backend (`child.routes.ts`)**: Added `POST_NOTIFICATIONS` and `USAGE_ACCESS` to `ALLOWED_CHILD_PERMISSIONS` and `PARTIAL` to `permissionEntrySchema.grantStatus` (no false transitions on `PARTIAL` or `NOT_APPLICABLE`).
+- **Verification**: `backend` `tsc --noEmit` (0 errors), `tsc` (0 errors), `npm test` (`198/198` unit/`pg-mem` + `22/22` DB safety preflight), `Parent_app` `:app:testDebugUnitTest :app:assembleDebug` (`BUILD SUCCESSFUL`), `Admin_panel` `npm run build` (`vite build` passed), `Child_app` `:app:testDebugUnitTest :app:assembleDebug` running after `telephony` `uses-feature` manifest fix (`:app:lintDebug` prior run found 0 `NewApi` issues and 5 pre-existing `debug_network_security.xml` errors). Physical Vivo `I2220` disconnected (`adb devices` empty).
+
 ## 2026-12-05 — Child Onboarding Targeted Corrections: Sync Ordering, Skip History, Setup Separation & OEM Auto-Start (`feat/child-onboarding-permissions-dashboard`, PR #12)
 
 - **Zero Schema Changes**: Reused existing `0029` columns (`basic_setup_completed`, `basic_setup_completed_at`, `permission_skip_history`, `permission_status_snapshot`, `permission_reported_at`) with zero new tables, columns, or migrations.

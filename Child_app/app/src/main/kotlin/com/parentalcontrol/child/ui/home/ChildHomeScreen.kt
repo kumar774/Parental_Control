@@ -74,7 +74,7 @@ fun ChildHomeScreen(
     var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
     var basicAudit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
     var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
-    val usageSafetyTotal = UsageSafetyPermissionId.entries.size
+    val usageSafetyTotal = remember(context) { com.parentalcontrol.child.permissions.applicableUsageSafetyItems(context).size }
 
     val coroutineScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
@@ -598,13 +598,8 @@ private fun KeepaliveGuideScreen(onBack: () -> Unit) {
                         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
                     } else {
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                    }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(intent) }.onFailure {
-                        context.startActivity(
-                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
                     }
+                    com.parentalcontrol.child.permissions.safeLaunchSettingsIntent(context, intent)
                 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(24.dp),

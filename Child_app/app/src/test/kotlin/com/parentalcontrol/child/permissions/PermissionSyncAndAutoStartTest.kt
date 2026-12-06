@@ -151,6 +151,7 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.CAMERA,
                 ChildPermissionId.MICROPHONE,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.POST_NOTIFICATIONS,
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
@@ -176,6 +177,7 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.CAMERA,
                 ChildPermissionId.MICROPHONE,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.POST_NOTIFICATIONS,
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
@@ -214,6 +216,7 @@ class PermissionSyncAndAutoStartTest {
                 ChildPermissionId.CAMERA,
                 ChildPermissionId.MICROPHONE,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.POST_NOTIFICATIONS,
                 ChildPermissionId.LOCATION,
                 ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
@@ -251,5 +254,88 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.AUTO_START in disabled.grantedItems)
         assertFalse(disabled.isItemSatisfied(ChildPermissionId.AUTO_START))
         assertNotNull(storage.currentAssociationKey())
+    }
+
+    // --- Android 8-17 (API 26-37) & Hardware Capability Compatibility ---
+
+    @Test
+    fun api26Through37MatrixAppliesVersionSpecificPermissionsAccurately() {
+        for (api in 26..37) {
+            val profile = DeviceCompatibilityProfile(
+                sdkInt = api,
+                manufacturer = "Google",
+                hasAutoStartSetting = false
+            )
+            val audit = buildPermissionAuditResult(profile = profile, grantedItems = emptySet())
+            assertEquals(api >= 29, ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
+            assertEquals(api >= 33, ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
+            // Usage Access remains excluded until screen-time feature is activated
+            assertFalse(ChildPermissionId.USAGE_ACCESS in audit.visibleItems)
+            assertFalse(ChildPermissionId.AUTO_START in audit.visibleItems)
+
+            val storagePerms = UsageSafetyPermissionId.STORAGE.runtimePermissions(api)
+            when {
+                api >= 34 -> assertEquals(
+                    listOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"),
+                    storagePerms.toList()
+                )
+                api == 33 -> assertEquals(listOf("android.permission.READ_MEDIA_IMAGES"), storagePerms.toList())
+                else -> assertEquals(listOf("android.permission.READ_EXTERNAL_STORAGE"), storagePerms.toList())
+            }
+        }
+    }
+
+    @Test
+    fun hardwareCapabilitiesFilterBasicAndUsageSafetyApplicability() {
+        val wifiTablet = DeviceCompatibilityProfile(
+            sdkInt = 34,
+            manufacturer = "Samsung",
+            hasCamera = false,
+            hasMicrophone = false,
+            hasLocationHardware = false,
+            hasTelephony = false,
+            hasVoiceCalling = false,
+            hasSmsCapability = false,
+            hasAutoStartSetting = false
+        )
+        val tabletAudit = buildPermissionAuditResult(profile = wifiTablet, grantedItems = emptySet())
+        assertFalse(ChildPermissionId.CAMERA in tabletAudit.visibleItems)
+        assertFalse(ChildPermissionId.MICROPHONE in tabletAudit.visibleItems)
+        assertFalse(ChildPermissionId.LOCATION in tabletAudit.visibleItems)
+        assertFalse(UsageSafetyPermissionId.CALL_LOGS.isApplicable(wifiTablet))
+        assertFalse(UsageSafetyPermissionId.PHONE.isApplicable(wifiTablet))
+        assertFalse(UsageSafetyPermissionId.SMS.isApplicable(wifiTablet))
+        assertTrue(UsageSafetyPermissionId.CONTACTS.isApplicable(wifiTablet))
+        assertTrue(UsageSafetyPermissionId.STORAGE.isApplicable(wifiTablet))
+
+        val dataOnlyTablet = wifiTablet.copy(hasTelephony = true, hasVoiceCalling = false, hasSmsCapability = false)
+        assertFalse(UsageSafetyPermissionId.CALL_LOGS.isApplicable(dataOnlyTablet))
+        assertFalse(UsageSafetyPermissionId.PHONE.isApplicable(dataOnlyTablet))
+        assertFalse(UsageSafetyPermissionId.SMS.isApplicable(dataOnlyTablet))
+
+        val noSimPhone = wifiTablet.copy(hasCamera = true, hasTelephony = true, hasVoiceCalling = true, hasSmsCapability = true)
+        assertTrue(UsageSafetyPermissionId.CALL_LOGS.isApplicable(noSimPhone))
+        assertTrue(UsageSafetyPermissionId.PHONE.isApplicable(noSimPhone))
+        assertTrue(UsageSafetyPermissionId.SMS.isApplicable(noSimPhone))
+    }
+
+    @Test
+    fun lowRamAndroid8ExcludesNotificationListenerAndUsageAccessPrepRespectsFeatureFlag() {
+        val lowRamApi27 = DeviceCompatibilityProfile(
+            sdkInt = 27,
+            manufacturer = "Google",
+            isLowRamDevice = true,
+            hasAutoStartSetting = false
+        )
+        val audit27 = buildPermissionAuditResult(profile = lowRamApi27, grantedItems = emptySet())
+        assertFalse(ChildPermissionId.NOTIFICATIONS_ACCESS in audit27.visibleItems)
+
+        val lowRamApi29 = lowRamApi27.copy(sdkInt = 29)
+        val audit29 = buildPermissionAuditResult(profile = lowRamApi29, grantedItems = emptySet())
+        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in audit29.visibleItems)
+
+        val usageEnabled = lowRamApi29.copy(isUsageAccessFeatureEnabled = true)
+        val auditUsage = buildPermissionAuditResult(profile = usageEnabled, grantedItems = emptySet())
+        assertTrue(ChildPermissionId.USAGE_ACCESS in auditUsage.visibleItems)
     }
 }

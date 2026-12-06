@@ -331,11 +331,13 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     'CAMERA',
     'MICROPHONE',
     'NOTIFICATIONS_ACCESS',
+    'POST_NOTIFICATIONS',
     'LOCATION',
     'ACTIVITY_RECOGNITION',
     'BATTERY_OPTIMIZATION',
     'AUTO_START',
     'DEVICE_ADMIN',
+    'USAGE_ACCESS',
     'CALL_LOGS',
     'PHONE',
     'CONTACTS',
@@ -346,7 +348,7 @@ export const childRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   const permissionEntrySchema = z.object({
     permission: z.enum(ALLOWED_CHILD_PERMISSIONS),
     applicability: z.enum(['APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN']),
-    grantStatus: z.enum(['GRANTED', 'DENIED', 'UNKNOWN', 'MANUALLY_CONFIRMED', 'VERIFIED_ENABLED', 'VERIFIED_DISABLED']),
+    grantStatus: z.enum(['GRANTED', 'DENIED', 'PARTIAL', 'UNKNOWN', 'MANUALLY_CONFIRMED', 'VERIFIED_ENABLED', 'VERIFIED_DISABLED']),
     skippedDuringSetup: z.boolean(),
     verificationType: z.enum(['ANDROID_SYSTEM', 'OEM_SETTINGS', 'MANUAL_CONFIRMATION', 'NOT_APPLICABLE', 'UNKNOWN']),
   });

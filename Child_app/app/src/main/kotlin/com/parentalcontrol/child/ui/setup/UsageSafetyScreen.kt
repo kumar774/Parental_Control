@@ -34,7 +34,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.parentalcontrol.child.permissions.PermissionGrantStatus
 import com.parentalcontrol.child.permissions.UsageSafetyPermissionId
+import com.parentalcontrol.child.permissions.applicableUsageSafetyItems
+import com.parentalcontrol.child.permissions.safeLaunchSettingsIntent
 import com.parentalcontrol.child.permissions.syncPermissionsWithBackend
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.ui.pairing.BrandPurple
@@ -97,16 +100,21 @@ fun UsageSafetyScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
+    val applicableItems = remember(context) { applicableUsageSafetyItems(context) }
     var grantedSet by remember {
-        mutableStateOf(UsageSafetyPermissionId.entries.filterTo(mutableSetOf()) { it.isGranted(context) })
+        mutableStateOf(applicableItems.filterTo(mutableSetOf()) { it.isGranted(context) })
+    }
+    var partialSet by remember {
+        mutableStateOf(applicableItems.filterTo(mutableSetOf()) { it.grantStatus(context) == PermissionGrantStatus.PARTIAL })
     }
     var activePerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
     var goEnableDialogPerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
     var requestStartedAtMs by remember { mutableLongStateOf(0L) }
 
     fun refreshGranted() {
-        val updated = UsageSafetyPermissionId.entries.filterTo(mutableSetOf()) { it.isGranted(context) }
+        val updated = applicableItems.filterTo(mutableSetOf()) { it.isGranted(context) }
         grantedSet = updated
+        partialSet = applicableItems.filterTo(mutableSetOf()) { it.grantStatus(context) == PermissionGrantStatus.PARTIAL }
         val grantedNames = updated.map { it.name }.toSet()
         val cleared = storage.skippedPermissions intersect grantedNames
         if (cleared.isNotEmpty()) {
@@ -125,7 +133,7 @@ fun UsageSafetyScreen(
 
     LaunchedEffect(grantedSet, isFromDashboard) {
         if (!isFromDashboard) {
-            val allGranted = UsageSafetyPermissionId.entries.all { it in grantedSet }
+            val allGranted = applicableItems.all { it in grantedSet }
             if (allGranted) {
                 delay(350L)
                 onDone()
@@ -163,17 +171,17 @@ fun UsageSafetyScreen(
 
     fun openAppInfoFor(perm: UsageSafetyPermissionId) {
         activePerm = perm
-        context.startActivity(
+        safeLaunchSettingsIntent(
+            context,
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
 
     fun onToggleClick(perm: UsageSafetyPermissionId) {
         if (perm in grantedSet) {
-            context.startActivity(
+            safeLaunchSettingsIntent(
+                context,
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
             return
         }
@@ -236,7 +244,7 @@ fun UsageSafetyScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            text = item.title,
+                            text = if (item in partialSet) "${item.title} (Partial)" else item.title,
                             modifier = Modifier.weight(1f),
                             fontSize = 14.sp,
                             color = Color(0xFF1E293B)
@@ -302,28 +310,37 @@ fun UsageSafetyScreen(
             lineHeight = 19.sp,
             color = Color(0xFF475569)
         )
-        Spacer(Modifier.height(16.dp))
-        safetyCard(
-            title = "Call Safety",
-            subtitle = "After activation, you can block their calls and check the call logs of this device on the \"Child Guard for Parent\" app's notification page.",
-            items = listOf(
-                UsageSafetyPermissionId.CALL_LOGS,
-                UsageSafetyPermissionId.PHONE,
-                UsageSafetyPermissionId.CONTACTS
+        val callSafetyItems = listOf(
+            UsageSafetyPermissionId.CALL_LOGS,
+            UsageSafetyPermissionId.PHONE,
+            UsageSafetyPermissionId.CONTACTS
+        ).filter { it in applicableItems }
+        if (callSafetyItems.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            safetyCard(
+                title = "Call Safety",
+                subtitle = "After activation, you can block their calls and check the call logs of this device on the \"Child Guard for Parent\" app's notification page.",
+                items = callSafetyItems
             )
-        )
-        Spacer(Modifier.height(12.dp))
-        safetyCard(
-            title = "SMS Safety",
-            subtitle = "After activation, you can check the SMS messages received and sent by this device on the \"Child Guard for Parent\" app's notification page.",
-            items = listOf(UsageSafetyPermissionId.SMS)
-        )
-        Spacer(Modifier.height(12.dp))
-        safetyCard(
-            title = "Albums Safety",
-            subtitle = "After activation, if new images on this device are inappropriate, they will be detected, and you can check them on the \"Child Guard for Parent\" app's notification page.",
-            items = listOf(UsageSafetyPermissionId.STORAGE)
-        )
+        }
+        val smsSafetyItems = listOf(UsageSafetyPermissionId.SMS).filter { it in applicableItems }
+        if (smsSafetyItems.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            safetyCard(
+                title = "SMS Safety",
+                subtitle = "After activation, you can check the SMS messages received and sent by this device on the \"Child Guard for Parent\" app's notification page.",
+                items = smsSafetyItems
+            )
+        }
+        val albumSafetyItems = listOf(UsageSafetyPermissionId.STORAGE).filter { it in applicableItems }
+        if (albumSafetyItems.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            safetyCard(
+                title = "Albums Safety",
+                subtitle = "After activation, if new images on this device are inappropriate, they will be detected, and you can check them on the \"Child Guard for Parent\" app's notification page.",
+                items = albumSafetyItems
+            )
+        }
         Spacer(Modifier.height(24.dp))
     }
 }

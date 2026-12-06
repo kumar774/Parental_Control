@@ -286,9 +286,13 @@ fun PermissionChecklistScreen(
 
     fun openAppDetailsSettings(perm: ChildPermissionId) {
         lastRequestedSpecial = perm
-        settingsLauncher.launch(
+        val launched = safeLaunchSettingsIntent(
+            context,
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        )
+        ) { settingsLauncher.launch(it) }
+        if (!launched) {
+            lastRequestedSpecial = null
+        }
     }
 
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
@@ -335,19 +339,30 @@ fun PermissionChecklistScreen(
         autoIndex++
     }
 
+    fun launchSpecialSettings(id: ChildPermissionId, intent: Intent, watch: Boolean = false) {
+        lastRequestedSpecial = id
+        watchSpecialPermission = if (watch) id else null
+        val launched = safeLaunchSettingsIntent(context, intent) { settingsLauncher.launch(it) }
+        if (!launched) {
+            lastRequestedSpecial = null
+            watchSpecialPermission = null
+            if (!isFromDashboard) {
+                notEnabledPermission = id
+            }
+        }
+    }
+
     fun launchPermissionSettings(id: ChildPermissionId) {
         when (id) {
             ChildPermissionId.ACCESSIBILITY -> {
-                lastRequestedSpecial = id
-                watchSpecialPermission = id
                 showAccessibilityFloatingGuide(context)
-                settingsLauncher.launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                launchSpecialSettings(id, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), watch = true)
             }
             ChildPermissionId.OVERLAY -> {
-                lastRequestedSpecial = id
-                watchSpecialPermission = id
-                settingsLauncher.launch(
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                launchSpecialSettings(
+                    id,
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
+                    watch = true
                 )
             }
             ChildPermissionId.CAMERA -> {
@@ -361,9 +376,14 @@ fun PermissionChecklistScreen(
                 runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             }
             ChildPermissionId.NOTIFICATIONS_ACCESS -> {
-                lastRequestedSpecial = id
-                watchSpecialPermission = id
-                settingsLauncher.launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                launchSpecialSettings(id, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), watch = true)
+            }
+            ChildPermissionId.POST_NOTIFICATIONS -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (autoIndex !in autoQueue.indices) lastManualRuntimePermission = id
+                    runtimeRequestStartedAtMs = System.currentTimeMillis()
+                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
             }
             ChildPermissionId.LOCATION -> {
                 if (autoIndex !in autoQueue.indices) lastManualRuntimePermission = id
@@ -386,8 +406,8 @@ fun PermissionChecklistScreen(
                     runtimePermissionLauncher.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
                 }
             ChildPermissionId.BATTERY_OPTIMIZATION -> {
-                lastRequestedSpecial = id
-                settingsLauncher.launch(
+                launchSpecialSettings(
+                    id,
                     Intent(
                         Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:${context.packageName}")
@@ -412,7 +432,10 @@ fun PermissionChecklistScreen(
                         "Protects Child Guard from unauthorized removal."
                     )
                 }
-                settingsLauncher.launch(intent)
+                launchSpecialSettings(id, intent)
+            }
+            ChildPermissionId.USAGE_ACCESS -> {
+                launchSpecialSettings(id, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             }
         }
     }

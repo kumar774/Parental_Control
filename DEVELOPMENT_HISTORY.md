@@ -1,5 +1,10 @@
 # Development History
 
+## 2026-12-06 — Child App Android 8–17 Compatibility & Background Lifecycle Corrections (PR #12)
+
+- **Shared Compatibility & Hardware Filtering (`PermissionModels.kt`, `PermissionManager.kt`, `AndroidManifest.xml`)**: Added `DeviceCompatibilityProfile`, `PackageManager` hardware gating (`CAMERA`, `MICROPHONE`, `LOCATION`, `CALL_LOGS`, `PHONE`, `SMS`), `<uses-feature android:name="android.hardware.telephony" android:required="false" />`, `POST_NOTIFICATIONS` (API 33+), `READ_MEDIA_VISUAL_USER_SELECTED` (`PermissionGrantStatus.PARTIAL` on API 34+), `USAGE_ACCESS` feature-pending prep (`hasUsageAccessPermission`), and `safeLaunchSettingsIntent()`.
+- **Device Admin, Service Lifecycle & Backend (`device_admin.xml`, `ChildMonitoringService.kt`, `PermissionChecklistScreen.kt`, `UsageSafetyScreen.kt`, `ChildHomeScreen.kt`, `child.routes.ts`)**: Removed `wipe-data`, `reset-password`, and `disable-keyguard-features` from `device_admin.xml`; added `stopSelf(startId)` and Android 15+ `onTimeout()` to `ChildMonitoringService`; updated `UsageSafetyScreen` & `ChildHomeScreen` to use applicable item counts; extended `ALLOWED_CHILD_PERMISSIONS` (`POST_NOTIFICATIONS`, `USAGE_ACCESS`) and `grantStatus` (`PARTIAL`).
+
 ## 2026-12-05 — Final Targeted Corrections: Child Permission Sync, Skip History, Setup Separation & OEM Auto-Start (PR #12)
 
 - **Backend (`child.routes.ts`, `real-pairing-and-consent.test.ts`)**: Replaced `clientReportedAtMs` wall-clock ordering with transaction-locked `permission_status_snapshot.revision` (`expectedRevision`) in `POST /api/v1/child/permissions` (preserving idempotent duplicate retry without false transitions), exposed `permissionSnapshotRevision` on `GET /api/v1/child/setup`, decoupled `POST /api/v1/child/setup/complete` from overwriting `permission_skip_history`, and added `VERIFIED_ENABLED`, `VERIFIED_DISABLED`, and `verificationType: 'UNKNOWN'`.

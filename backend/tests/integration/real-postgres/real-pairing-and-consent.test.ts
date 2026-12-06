@@ -1596,6 +1596,26 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.deepEqual(setupAfterJson.skippedPermissions, []);
     assert.equal(setupAfterJson.permissionSnapshotRevision, clearedSkipJson.revision + 1);
 
+    // 7e. POST_NOTIFICATIONS, USAGE_ACCESS, and PARTIAL grantStatus accepted without false transitions
+    const compatReport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: setupAfterJson.permissionSnapshotRevision,
+        permissions: [
+          { permission: 'POST_NOTIFICATIONS', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'USAGE_ACCESS', applicability: 'NOT_APPLICABLE', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'NOT_APPLICABLE' },
+          { permission: 'STORAGE', applicability: 'APPLICABLE', grantStatus: 'PARTIAL', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'LOCATION', applicability: 'APPLICABLE', grantStatus: 'PARTIAL', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(compatReport.statusCode, 200, compatReport.body);
+    const compatJson = JSON.parse(compatReport.body);
+    assert.equal(compatJson.changed, true);
+    assert.deepEqual(compatJson.transitions, []);
+
     // 8. Parent GET /devices/:deviceId exposes basicSetupCompleted and permissionStatusSnapshot
     const parentDevice = await app.inject({
       method: 'GET',
