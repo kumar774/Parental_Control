@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -226,11 +227,16 @@ internal val PERMISSION_GROUPS = listOf(
         items = listOf(ChildPermissionId.LOCATION, ChildPermissionId.ACTIVITY_RECOGNITION)
     ),
     PermissionGroupSpec(
+        title = "App Notifications",
+        description = "Show Child Guard supervision status and setup notifications on this device.",
+        icon = Icons.Default.Notifications,
+        items = listOf(ChildPermissionId.POST_NOTIFICATIONS)
+    ),
+    PermissionGroupSpec(
         title = "Keep running in the background",
         description = "To ensure the stable operation of Child Guard in the background, you need to grant the following permissions.",
         icon = Icons.Default.BatteryChargingFull,
         items = listOf(
-            ChildPermissionId.POST_NOTIFICATIONS,
             ChildPermissionId.BATTERY_OPTIMIZATION,
             ChildPermissionId.AUTO_START,
             ChildPermissionId.DEVICE_ADMIN

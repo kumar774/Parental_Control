@@ -482,6 +482,37 @@ class DeviceStorageTest {
     }
 
     @Test
+    fun testOwnNotificationGroupAndSkipHistoryIndependence() {
+        deviceStorage.skippedPermissions = setOf("POST_NOTIFICATIONS")
+        val restored = DeviceStorage.createForTesting(mockSharedPreferences)
+        val requiredSet = setOf(
+            com.parentalcontrol.child.permissions.ChildPermissionId.ACCESSIBILITY,
+            com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
+            com.parentalcontrol.child.permissions.ChildPermissionId.NOTIFICATIONS_ACCESS,
+            com.parentalcontrol.child.permissions.ChildPermissionId.BATTERY_OPTIMIZATION,
+            com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN
+        )
+        val audit = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+            profile = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
+                sdkInt = 35,
+                manufacturer = "Google",
+                hasAutoStartSetting = false
+            ),
+            grantedItems = requiredSet,
+            skippedNames = restored.skippedPermissions
+        )
+        assertTrue(audit.allRequiredHandled)
+        assertEquals("All enabled", com.parentalcontrol.child.permissions.computeBasicPermissionsStatus(audit))
+        val appNotifGroup = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "App Notifications" }
+        assertTrue(appNotifGroup.description.contains("supervision status"))
+        assertTrue(com.parentalcontrol.child.permissions.filterChecklistGroupItems(appNotifGroup, audit, isFromDashboard = false).isEmpty())
+        assertEquals(
+            listOf(com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS),
+            com.parentalcontrol.child.permissions.filterChecklistGroupItems(appNotifGroup, audit, isFromDashboard = true)
+        )
+    }
+
+    @Test
     fun testPostChecklistStagesAndUsageSafetyStatus() {
         deviceStorage.setupStage = SetupStage.USAGE_SAFETY_PENDING
         deviceStorage.hasOpenedUsageSafety = true
