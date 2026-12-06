@@ -599,7 +599,7 @@ private fun KeepaliveGuideScreen(onBack: () -> Unit) {
                     } else {
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
                     }
-                    com.parentalcontrol.child.permissions.safeLaunchSettingsIntent(context, intent)
+                    com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult(context, intent)
                 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(24.dp),

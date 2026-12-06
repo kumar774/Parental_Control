@@ -35,9 +35,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.parentalcontrol.child.permissions.PermissionGrantStatus
+import com.parentalcontrol.child.permissions.SettingsLaunchOutcome
 import com.parentalcontrol.child.permissions.UsageSafetyPermissionId
 import com.parentalcontrol.child.permissions.applicableUsageSafetyItems
-import com.parentalcontrol.child.permissions.safeLaunchSettingsIntent
+import com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult
 import com.parentalcontrol.child.permissions.syncPermissionsWithBackend
 import com.parentalcontrol.child.storage.DeviceStorage
 import com.parentalcontrol.child.ui.pairing.BrandPurple
@@ -102,19 +103,20 @@ fun UsageSafetyScreen(
     val coroutineScope = rememberCoroutineScope()
     val applicableItems = remember(context) { applicableUsageSafetyItems(context) }
     var grantedSet by remember {
-        mutableStateOf(applicableItems.filterTo(mutableSetOf()) { it.isGranted(context) })
+        mutableStateOf(applicableItems.filter { it.isGranted(context) }.toSet())
     }
     var partialSet by remember {
-        mutableStateOf(applicableItems.filterTo(mutableSetOf()) { it.grantStatus(context) == PermissionGrantStatus.PARTIAL })
+        mutableStateOf(applicableItems.filter { it.grantStatus(context) == PermissionGrantStatus.PARTIAL }.toSet())
     }
     var activePerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
     var goEnableDialogPerm by remember { mutableStateOf<UsageSafetyPermissionId?>(null) }
+    var settingsNotice by remember { mutableStateOf<String?>(null) }
     var requestStartedAtMs by remember { mutableLongStateOf(0L) }
 
     fun refreshGranted() {
-        val updated = applicableItems.filterTo(mutableSetOf()) { it.isGranted(context) }
+        val updated = applicableItems.filter { it.isGranted(context) }.toSet()
         grantedSet = updated
-        partialSet = applicableItems.filterTo(mutableSetOf()) { it.grantStatus(context) == PermissionGrantStatus.PARTIAL }
+        partialSet = applicableItems.filter { it.grantStatus(context) == PermissionGrantStatus.PARTIAL }.toSet()
         val grantedNames = updated.map { it.name }.toSet()
         val cleared = storage.skippedPermissions intersect grantedNames
         if (cleared.isNotEmpty()) {
@@ -171,18 +173,33 @@ fun UsageSafetyScreen(
 
     fun openAppInfoFor(perm: UsageSafetyPermissionId) {
         activePerm = perm
-        safeLaunchSettingsIntent(
-            context,
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        )
+        when (
+            safeLaunchSettingsIntentResult(
+                context,
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            )
+        ) {
+            SettingsLaunchOutcome.OPENED_REQUESTED,
+            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS -> Unit
+            SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY,
+            SettingsLaunchOutcome.SECURITY_RESTRICTED -> {
+                activePerm = null
+                settingsNotice = "Unable to open App Info settings on this device."
+            }
+        }
     }
 
     fun onToggleClick(perm: UsageSafetyPermissionId) {
         if (perm in grantedSet) {
-            safeLaunchSettingsIntent(
+            val outcome = safeLaunchSettingsIntentResult(
                 context,
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
             )
+            if (outcome == SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY ||
+                outcome == SettingsLaunchOutcome.SECURITY_RESTRICTED
+            ) {
+                settingsNotice = "Unable to open App Info settings on this device."
+            }
             return
         }
         val key = "USAGE_${perm.name}"
@@ -193,6 +210,19 @@ fun UsageSafetyScreen(
         activePerm = perm
         requestStartedAtMs = System.currentTimeMillis()
         runtimeLauncher.launch(perm.runtimePermissions(Build.VERSION.SDK_INT))
+    }
+
+    if (settingsNotice != null) {
+        AlertDialog(
+            onDismissRequest = { settingsNotice = null },
+            title = { Text("Settings Navigation", fontWeight = FontWeight.Bold) },
+            text = { Text(settingsNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { settingsNotice = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
     }
 
     if (goEnableDialogPerm != null) {

@@ -97,17 +97,25 @@ internal fun safeLaunchSettingsIntent(
     launcher: ((Intent) -> Unit)? = null
 ): Boolean = safeLaunchSettingsIntentResult(context, intent, launcher) == SettingsLaunchOutcome.OPENED_REQUESTED
 
-internal fun openOemAutoStartSettings(context: Context): Boolean {
+internal fun openOemAutoStartSettingsResult(context: Context): SettingsLaunchOutcome {
     val oemIntent = findOemAutoStartIntent(context)
     if (oemIntent != null) {
-        return safeLaunchSettingsIntent(context, oemIntent)
+        return safeLaunchSettingsIntentResult(context, oemIntent)
     }
-    safeLaunchSettingsIntent(
+    return safeLaunchSettingsIntentResult(
         context,
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-    )
-    return false
+    ).let { outcome ->
+        if (outcome == SettingsLaunchOutcome.OPENED_REQUESTED) {
+            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS
+        } else {
+            outcome
+        }
+    }
 }
+
+internal fun openOemAutoStartSettings(context: Context): Boolean =
+    openOemAutoStartSettingsResult(context) == SettingsLaunchOutcome.OPENED_REQUESTED
 
 internal fun buildDeviceCompatibilityProfile(
     context: Context,
@@ -324,6 +332,9 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
     }
 
     val profile = buildDeviceCompatibilityProfile(context, storage)
+    if (profile.isUsageAccessFeatureEnabled && profile.isUsageAccessAuthorized && hasUsageAccessPermission(context)) {
+        granted += ChildPermissionId.USAGE_ACCESS
+    }
     val autoStartConfirmed = profile.hasAutoStartSetting && storage.isAutoStartConfirmed
 
     // Clear stale skip entries only after actual audit confirms a genuine grant (or confirmed manual auto-start).
@@ -344,6 +355,15 @@ internal fun auditChildPermissions(context: Context, storage: DeviceStorage): Pe
         skippedNames = storage.skippedPermissions,
         isAutoStartConfirmed = autoStartConfirmed
     )
+}
+
+internal fun filterChecklistGroupItems(
+    group: PermissionGroupSpec,
+    audit: PermissionAuditResult,
+    isFromDashboard: Boolean
+): List<ChildPermissionId> = group.items.filter { item ->
+    val inScope = if (isFromDashboard) item in audit.visibleItems else item in audit.requiredItems
+    inScope && !audit.isItemSatisfied(item) && (isFromDashboard || item !in audit.skippedItems)
 }
 
 internal fun buildAutoPromptQueue(audit: PermissionAuditResult): List<ChildPermissionId> {

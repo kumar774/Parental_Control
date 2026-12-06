@@ -405,18 +405,29 @@ class DeviceStorageTest {
 
     @Test
     fun testPermissionAuditGatingByOsOemAndAllVisibleGranted() {
-        val preQPixel = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+        val activeFeatures28 = com.parentalcontrol.child.permissions.DeviceCompatibilityProfile(
             sdkInt = 28,
             manufacturer = "Google",
+            hasAutoStartSetting = false,
+            isMicrophoneFeatureEnabled = true,
+            isLocationFeatureEnabled = true,
+            isActivityRecognitionFeatureEnabled = true
+        )
+        val preQPixel = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+            profile = activeFeatures28,
             grantedItems = emptySet()
         )
         assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.ACTIVITY_RECOGNITION in preQPixel.visibleItems)
         assertFalse(com.parentalcontrol.child.permissions.ChildPermissionId.AUTO_START in preQPixel.visibleItems)
         assertFalse(preQPixel.allVisibleGranted)
 
-        val vivoAndroid15 = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+        val activeFeatures35 = activeFeatures28.copy(
             sdkInt = 35,
             manufacturer = "vivo",
+            hasAutoStartSetting = true
+        )
+        val vivoAndroid15 = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
+            profile = activeFeatures35,
             grantedItems = com.parentalcontrol.child.permissions.ChildPermissionId.entries.toSet() -
                 com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN
         )
@@ -425,16 +436,14 @@ class DeviceStorageTest {
         assertFalse(vivoAndroid15.allVisibleGranted)
 
         val vivoAllGranted = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
-            sdkInt = 35,
-            manufacturer = "vivo",
+            profile = activeFeatures35,
             grantedItems = com.parentalcontrol.child.permissions.ChildPermissionId.entries.toSet()
         )
         assertTrue(vivoAllGranted.allVisibleGranted)
         assertTrue(com.parentalcontrol.child.permissions.buildAutoPromptQueue(vivoAllGranted).isEmpty())
 
         val partialRuntime = com.parentalcontrol.child.permissions.buildPermissionAuditResult(
-            sdkInt = 35,
-            manufacturer = "vivo",
+            profile = activeFeatures35,
             grantedItems = setOf(
                 com.parentalcontrol.child.permissions.ChildPermissionId.CAMERA,
                 com.parentalcontrol.child.permissions.ChildPermissionId.LOCATION

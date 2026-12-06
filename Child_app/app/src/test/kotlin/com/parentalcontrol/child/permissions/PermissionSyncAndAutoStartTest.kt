@@ -264,11 +264,15 @@ class PermissionSyncAndAutoStartTest {
             val profile = DeviceCompatibilityProfile(
                 sdkInt = api,
                 manufacturer = "Google",
-                hasAutoStartSetting = false
+                hasAutoStartSetting = false,
+                isActivityRecognitionFeatureEnabled = true
             )
             val audit = buildPermissionAuditResult(profile = profile, grantedItems = emptySet())
             assertEquals(api >= 29, ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
             assertEquals(api >= 33, ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
+            // Default unimplemented features remain excluded
+            assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
+            assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
             // Usage Access remains excluded until screen-time feature is activated
             assertFalse(ChildPermissionId.USAGE_ACCESS in audit.visibleItems)
             assertFalse(ChildPermissionId.AUTO_START in audit.visibleItems)
@@ -351,6 +355,8 @@ class PermissionSyncAndAutoStartTest {
         val usageDeniedAudit = buildPermissionAuditResult(profile = featureAndAuthorized, grantedItems = emptySet())
         assertTrue(ChildPermissionId.USAGE_ACCESS in usageDeniedAudit.visibleItems)
         assertFalse(usageDeniedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
+        val usageLimitsGroup = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = false))
 
         val usageGrantedAudit = buildPermissionAuditResult(
             profile = featureAndAuthorized,
@@ -365,14 +371,12 @@ class PermissionSyncAndAutoStartTest {
             ChildPermissionId.ACCESSIBILITY,
             ChildPermissionId.OVERLAY,
             ChildPermissionId.CAMERA,
-            ChildPermissionId.MICROPHONE,
             ChildPermissionId.NOTIFICATIONS_ACCESS,
-            ChildPermissionId.LOCATION,
-            ChildPermissionId.ACTIVITY_RECOGNITION,
             ChildPermissionId.BATTERY_OPTIMIZATION,
             ChildPermissionId.DEVICE_ADMIN
         )
-        // POST_NOTIFICATIONS denied on API 35, but isOwnNotificationRequired = false -> mandatory readiness still complete
+        // POST_NOTIFICATIONS denied on API 35, but isOwnNotificationRequired = false ->
+        // mandatory readiness complete AND onboarding checklist does not render optional POST_NOTIFICATIONS card
         val profile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
         val audit = buildPermissionAuditResult(profile = profile, grantedItems = baseGranted)
         assertTrue(ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
@@ -381,17 +385,13 @@ class PermissionSyncAndAutoStartTest {
         assertEquals("All enabled", computeBasicPermissionsStatus(audit))
         assertFalse(ChildPermissionId.POST_NOTIFICATIONS in buildAutoPromptQueue(audit))
 
-        // When feature flags disable unimplemented hardware features, hardware presence alone does not require them
-        val featureDisabled = profile.copy(
-            hasMicrophone = true,
-            isMicrophoneFeatureEnabled = false,
-            hasLocationHardware = true,
-            isLocationFeatureEnabled = false,
-            isActivityRecognitionFeatureEnabled = false
-        )
-        val minimalAudit = buildPermissionAuditResult(profile = featureDisabled, grantedItems = emptySet())
-        assertFalse(ChildPermissionId.MICROPHONE in minimalAudit.visibleItems)
-        assertFalse(ChildPermissionId.LOCATION in minimalAudit.visibleItems)
-        assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in minimalAudit.visibleItems)
+        val bgGroup = PERMISSION_GROUPS.first { it.title == "Keep running in the background" }
+        assertTrue(filterChecklistGroupItems(bgGroup, audit, isFromDashboard = false).isEmpty())
+        assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), filterChecklistGroupItems(bgGroup, audit, isFromDashboard = true))
+
+        // Unimplemented hardware features stay excluded even when hardware exists
+        assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
+        assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
+        assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
     }
 }

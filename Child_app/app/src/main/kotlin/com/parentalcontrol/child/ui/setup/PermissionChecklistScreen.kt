@@ -207,6 +207,7 @@ fun PermissionChecklistScreen(
     var restrictedSettingPerm by remember { mutableStateOf<ChildPermissionId?>(null) }
     var awaitingAutoStartConfirmation by remember { mutableStateOf(false) }
     var showAutoStartConfirmDialog by remember { mutableStateOf(false) }
+    var settingsFallbackNotice by remember { mutableStateOf<String?>(null) }
     var autoQueue by remember { mutableStateOf<List<ChildPermissionId>>(emptyList()) }
     var autoIndex by remember { mutableIntStateOf(-1) }
     var awaitingBgLocationInAuto by remember { mutableStateOf(false) }
@@ -286,12 +287,22 @@ fun PermissionChecklistScreen(
 
     fun openAppDetailsSettings(perm: ChildPermissionId) {
         lastRequestedSpecial = perm
-        val launched = safeLaunchSettingsIntent(
-            context,
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        ) { settingsLauncher.launch(it) }
-        if (!launched) {
-            lastRequestedSpecial = null
+        when (
+            safeLaunchSettingsIntentResult(
+                context,
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            ) { settingsLauncher.launch(it) }
+        ) {
+            SettingsLaunchOutcome.OPENED_REQUESTED,
+            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS -> Unit
+            SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY -> {
+                lastRequestedSpecial = null
+                settingsFallbackNotice = "Unable to open App Info settings on this device."
+            }
+            SettingsLaunchOutcome.SECURITY_RESTRICTED -> {
+                lastRequestedSpecial = null
+                settingsFallbackNotice = "Opening App Info settings was blocked by device security restrictions."
+            }
         }
     }
 
@@ -342,12 +353,23 @@ fun PermissionChecklistScreen(
     fun launchSpecialSettings(id: ChildPermissionId, intent: Intent, watch: Boolean = false) {
         lastRequestedSpecial = id
         watchSpecialPermission = if (watch) id else null
-        val launched = safeLaunchSettingsIntent(context, intent) { settingsLauncher.launch(it) }
-        if (!launched) {
-            lastRequestedSpecial = null
-            watchSpecialPermission = null
-            if (!isFromDashboard) {
-                notEnabledPermission = id
+        when (safeLaunchSettingsIntentResult(context, intent) { settingsLauncher.launch(it) }) {
+            SettingsLaunchOutcome.OPENED_REQUESTED -> Unit
+            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS -> {
+                watchSpecialPermission = null
+                settingsFallbackNotice = "Direct ${id.title} settings are unavailable on this device. Opened App Info instead."
+            }
+            SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY -> {
+                lastRequestedSpecial = null
+                watchSpecialPermission = null
+                if (!isFromDashboard) notEnabledPermission = id
+                settingsFallbackNotice = "${id.title} settings could not be opened on this device."
+            }
+            SettingsLaunchOutcome.SECURITY_RESTRICTED -> {
+                lastRequestedSpecial = null
+                watchSpecialPermission = null
+                if (!isFromDashboard) notEnabledPermission = id
+                settingsFallbackNotice = "Opening ${id.title} settings was restricted by the system."
             }
         }
     }
@@ -415,10 +437,22 @@ fun PermissionChecklistScreen(
                 )
             }
             ChildPermissionId.AUTO_START -> {
-                if (openOemAutoStartSettings(context)) {
-                    awaitingAutoStartConfirmation = true
-                } else if (!isFromDashboard) {
-                    notEnabledPermission = ChildPermissionId.AUTO_START
+                when (openOemAutoStartSettingsResult(context)) {
+                    SettingsLaunchOutcome.OPENED_REQUESTED -> {
+                        awaitingAutoStartConfirmation = true
+                    }
+                    SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS -> {
+                        awaitingAutoStartConfirmation = false
+                        settingsFallbackNotice = "Direct Auto-Start settings could not be opened. Opened App Info; check Battery -> Background usage if your device provides it."
+                    }
+                    SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY,
+                    SettingsLaunchOutcome.SECURITY_RESTRICTED -> {
+                        awaitingAutoStartConfirmation = false
+                        if (!isFromDashboard) {
+                            notEnabledPermission = ChildPermissionId.AUTO_START
+                        }
+                        settingsFallbackNotice = "Auto-Start settings could not be opened on this device."
+                    }
                 }
             }
             ChildPermissionId.DEVICE_ADMIN -> {
@@ -483,6 +517,19 @@ fun PermissionChecklistScreen(
             delay(350L)
             onAllConfirmed()
         }
+    }
+
+    if (settingsFallbackNotice != null) {
+        AlertDialog(
+            onDismissRequest = { settingsFallbackNotice = null },
+            title = { Text("Settings Navigation", fontWeight = FontWeight.Bold) },
+            text = { Text(settingsFallbackNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { settingsFallbackNotice = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
     }
 
     val nonDismissible = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
@@ -955,11 +1002,7 @@ fun PermissionChecklistScreen(
 
             var hasAnyPendingCard = false
             PERMISSION_GROUPS.forEach { group ->
-                val visibleGroupItems = group.items.filter {
-                    it in audit.visibleItems &&
-                        !audit.isItemSatisfied(it) &&
-                        (isFromDashboard || it !in audit.skippedItems)
-                }
+                val visibleGroupItems = filterChecklistGroupItems(group, audit, isFromDashboard)
                 if (visibleGroupItems.isNotEmpty()) {
                     hasAnyPendingCard = true
                     Card(

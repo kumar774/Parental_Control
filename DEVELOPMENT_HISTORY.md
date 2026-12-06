@@ -1,5 +1,10 @@
 # Development History
 
+## 2026-12-06 — Final Child App Permission Presentation, Feature Applicability & Settings Result Integration (PR #12)
+
+- **Presentation & Feature Applicability (`PermissionModels.kt`, `PermissionManager.kt`, `PermissionChecklistScreen.kt`)**: Added `filterChecklistGroupItems()` separating onboarding `requiredItems` presentation from dashboard `visibleItems` management, placed `USAGE_ACCESS` under `"Usage Limits"` (gated by `isUsageAccessFeatureEnabled && isUsageAccessAuthorized`, both `false` until screen-time ships), and defaulted unimplemented feature flags (`MICROPHONE`, `LOCATION`, `ACTIVITY_RECOGNITION`) to `false`.
+- **Settings Result & Lint (`UsageSafetyScreen.kt`, `ChildHomeScreen.kt`)**: Wired `safeLaunchSettingsIntentResult` and `openOemAutoStartSettingsResult` across all settings-navigation consumers, and fixed `MutableCollectionMutableState` lint warnings (`0 errors, 112 warnings`).
+
 ## 2026-12-06 — Final Targeted Permission Compatibility Corrections & Lint Pass (PR #12)
 
 - **Compatibility & Readiness Separation (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Fixed Android 10 low-RAM `NOTIFICATIONS_ACCESS` boundary (`<= Build.VERSION_CODES.Q`), separated `POST_NOTIFICATIONS` from mandatory `requiredItems` readiness, added `isUsageAccessAuthorized` + `hasUsageAccessPermissionStatus()`, added `SettingsLaunchOutcome`, and updated `ChildMonitoringService` notification copy to reflect bounded sync.

@@ -109,9 +109,9 @@ internal data class DeviceCompatibilityProfile(
     val isUsageAccessFeatureEnabled: Boolean = false,
     val isUsageAccessAuthorized: Boolean = false,
     val isCameraFeatureEnabled: Boolean = true,
-    val isMicrophoneFeatureEnabled: Boolean = true,
-    val isLocationFeatureEnabled: Boolean = true,
-    val isActivityRecognitionFeatureEnabled: Boolean = true,
+    val isMicrophoneFeatureEnabled: Boolean = false,
+    val isLocationFeatureEnabled: Boolean = false,
+    val isActivityRecognitionFeatureEnabled: Boolean = false,
     val isOwnNotificationRequired: Boolean = false
 )
 
@@ -195,7 +195,11 @@ internal val PERMISSION_GROUPS = listOf(
         title = "Usage Limits",
         description = "Limit the screen and app usage time for this device.",
         icon = Icons.Default.AccessibilityNew,
-        items = listOf(ChildPermissionId.ACCESSIBILITY, ChildPermissionId.OVERLAY)
+        items = listOf(
+            ChildPermissionId.ACCESSIBILITY,
+            ChildPermissionId.OVERLAY,
+            ChildPermissionId.USAGE_ACCESS
+        )
     ),
     PermissionGroupSpec(
         title = "Remote Camera",
