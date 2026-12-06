@@ -88,18 +88,7 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.extended)
 
-  // CameraX
-  val cameraVersion = "1.4.1"
-  implementation("androidx.camera:camera-core:$cameraVersion")
-  implementation("androidx.camera:camera-camera2:$cameraVersion")
-  implementation("androidx.camera:camera-lifecycle:$cameraVersion")
-  implementation("androidx.camera:camera-view:$cameraVersion")
-
-  // ML Kit Barcode Scanning
-  implementation("com.google.mlkit:barcode-scanning:17.3.0")
-  implementation("com.google.guava:guava:33.3.1-android")
-
-  // ZXing QR Generation
+  // ZXing QR Generation (Child displays QR for Parent to scan; no camera scanner needed)
   implementation("com.google.zxing:core:3.5.3")
 
   // Encrypted Storage & Security Crypto

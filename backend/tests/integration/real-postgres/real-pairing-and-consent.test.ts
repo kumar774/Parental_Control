@@ -1368,4 +1368,278 @@ describe('Real PostgreSQL Pairing, Consent & Device Integration Tests', () => {
     assert.equal(restoreJson.restored, true);
     assert.equal(restoreJson.deviceId, deviceId);
   });
+
+  it('21. Child basic setup completion, permission snapshot transitions, stale/invalid rejection, and unpair isolation', async () => {
+    const sn = `SN-SETUP-PERM-${Date.now()}`;
+    const pair = await pairChildWithGuard(parentBindingCode, sn, 'Setup Perm Phone');
+
+    // 1. Initial GET /setup shows basicSetupCompleted = false
+    const setupBefore = await app.inject({
+      method: 'GET',
+      url: '/api/v1/child/setup',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+    });
+    assert.equal(setupBefore.statusCode, 200, setupBefore.body);
+    const beforeJson = JSON.parse(setupBefore.body);
+    assert.equal(beforeJson.basicSetupCompleted, false);
+    assert.equal(beforeJson.basicSetupCompletedAt, null);
+
+    // 2. POST /setup/complete is idempotent and preserves original server timestamp
+    const complete1 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/complete',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: { skippedPermissions: ['CAMERA'] },
+    });
+    assert.equal(complete1.statusCode, 200, complete1.body);
+    const comp1Json = JSON.parse(complete1.body);
+    assert.equal(comp1Json.basicSetupCompleted, true);
+    assert.ok(comp1Json.basicSetupCompletedAt);
+
+    const complete2 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/complete',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: { skippedPermissions: ['CAMERA'] },
+    });
+    assert.equal(complete2.statusCode, 200);
+    assert.equal(JSON.parse(complete2.body).basicSetupCompletedAt, comp1Json.basicSetupCompletedAt);
+
+    // 3. Invalid permission ID rejected
+    const badPerm = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        permissions: [{
+          permission: 'FAKE_PERMISSION',
+          applicability: 'APPLICABLE',
+          grantStatus: 'GRANTED',
+          skippedDuringSetup: false,
+          verificationType: 'ANDROID_SYSTEM',
+        }],
+      },
+    });
+    assert.equal(badPerm.statusCode, 400);
+
+    // 4. Baseline report produces zero false transitions
+    const nowMs = Date.now();
+    const baseline = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        clientReportedAtMs: nowMs,
+        skippedPermissions: [],
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'AUTO_START', applicability: 'NOT_APPLICABLE', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'NOT_APPLICABLE' },
+        ],
+      },
+    });
+    assert.equal(baseline.statusCode, 200, baseline.body);
+    const baseJson = JSON.parse(baseline.body);
+    assert.equal(baseJson.changed, true);
+    assert.deepEqual(baseJson.transitions, []);
+
+    // 5. Duplicate snapshot is a no-op (changed = false) even with older expectedRevision (lost ACK retry)
+    const dup = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: 0,
+        skippedPermissions: [],
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'AUTO_START', applicability: 'NOT_APPLICABLE', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'NOT_APPLICABLE' },
+        ],
+      },
+    });
+    assert.equal(dup.statusCode, 200);
+    const dupJson = JSON.parse(dup.body);
+    assert.equal(dupJson.changed, false);
+    assert.deepEqual(dupJson.transitions, []);
+    assert.equal(dupJson.revision, baseJson.revision);
+
+    // 6. Stale out-of-order report (wrong expectedRevision or missing expectedRevision once ordered) is ignored
+    const stale = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: 0,
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(stale.statusCode, 200);
+    assert.equal(JSON.parse(stale.body).status, 'stale_ignored');
+
+    const legacyBypass = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(legacyBypass.statusCode, 200);
+    assert.equal(JSON.parse(legacyBypass.body).status, 'stale_ignored');
+
+    // 7. Genuine transition CAMERA GRANTED -> DENIED emits DISABLED regardless of skewed phone clock
+    const revoked = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: baseJson.revision,
+        clientReportedAtMs: 1_000_000, // phone clock far in the past
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'AUTO_START', applicability: 'NOT_APPLICABLE', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'NOT_APPLICABLE' },
+        ],
+      },
+    });
+    assert.equal(revoked.statusCode, 200);
+    const revJson = JSON.parse(revoked.body);
+    assert.equal(revJson.changed, true);
+    assert.equal(revJson.revision, baseJson.revision + 1);
+    assert.deepEqual(revJson.transitions, [{ permission: 'CAMERA', transition: 'DISABLED' }]);
+
+    // 7b. Delayed POST /setup/complete retry must NOT overwrite newer permissionSkipHistory
+    const withSkip = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: revJson.revision,
+        skippedPermissions: ['MICROPHONE'],
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'MICROPHONE', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: true, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(withSkip.statusCode, 200);
+    const withSkipJson = JSON.parse(withSkip.body);
+    assert.equal(withSkipJson.changed, true);
+
+    const clearedSkip = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: withSkipJson.revision,
+        skippedPermissions: [],
+        permissions: [
+          { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'DENIED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'MICROPHONE', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(clearedSkip.statusCode, 200);
+    const clearedSkipJson = JSON.parse(clearedSkip.body);
+
+    const delayedComplete = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/complete',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: { skippedPermissions: ['CAMERA', 'MICROPHONE'] },
+    });
+    assert.equal(delayedComplete.statusCode, 200);
+    assert.deepEqual(JSON.parse(delayedComplete.body).skippedPermissions, []);
+    assert.equal(JSON.parse(delayedComplete.body).basicSetupCompletedAt, comp1Json.basicSetupCompletedAt);
+
+    // 7c. Concurrent conflicting reports at same expectedRevision: exactly one wins, other is stale_ignored
+    const [concA, concB] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/child/permissions',
+        headers: { authorization: `Bearer ${pair.deviceToken}` },
+        payload: {
+          expectedRevision: clearedSkipJson.revision,
+          permissions: [
+            { permission: 'CAMERA', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+            { permission: 'AUTO_START', applicability: 'UNKNOWN', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'UNKNOWN' },
+          ],
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/child/permissions',
+        headers: { authorization: `Bearer ${pair.deviceToken}` },
+        payload: {
+          expectedRevision: clearedSkipJson.revision,
+          permissions: [
+            { permission: 'LOCATION', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+            { permission: 'AUTO_START', applicability: 'APPLICABLE', grantStatus: 'MANUALLY_CONFIRMED', skippedDuringSetup: false, verificationType: 'MANUAL_CONFIRMATION' },
+          ],
+        },
+      }),
+    ]);
+    const concResults = [JSON.parse(concA.body), JSON.parse(concB.body)];
+    assert.equal(concResults.filter((r) => r.status === 'ok' && r.changed === true).length, 1);
+    assert.equal(concResults.filter((r) => r.status === 'stale_ignored').length, 1);
+
+    // 7d. GET /setup returns current permissionSnapshotRevision and empty skippedPermissions
+    const setupAfter = await app.inject({
+      method: 'GET',
+      url: '/api/v1/child/setup',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+    });
+    assert.equal(setupAfter.statusCode, 200);
+    const setupAfterJson = JSON.parse(setupAfter.body);
+    assert.deepEqual(setupAfterJson.skippedPermissions, []);
+    assert.equal(setupAfterJson.permissionSnapshotRevision, clearedSkipJson.revision + 1);
+
+    // 7e. POST_NOTIFICATIONS, USAGE_ACCESS, and PARTIAL grantStatus accepted without false transitions
+    const compatReport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/permissions',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {
+        expectedRevision: setupAfterJson.permissionSnapshotRevision,
+        permissions: [
+          { permission: 'POST_NOTIFICATIONS', applicability: 'APPLICABLE', grantStatus: 'GRANTED', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'USAGE_ACCESS', applicability: 'NOT_APPLICABLE', grantStatus: 'UNKNOWN', skippedDuringSetup: false, verificationType: 'NOT_APPLICABLE' },
+          { permission: 'STORAGE', applicability: 'APPLICABLE', grantStatus: 'PARTIAL', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+          { permission: 'LOCATION', applicability: 'APPLICABLE', grantStatus: 'PARTIAL', skippedDuringSetup: false, verificationType: 'ANDROID_SYSTEM' },
+        ],
+      },
+    });
+    assert.equal(compatReport.statusCode, 200, compatReport.body);
+    const compatJson = JSON.parse(compatReport.body);
+    assert.equal(compatJson.changed, true);
+    assert.deepEqual(compatJson.transitions, []);
+
+    // 8. Parent GET /devices/:deviceId exposes basicSetupCompleted and permissionStatusSnapshot
+    const parentDevice = await app.inject({
+      method: 'GET',
+      url: `/api/v1/devices/${pair.deviceId}`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(parentDevice.statusCode, 200);
+    const pdJson = JSON.parse(parentDevice.body).device;
+    assert.equal(pdJson.basicSetupCompleted, true);
+    assert.ok(pdJson.permissionReportedAt);
+
+    // 9. Unpair revokes child updates
+    const unpair = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/devices/${pair.deviceId}`,
+      headers: { authorization: `Bearer ${testParentAccessToken}` },
+    });
+    assert.equal(unpair.statusCode, 200);
+    const afterUnpair = await app.inject({
+      method: 'POST',
+      url: '/api/v1/child/setup/complete',
+      headers: { authorization: `Bearer ${pair.deviceToken}` },
+      payload: {},
+    });
+    assert.ok(afterUnpair.statusCode === 401 || afterUnpair.statusCode === 403);
+  });
 });

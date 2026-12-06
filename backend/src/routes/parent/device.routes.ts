@@ -107,6 +107,10 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         accessibilityHealthy: childDevices.accessibilityHealthy,
         deviceAdminActive: childDevices.deviceAdminActive,
         lastSeenAt: childDevices.lastSeenAt,
+        basicSetupCompleted: childDevices.basicSetupCompleted,
+        basicSetupCompletedAt: childDevices.basicSetupCompletedAt,
+        permissionStatusSnapshot: childDevices.permissionStatusSnapshot,
+        permissionReportedAt: childDevices.permissionReportedAt,
       })
       .from(childDevices)
       .where(visibleDevices)
@@ -374,6 +378,10 @@ export const parentDeviceRoutes: FastifyPluginAsync = async (app: FastifyInstanc
         accessibilityHealthy: device.accessibilityHealthy,
         deviceAdminActive: device.deviceAdminActive,
         lastSeenAt: device.lastSeenAt,
+        basicSetupCompleted: device.basicSetupCompleted,
+        basicSetupCompletedAt: device.basicSetupCompletedAt,
+        permissionStatusSnapshot: device.permissionStatusSnapshot,
+        permissionReportedAt: device.permissionReportedAt,
       },
     });
   });

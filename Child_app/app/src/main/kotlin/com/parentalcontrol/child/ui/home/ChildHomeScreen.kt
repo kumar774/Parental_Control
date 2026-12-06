@@ -1,274 +1,633 @@
 package com.parentalcontrol.child.ui.home
 
-import android.app.admin.DevicePolicyManager
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.parentalcontrol.child.admin.ChildDeviceAdminReceiver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.parentalcontrol.child.permissions.*
+import com.parentalcontrol.child.service.ChildMonitoringService
 import com.parentalcontrol.child.service.MonitoringState
 import com.parentalcontrol.child.service.MonitoringStateManager
 import com.parentalcontrol.child.storage.DeviceSession
 import com.parentalcontrol.child.storage.DeviceStorage
+import com.parentalcontrol.child.ui.pairing.BrandPurple
+import com.parentalcontrol.child.ui.setup.KeepaliveGuideDialog
 import com.parentalcontrol.child.worker.HeartbeatWorker
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChildHomeScreen(
     session: DeviceSession,
+    onNavigateToBasicPermissions: () -> Unit = {},
+    onNavigateToUsageSafety: () -> Unit = {},
+    onNavigateToHideIcon: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val storage = DeviceStorage.getInstance(context)
     val monitoringState by MonitoringStateManager.currentState.collectAsState()
 
-    // Real system verification: query DevicePolicyManager for genuine Device Admin status
-    val isAdminActive = HeartbeatWorker.isDeviceAdminActive(context)
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var moreDialogType by remember { mutableStateOf<String?>(null) }
+    var showKeepaliveGuide by remember { mutableStateOf(false) }
+    var showLivePainting by remember { mutableStateOf(false) }
 
-    // Real system verification: query battery telemetry
-    val (batteryPct, isCharging) = HeartbeatWorker.getBatteryStatus(context)
-    val batteryText = if (batteryPct != null) {
-        if (isCharging == true) "$batteryPct% (Charging)" else "$batteryPct%"
-    } else "Unavailable"
+    var hasViewedKeepRunning by remember { mutableStateOf(storage.hasViewedKeepRunningGuide) }
+    var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
+    var basicAudit by remember { mutableStateOf(auditChildPermissions(context, storage)) }
+    var ownNotificationsEnabled by remember { mutableStateOf(isOwnNotificationsEnabled(context)) }
+    var usageSafetyGranted by remember { mutableIntStateOf(usageSafetyGrantedCount(context)) }
+    val usageSafetyTotal = remember(context) { com.parentalcontrol.child.permissions.applicableUsageSafetyItems(context).size }
 
-    // Real last seen / sync timestamp
-    val lastSeenEpoch = storage.getLastSeen()
-    val lastSeenText = formatRelativeTime(lastSeenEpoch)
-
-    val (statusLabel, statusColor) = when (monitoringState) {
-        is MonitoringState.Online -> "Online & Synced" to Color(0xFF34D399)
-        is MonitoringState.Reconnecting -> "Reconnecting..." to Color(0xFFFBBF24)
-        is MonitoringState.Offline -> "Offline (Queued)" to Color(0xFF94A3B8)
-        is MonitoringState.CredentialsRevoked -> "Revoked" to Color(0xFFEF4444)
-        is MonitoringState.LastSeen -> "Connected" to Color(0xFF34D399)
-        is MonitoringState.Paired -> "Paired" to Color(0xFF38BDF8)
+    val coroutineScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        if (storage.isPairingFinalized()) {
+            runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, ChildMonitoringService::class.java))
+                HeartbeatWorker.schedulePeriodic(context)
+            }
+            syncPermissionsWithBackend(context, storage)
+        }
     }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                basicAudit = auditChildPermissions(context, storage)
+                ownNotificationsEnabled = isOwnNotificationsEnabled(context)
+                usageSafetyGranted = usageSafetyGrantedCount(context)
+                isIconHidden = storage.isAppIconHidden
+                if (storage.isPairingFinalized()) {
+                    coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (showLivePainting) {
+        LivePaintingScreen(onBack = { showLivePainting = false })
+        return
+    }
+
+    if (showKeepaliveGuide) {
+        KeepaliveGuideScreen(onBack = { showKeepaliveGuide = false })
+        return
+    }
+
+    if (moreDialogType != null) {
+        val title = when (moreDialogType) {
+            "language" -> "Language"
+            "about" -> "About Child Guard"
+            "feedback" -> "Feedback"
+            else -> "Uninstall Child Guard"
+        }
+        val body = when (moreDialogType) {
+            "language" -> "Current language: English (Device default)."
+            "about" -> "Child Guard keeps your child's device safe and connected to your parent account."
+            "feedback" -> "Contact your parent administrator or support channel for assistance."
+            else -> "To uninstall Child Guard, disable Device Admin in System Settings first or ask your parent."
+        }
+        AlertDialog(
+            onDismissRequest = { moreDialogType = null },
+            title = { Text(title, fontWeight = FontWeight.Bold) },
+            text = { Text(body) },
+            confirmButton = {
+                TextButton(onClick = { moreDialogType = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
+    }
+
+    val boundLabel = storage.parentEmail?.takeIf { it.isNotBlank() } ?: "Parent Account"
+
+    val basicPermissionsStatus = computeBasicPermissionsStatus(basicAudit)
+    val allBasicEnabled = basicAudit.requiredItems.all { basicAudit.isItemSatisfied(it) }
+    val (statusText, statusBg, statusFg) = when {
+        monitoringState is MonitoringState.CredentialsRevoked ->
+            Triple("Requires attention", Color(0xFFFEE2E2), Color(0xFFB91C1C))
+        !allBasicEnabled ->
+            Triple("Some functions are not enabled", Color(0xFFFEF3C7), Color(0xFFB45309))
+        else ->
+            Triple("Working normally", BrandPurple.copy(alpha = 0.10f), BrandPurple)
+    }
+
+    fun permissionStatusColors(status: String): Pair<Color, Color> = when (status) {
+        "All enabled" -> Color(0xFFD1FAE5) to Color(0xFF047857)
+        "Partially enabled" -> Color(0xFFFEF3C7) to Color(0xFFB45309)
+        else -> Color(0xFFF1F5F9) to Color(0xFF64748B)
+    }
+    val (basicBadgeBg, basicBadgeFg) = permissionStatusColors(basicPermissionsStatus)
+    val usageSafetyStatus = computeUsageSafetyStatus(usageSafetyGranted, usageSafetyTotal)
+    val (usageSafetyBadgeBg, usageSafetyBadgeFg) = permissionStatusColors(usageSafetyStatus)
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF0B132B))
+            .background(Color(0xFFF8FAFC))
     ) {
+        // Top purple gradient header backdrop
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(BrandPurple, BrandPurple.copy(alpha = 0.72f), Color(0xFFF8FAFC))
+                    )
+                )
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .systemBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Shield Icon
-            Box(
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF0284C7).copy(alpha = 0.2f)),
-                contentAlignment = Alignment.Center
+            // Top App Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.Shield,
-                    contentDescription = "Shield Protected",
-                    tint = Color(0xFF38BDF8),
-                    modifier = Modifier.size(44.dp)
+                Text(
+                    text = "Child Guard",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Box {
+                    IconButton(onClick = { showMoreMenu = true }) {
+                        Icon(Icons.Default.MoreHoriz, contentDescription = "More", tint = Color.White)
+                    }
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        containerColor = Color.White
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Language") },
+                            leadingIcon = { Icon(Icons.Default.Language, contentDescription = null, tint = BrandPurple) },
+                            onClick = { showMoreMenu = false; moreDialogType = "language" }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("About") },
+                            leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, tint = Color(0xFF0F172A)) },
+                            onClick = { showMoreMenu = false; moreDialogType = "about" }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Feedback") },
+                            leadingIcon = { Icon(Icons.Default.EditNote, contentDescription = null, tint = Color(0xFF0F172A)) },
+                            onClick = { showMoreMenu = false; moreDialogType = "feedback" }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Uninstall") },
+                            leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFF0F172A)) },
+                            onClick = { showMoreMenu = false; moreDialogType = "uninstall" }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Bound Status Card
+            DashboardSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(BrandPurple.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = BrandPurple, modifier = Modifier.size(32.dp))
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text("Bound to", fontSize = 12.sp, color = Color(0xFF64748B))
+                        Spacer(Modifier.height(2.dp))
+                        Text(boundLabel, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                        Spacer(Modifier.height(6.dp))
+                        StatusPill(text = statusText, bg = statusBg, fg = statusFg)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Important to-dos
+            DashboardSectionCard(title = "Important to-dos") {
+                DashboardRowItem(
+                    icon = Icons.Default.Autorenew,
+                    iconBg = Color(0xFF2563EB),
+                    title = "Keep running in the background",
+                    subtitle = if (hasViewedKeepRunning) "See more settings to keep this device running smoothly." else null,
+                    badgeText = if (!hasViewedKeepRunning) "Not viewed" else null,
+                    badgeBg = Color(0xFFFEF3C7),
+                    badgeFg = Color(0xFFB45309),
+                    onClick = {
+                        storage.hasViewedKeepRunningGuide = true
+                        hasViewedKeepRunning = true
+                        showKeepaliveGuide = true
+                    }
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                DashboardRowItem(
+                    icon = Icons.Default.RocketLaunch,
+                    iconBg = Color(0xFF10B981),
+                    title = "Allow auto-start",
+                    subtitle = "Make sure the child app runs smoothly",
+                    onClick = { openOemAutoStartSettings(context) }
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
-            Text(
-                text = "Supervised Device",
-                color = Color.White,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "Paired with parent supervision account.",
-                color = Color(0xFF94A3B8),
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Real Device Status Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color(0xFF334155)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "SYSTEM & TELEMETRY STATUS",
-                        color = Color(0xFF64748B),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    StatusRow(label = "Child Name", value = session.childName ?: "Supervised Child")
-                    StatusRow(label = "Device ID", value = session.deviceId?.take(13) ?: "Active")
-                    StatusRow(label = "Connection", value = statusLabel, valueColor = statusColor)
-                    StatusRow(
-                        label = "Device Admin",
-                        value = if (isAdminActive) "Active (Anti-Tamper)" else "Inactive",
-                        valueColor = if (isAdminActive) Color(0xFF34D399) else Color(0xFFFBBF24)
-                    )
-                    StatusRow(label = "Battery", value = batteryText)
-                    StatusRow(label = "Last Synced", value = lastSeenText)
-                }
+            // Manage permissions
+            DashboardSectionCard(title = "Manage permissions") {
+                DashboardRowItem(
+                    icon = Icons.Default.VerifiedUser,
+                    iconBg = Color(0xFF10B981),
+                    title = "Basic permissions",
+                    badgeText = basicPermissionsStatus,
+                    badgeBg = basicBadgeBg,
+                    badgeFg = basicBadgeFg,
+                    onClick = onNavigateToBasicPermissions
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                DashboardRowItem(
+                    icon = Icons.Default.Shield,
+                    iconBg = Color(0xFF2563EB),
+                    title = "Usage safety access",
+                    badgeText = usageSafetyStatus,
+                    badgeBg = usageSafetyBadgeBg,
+                    badgeFg = usageSafetyBadgeFg,
+                    onClick = onNavigateToUsageSafety
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                DashboardRowItem(
+                    icon = Icons.Default.Notifications,
+                    iconBg = Color(0xFF8B5CF6),
+                    title = "App notifications",
+                    subtitle = "Supervision status and setup alerts",
+                    badgeText = if (ownNotificationsEnabled) "Enabled" else "Disabled",
+                    badgeBg = if (ownNotificationsEnabled) Color(0xFFD1FAE5) else Color(0xFFF1F5F9),
+                    badgeFg = if (ownNotificationsEnabled) Color(0xFF047857) else Color(0xFF64748B),
+                    onClick = { openAppNotificationSettingsResult(context) }
+                )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
-            // Honest System Protections List
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color(0xFF334155)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "CONFIGURED SAFEGUARDS",
-                        color = Color(0xFF64748B),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
+            // Hidden settings
+            DashboardSectionCard(title = "Hidden settings") {
+                DashboardRowItem(
+                    icon = Icons.Default.Security,
+                    iconBg = BrandPurple,
+                    title = "Child Guard Icon",
+                    badgeText = if (isIconHidden) "Hidden" else "Unhidden",
+                    badgeBg = if (isIconHidden) Color(0xFFD1FAE5) else Color(0xFFFEF3C7),
+                    badgeFg = if (isIconHidden) Color(0xFF047857) else Color(0xFFB45309),
+                    onClick = onNavigateToHideIcon
+                )
+            }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+            Spacer(Modifier.height(14.dp))
 
-                    if (isAdminActive) {
-                        SafeguardItem(
-                            icon = Icons.Default.CheckCircle,
-                            iconTint = Color(0xFF34D399),
-                            title = "Anti-Tamper Device Admin",
-                            subtitle = "Enabled: prevents unauthorized uninstall or force-stop"
-                        )
-                    } else {
-                        SafeguardItem(
-                            icon = Icons.Default.Warning,
-                            iconTint = Color(0xFFFBBF24),
-                            title = "Anti-Tamper Device Admin",
-                            subtitle = "Not activated: grant Device Admin permission to protect app"
+            // Extended features
+            DashboardSectionCard(title = "Extended features") {
+                DashboardRowItem(
+                    icon = Icons.Default.Brush,
+                    iconBg = BrandPurple,
+                    title = "Live Painting",
+                    onClick = { showLivePainting = true }
+                )
+            }
+
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun DashboardSectionCard(
+    title: String? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = Color.White,
+        border = BorderStroke(1.dp, Color(0xFFF1F5F9))
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            if (title != null) {
+                Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
+                Spacer(Modifier.height(12.dp))
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(text: String, bg: Color, fg: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(text = text, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg)
+    }
+}
+
+@Composable
+private fun DashboardRowItem(
+    icon: ImageVector,
+    iconBg: Color,
+    title: String,
+    subtitle: String? = null,
+    badgeText: String? = null,
+    badgeBg: Color = Color(0xFFFEF3C7),
+    badgeFg: Color = Color(0xFFB45309),
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(iconBg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Color(0xFF0F172A))
+            if (subtitle != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, fontSize = 12.sp, color = Color(0xFF94A3B8))
+            }
+            if (badgeText != null) {
+                Spacer(Modifier.height(4.dp))
+                StatusPill(text = badgeText, bg = badgeBg, fg = badgeFg)
+            }
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = Color(0xFF94A3B8)
+        )
+    }
+}
+
+private data class PaintStroke(val points: List<Offset>, val color: Color)
+
+@Composable
+private fun LivePaintingScreen(onBack: () -> Unit) {
+    val strokes = remember { mutableStateListOf<PaintStroke>() }
+    var currentPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var activeColor by remember { mutableStateOf(BrandPurple) }
+    val palette = listOf(BrandPurple, Color(0xFFEF4444), Color(0xFF10B981), Color(0xFF2563EB), Color(0xFFF59E0B))
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF8FAFC))
+            .systemBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White)
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color(0xFF0F172A))
+            }
+            Text(
+                text = "Live Painting",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                color = Color(0xFF0F172A),
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { strokes.clear(); currentPoints = emptyList() }) {
+                Text("Clear", color = BrandPurple, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        HorizontalDivider(color = Color(0xFFE2E8F0))
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(16.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = Color.White,
+            border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(activeColor) {
+                        detectDragGestures(
+                            onDragStart = { offset -> currentPoints = listOf(offset) },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                currentPoints = currentPoints + change.position
+                            },
+                            onDragEnd = {
+                                if (currentPoints.isNotEmpty()) {
+                                    strokes.add(PaintStroke(currentPoints, activeColor))
+                                    currentPoints = emptyList()
+                                }
+                            }
                         )
                     }
-
-                    SafeguardItem(
-                        icon = Icons.Default.CheckCircle,
-                        iconTint = Color(0xFF38BDF8),
-                        title = "Background Heartbeat & Telemetry",
-                        subtitle = "Active: WorkManager periodic sync reports device health"
-                    )
-
-                    SafeguardItem(
-                        icon = Icons.Default.Info,
-                        iconTint = Color(0xFF94A3B8),
-                        title = "Parent Supervised Session",
-                        subtitle = "Cryptographically authenticated to parent ID ${session.parentId?.take(8) ?: "Unknown"}..."
+            ) {
+                fun drawPoints(pts: List<Offset>, color: Color) {
+                    if (pts.isEmpty()) return
+                    val path = Path().apply {
+                        moveTo(pts.first().x, pts.first().y)
+                        pts.drop(1).forEach { lineTo(it.x, it.y) }
+                    }
+                    drawPath(
+                        path = path,
+                        color = color,
+                        style = Stroke(width = 10f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                 }
+                strokes.forEach { drawPoints(it.points, it.color) }
+                drawPoints(currentPoints, activeColor)
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 20.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            palette.forEach { c ->
+                val selected = c == activeColor
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 8.dp)
+                        .size(if (selected) 34.dp else 28.dp)
+                        .clip(CircleShape)
+                        .background(c)
+                        .clickable { activeColor = c }
+                )
             }
         }
     }
 }
 
-private fun formatRelativeTime(epochMs: Long): String {
-    if (epochMs <= 0) return "Pending initial sync"
-    val diffSeconds = (System.currentTimeMillis() - epochMs) / 1000
-    return when {
-        diffSeconds < 60 -> "Just now"
-        diffSeconds < 3600 -> "${diffSeconds / 60}m ago"
-        diffSeconds < 86400 -> "${diffSeconds / 3600}h ago"
-        else -> SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(epochMs))
-    }
-}
 
 @Composable
-private fun StatusRow(label: String, value: String, valueColor: Color = Color.White) {
-    Row(
+private fun KeepaliveGuideScreen(onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+            .fillMaxSize()
+            .background(Color(0xFFF8FAFC))
+            .systemBarsPadding()
     ) {
-        Text(text = label, color = Color(0xFF94A3B8), fontSize = 13.sp)
-        Text(text = value, color = valueColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun SafeguardItem(
-    icon: ImageVector,
-    iconTint: Color,
-    title: String,
-    subtitle: String
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = iconTint,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column {
-            Text(text = title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Text(text = subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White)
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color(0xFF0F172A))
+            }
+            Text(
+                text = "Keepalive Settings",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                color = Color(0xFF0F172A)
+            )
+        }
+        HorizontalDivider(color = Color(0xFFE2E8F0))
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            DashboardSectionCard(title = "Keep running in the background") {
+                Text(
+                    text = "To prevent the system from stopping Child Guard in the background, complete these steps:",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = Color(0xFF475569)
+                )
+                Spacer(Modifier.height(12.dp))
+                Text("1. Unrestricted Battery Usage", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Color(0xFF0F172A))
+                Text(
+                    text = "Set Child Guard battery usage to \"Unrestricted\" so background monitoring stays active.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFF475569)
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("2. Allow Auto-Start", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Color(0xFF0F172A))
+                Text(
+                    text = "Enable Auto-start / Associated startup in device settings if your device provides it.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFF475569)
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("3. Lock in Recent Apps", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Color(0xFF0F172A))
+                Text(
+                    text = "Open Recent Apps and lock Child Guard so clearing recents does not terminate protection.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFF475569)
+                )
+            }
+            Button(
+                onClick = {
+                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                    } else {
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    }
+                    com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult(context, intent)
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(24.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BrandPurple)
+            ) {
+                Text("Allow Unrestricted Battery", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = { openOemAutoStartSettings(context) },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, BrandPurple)
+            ) {
+                Text("Open Auto-Start / App Settings", color = BrandPurple, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
