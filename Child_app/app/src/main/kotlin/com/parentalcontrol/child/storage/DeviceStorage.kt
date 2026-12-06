@@ -477,7 +477,7 @@ class DeviceStorage internal constructor(
         }
 
     var isUsageAccessAuthorized: Boolean
-        get() = prefs.getBoolean(KEY_USAGE_ACCESS_AUTHORIZED, false)
+        get() = prefs.getBoolean(KEY_USAGE_ACCESS_AUTHORIZED, true)
         set(value) {
             check(prefs.edit().putBoolean(KEY_USAGE_ACCESS_AUTHORIZED, value).commit())
         }

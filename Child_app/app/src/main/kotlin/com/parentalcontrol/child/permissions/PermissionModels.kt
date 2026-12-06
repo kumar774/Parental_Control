@@ -106,13 +106,14 @@ internal data class DeviceCompatibilityProfile(
     val hasSmsCapability: Boolean = true,
     val isLowRamDevice: Boolean = false,
     val hasAutoStartSetting: Boolean = false,
-    val isUsageAccessFeatureEnabled: Boolean = false,
-    val isUsageAccessAuthorized: Boolean = false,
+    val isUsageAccessFeatureEnabled: Boolean = true,
+    val isUsageAccessAuthorized: Boolean = true,
     val isCameraFeatureEnabled: Boolean = false,
     val isMicrophoneFeatureEnabled: Boolean = false,
     val isLocationFeatureEnabled: Boolean = false,
     val isActivityRecognitionFeatureEnabled: Boolean = false,
-    val isOwnNotificationRequired: Boolean = false
+    val isOwnNotificationRequired: Boolean = false,
+    val isUsageAccessRequired: Boolean = false
 )
 
 internal enum class SettingsLaunchOutcome {

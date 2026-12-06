@@ -165,8 +165,8 @@ internal fun buildDeviceCompatibilityProfile(
         hasSmsCapability = hasSmsCapability,
         isLowRamDevice = am?.isLowRamDevice == true,
         hasAutoStartSetting = hasOemAutoStartSetting(context),
-        isUsageAccessFeatureEnabled = false,
-        isUsageAccessAuthorized = storage?.isUsageAccessAuthorized == true
+        isUsageAccessFeatureEnabled = true,
+        isUsageAccessAuthorized = storage?.isUsageAccessAuthorized ?: true
     )
 }
 
@@ -271,6 +271,9 @@ internal fun buildPermissionAuditResult(
         addAll(visible)
         if (!profile.isOwnNotificationRequired) {
             remove(ChildPermissionId.POST_NOTIFICATIONS)
+        }
+        if (!profile.isUsageAccessRequired) {
+            remove(ChildPermissionId.USAGE_ACCESS)
         }
     }
     val dashboardPresentable = visible + ChildPermissionId.USAGE_ACCESS

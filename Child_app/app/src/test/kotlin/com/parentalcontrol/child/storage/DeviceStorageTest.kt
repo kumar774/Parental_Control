@@ -514,7 +514,9 @@ class DeviceStorageTest {
 
     @Test
     fun testUsageAccessAuthorizationPersistenceAndAssociationReset() {
-        assertFalse(deviceStorage.isUsageAccessAuthorized)
+        assertTrue(deviceStorage.isUsageAccessAuthorized)
+        deviceStorage.isUsageAccessAuthorized = false
+        assertFalse(DeviceStorage.createForTesting(mockSharedPreferences).isUsageAccessAuthorized)
         deviceStorage.isUsageAccessAuthorized = true
         assertTrue(DeviceStorage.createForTesting(mockSharedPreferences).isUsageAccessAuthorized)
 
@@ -557,8 +559,9 @@ class DeviceStorageTest {
                 com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, authorizedDenied, isFromDashboard = true)
         )
 
+        deviceStorage.isUsageAccessAuthorized = false
         deviceStorage.clearPairingSession()
-        assertFalse(deviceStorage.isUsageAccessAuthorized)
+        assertTrue(deviceStorage.isUsageAccessAuthorized)
     }
 
     @Test

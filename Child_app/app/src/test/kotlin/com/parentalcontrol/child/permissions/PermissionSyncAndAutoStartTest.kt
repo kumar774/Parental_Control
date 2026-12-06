@@ -275,8 +275,8 @@ class PermissionSyncAndAutoStartTest {
             assertFalse(ChildPermissionId.CAMERA in audit.visibleItems)
             assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
             assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
-            // Usage Access remains excluded until screen-time feature is activated
-            assertFalse(ChildPermissionId.USAGE_ACCESS in audit.visibleItems)
+            // Usage Access is active in Usage Limits (with PACKAGE_USAGE_STATS declared in manifest)
+            assertTrue(ChildPermissionId.USAGE_ACCESS in audit.visibleItems)
             assertFalse(ChildPermissionId.AUTO_START in audit.visibleItems)
 
             val storagePerms = UsageSafetyPermissionId.STORAGE.runtimePermissions(api)
@@ -358,7 +358,7 @@ class PermissionSyncAndAutoStartTest {
         assertTrue(ChildPermissionId.USAGE_ACCESS in usageDeniedAudit.visibleItems)
         assertFalse(usageDeniedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
         val usageLimitsGroup = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = false))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = true))
 
         val usageGrantedAudit = buildPermissionAuditResult(
             profile = featureAndAuthorized,
@@ -493,14 +493,20 @@ class PermissionSyncAndAutoStartTest {
         )
         assertEquals(1, PERMISSION_GROUPS.count { ChildPermissionId.USAGE_ACCESS in it.items })
 
-        val defaultProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
-        assertFalse(defaultProfile.isUsageAccessFeatureEnabled)
-        assertFalse(defaultProfile.isUsageAccessAuthorized)
+        val activeProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
+        assertTrue(activeProfile.isUsageAccessFeatureEnabled)
+        assertTrue(activeProfile.isUsageAccessAuthorized)
+        val activeDeniedAudit = buildPermissionAuditResult(profile = activeProfile, grantedItems = emptySet())
+        assertTrue(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.visibleItems)
+        assertFalse(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.grantedItems)
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, activeDeniedAudit, isFromDashboard = true))
+
+        // Inactive feature remains excluded from applicability, readiness, onboarding, and grantedItems
+        val inactiveProfile = activeProfile.copy(isUsageAccessFeatureEnabled = false, isUsageAccessAuthorized = false)
         val inactiveAudit = buildPermissionAuditResult(
-            profile = defaultProfile,
+            profile = inactiveProfile,
             grantedItems = setOf(ChildPermissionId.USAGE_ACCESS)
         )
-        // Excluded from applicability, readiness, and onboarding, yet presentable as unavailable in Dashboard Usage Limits
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.visibleItems)
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.requiredItems)
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.grantedItems)
