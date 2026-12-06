@@ -12,7 +12,7 @@
   - **Incomplete Enrollment**: Resumes/completes the existing enrollment without creating duplicate device rows.
   - **Parent Account Inactive**: Preserves the association and restricts protected operations without auto-unbinding.
   - **Backend Unavailable / Invalid Response**: Shows `StartupRetryScreen` without assuming the device is new or unbound.
-- **QR & Manual Pairing**: Both QR pairing (using `pairing_sessions.qr_claim_hash` + `POST /api/v1/child/qr-claim/wait` + `POST /api/v1/child/qr-claim`) and 9-digit manual code pairing share the same authoritative enrollment lifecycle and `/api/v1/child/setup/ack` completion.
+- **QR & Manual Pairing**: Both QR pairing (using `pairing_sessions.qr_claim_hash` + `POST /api/v1/child/qr-claim/wait` + `POST /api/v1/child/qr-claim`, where `Child_app` generates and displays the QR code via `QrCodeGenerator` / ZXing and `Parent_app` scans it) and 9-digit manual code pairing share the same authoritative enrollment lifecycle and `/api/v1/child/setup/ack` completion.
 - Enrollment credentials are delivered only for the current authorized enrollment. Manual enrollment requires an existing Parent-initiated session; the existing permanent code UI remains unchanged. Temporary delivery capabilities are scoped to the session, and only digests are persisted in the database. No recovery-code mechanism or new database structure is introduced.
 - Obsolete WebAuthn restore tables (`child_device_restore_credentials`, `child_restore_challenges`) are retired via migration `0020`.
 - Child policy consent is recorded separately from parent supervision consent (`child_device_consents`).

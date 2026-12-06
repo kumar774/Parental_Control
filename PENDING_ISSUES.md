@@ -1,7 +1,7 @@
 # Pending issues
 
 - Real PostgreSQL `test:real-pg` (including updated Test 21 in `real-pairing-and-consent.test.ts`) and GitHub Actions CI run for the final `feat/child-onboarding-permissions-dashboard` commit need to complete and pass on CI.
-- Physical device interactive acceptance testing (fresh QR/manual pairing, Clear Data/reinstall, Parent A -> Parent B association replacement, reboot, network drop/restore, and OEM auto-start on representative Android 8–17 devices; Vivo `I2220` Android 17 / API 37 installed final `app-debug.apk` with `Success`).
+- Physical device interactive acceptance testing (fresh QR/manual pairing, Clear Data/reinstall, Parent A -> Parent B association replacement, reboot, network drop/restore, and OEM auto-start on representative Android 8–17 devices; Vivo `I2220` Android 17 / API 37 installed final `app-debug.apk` SHA-256 `221236D114FD7E3EC9A7BCB8806335367843BAEE3842EB20F94CF4FC2587F65F` with `Success`, interactive walkthrough deferred because user's foreground session was active in `com.netflix.mediaclient`).
 - Screen-time telemetry collection and UI (`USAGE_ACCESS` permission model & backend allowlist prepared; `isUsageAccessFeatureEnabled`/`isUsageAccessAuthorized` remain `false` and `PACKAGE_USAGE_STATS` omitted from `AndroidManifest.xml` until the screen-time feature is activated).
 - Parent App Dashboard UI consumption of `permissionStatusSnapshot` / permission-change alert notifications (backend summary & transition detection are in place; Parent UI alerts remain a subsequent task).
 - Verify exact final SHA in GitHub Actions; baseline had one real PostgreSQL failure in cross-family reassignment following unbind. The immediate database assertion remains unchanged.

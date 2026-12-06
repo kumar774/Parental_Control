@@ -271,6 +271,8 @@ class PermissionSyncAndAutoStartTest {
             assertEquals(api >= 29, ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
             assertEquals(api >= 33, ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
             // Default unimplemented features remain excluded
+            // Default unimplemented features (including Camera since Child displays QR without scanning) remain excluded
+            assertFalse(ChildPermissionId.CAMERA in audit.visibleItems)
             assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
             assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
             // Usage Access remains excluded until screen-time feature is activated
@@ -390,6 +392,8 @@ class PermissionSyncAndAutoStartTest {
         assertEquals(listOf(ChildPermissionId.POST_NOTIFICATIONS), filterChecklistGroupItems(bgGroup, audit, isFromDashboard = true))
 
         // Unimplemented hardware features stay excluded even when hardware exists
+        // Unimplemented hardware features (including Camera when Remote Camera is not implemented) stay excluded even when hardware exists
+        assertFalse(ChildPermissionId.CAMERA in audit.visibleItems)
         assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
         assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
         assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)

@@ -1,5 +1,16 @@
 # Current status and verification ledger
 
+## 2026-12-06 — Child App QR Responsibility & Final Acceptance Verification (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **Child QR Pairing Responsibility (`ConnectToParentScreen.kt`, `PermissionModels.kt`, `AndroidManifest.xml`, `build.gradle.kts`)**: Verified `ConnectToParentScreen` generates and displays the QR code via `QrCodeGenerator.generateQrBitmap` (`com.google.zxing:core:3.5.3`). Removed dead `CameraQrScanner.kt` (zero callers), removed scanner-only dependencies (`androidx.camera:*`, `com.google.mlkit:barcode-scanning`, `com.google.guava:guava`), removed `android.permission.CAMERA` and `android.hardware.camera` from `AndroidManifest.xml`, and set `isCameraFeatureEnabled = false` in `DeviceCompatibilityProfile` (`PermissionModels.kt`). Updated `PermissionSyncAndAutoStartTest.kt` and `DeviceStorageTest.kt`.
+- **Verification**:
+  - `Child_app`: `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` passed (`BUILD SUCCESSFUL`, exit `0`; `lint-results-debug.txt`: `0 errors, 101 warnings`).
+  - Final `Child_app` debug APK (`Child_app/app/build/outputs/apk/debug/app-debug.apk`) SHA-256: `221236D114FD7E3EC9A7BCB8806335367843BAEE3842EB20F94CF4FC2587F65F`.
+  - Physical device (`vivo I2220`, API 37): `adb install -r` succeeded (`Performing Streamed Install` -> `Success`, `minSdk=26 targetSdk=35`, `CAMERA` absent from `requested permissions`). Interactive walkthrough was not executed so the user's active foreground media session (`com.netflix.mediaclient`) would not be interrupted.
+  - `Parent_app`: `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug` passed (`BUILD SUCCESSFUL`, exit `0`).
+  - `Admin_panel`: `npm.cmd run build` (`tsc && vite build`) passed (exit `0`).
+  - `backend`: `npm.cmd run typecheck` (`0` errors), `npm.cmd run build` (`0` errors), `npm.cmd test` (`198/198` unit/`pg-mem` + `22/22` database-test-safety-preflight passed, exit `0`).
+
 ## 2026-12-06 — Final Child App Permission Presentation, Feature Applicability & Settings Result Integration (`feat/child-onboarding-permissions-dashboard`, PR #12)
 
 - **Presentation vs. Readiness Separation (`PermissionManager.kt`, `PermissionChecklistScreen.kt`)**: Added `filterChecklistGroupItems(group, audit, isFromDashboard)` so onboarding (`!isFromDashboard`) renders only `audit.requiredItems` (unhandled & unskipped) — preventing optional `POST_NOTIFICATIONS` or inactive features from rendering as blocking onboarding cards — while dashboard management (`isFromDashboard`) renders `audit.visibleItems` (allowing `POST_NOTIFICATIONS` toggling).

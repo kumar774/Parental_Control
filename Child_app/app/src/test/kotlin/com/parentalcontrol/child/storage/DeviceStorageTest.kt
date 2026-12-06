@@ -409,6 +409,7 @@ class DeviceStorageTest {
             sdkInt = 28,
             manufacturer = "Google",
             hasAutoStartSetting = false,
+            isCameraFeatureEnabled = true,
             isMicrophoneFeatureEnabled = true,
             isLocationFeatureEnabled = true,
             isActivityRecognitionFeatureEnabled = true
@@ -511,8 +512,8 @@ class DeviceStorageTest {
             sdkInt = 35,
             manufacturer = "vivo",
             grantedItems = com.parentalcontrol.child.permissions.ChildPermissionId.entries.toSet() -
-                com.parentalcontrol.child.permissions.ChildPermissionId.CAMERA,
-            skippedNames = setOf("CAMERA")
+                com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
+            skippedNames = setOf("OVERLAY")
         )
         assertEquals("Partially enabled", com.parentalcontrol.child.permissions.computeBasicPermissionsStatus(skippedBasic))
 

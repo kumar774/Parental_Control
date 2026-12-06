@@ -108,7 +108,7 @@ internal data class DeviceCompatibilityProfile(
     val hasAutoStartSetting: Boolean = false,
     val isUsageAccessFeatureEnabled: Boolean = false,
     val isUsageAccessAuthorized: Boolean = false,
-    val isCameraFeatureEnabled: Boolean = true,
+    val isCameraFeatureEnabled: Boolean = false,
     val isMicrophoneFeatureEnabled: Boolean = false,
     val isLocationFeatureEnabled: Boolean = false,
     val isActivityRecognitionFeatureEnabled: Boolean = false,
