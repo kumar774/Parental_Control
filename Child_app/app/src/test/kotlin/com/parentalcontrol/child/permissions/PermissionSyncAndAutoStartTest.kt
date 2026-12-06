@@ -481,28 +481,23 @@ class PermissionSyncAndAutoStartTest {
     }
 
     @Test
-    fun aggregateDailyScreenTimeDistinguishesZeroUsageFailureNullAndDeduplicatesBuckets() {
-        // Null stats -> DataUnavailable (never 0 minutes)
-        assertEquals(DailyScreenTimeState.DataUnavailable, aggregateDailyAppForegroundDurations(null))
-
-        // Empty stats -> Available(0L, 0)
+    fun usageAccessBelongsToUsageLimitsGroupAndRemainsNonApplicableWhileFeatureInactive() {
+        val usageLimits = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
         assertEquals(
-            DailyScreenTimeState.Available(totalAppForegroundMinutesToday = 0L, activeAppsToday = 0),
-            aggregateDailyAppForegroundDurations(emptyList())
-        )
-
-        // Duplicate package buckets summed into distinct active app count
-        val aggregated = aggregateDailyAppForegroundDurations(
             listOf(
-                "com.example.a" to 90_000L,
-                "com.example.a" to 30_000L,
-                "com.example.b" to 120_000L,
-                "com.example.idle" to 0L
-            )
+                ChildPermissionId.ACCESSIBILITY,
+                ChildPermissionId.OVERLAY,
+                ChildPermissionId.USAGE_ACCESS
+            ),
+            usageLimits.items
         )
-        assertEquals(
-            DailyScreenTimeState.Available(totalAppForegroundMinutesToday = 4L, activeAppsToday = 2),
-            aggregated
-        )
+        assertEquals(1, PERMISSION_GROUPS.count { ChildPermissionId.USAGE_ACCESS in it.items })
+
+        val defaultProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
+        assertFalse(defaultProfile.isUsageAccessFeatureEnabled)
+        assertFalse(defaultProfile.isUsageAccessAuthorized)
+        val inactiveAudit = buildPermissionAuditResult(profile = defaultProfile, grantedItems = emptySet())
+        assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.visibleItems)
+        assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = true))
     }
 }

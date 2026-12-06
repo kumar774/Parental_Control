@@ -106,7 +106,7 @@ internal data class DeviceCompatibilityProfile(
     val hasSmsCapability: Boolean = true,
     val isLowRamDevice: Boolean = false,
     val hasAutoStartSetting: Boolean = false,
-    val isUsageAccessFeatureEnabled: Boolean = true,
+    val isUsageAccessFeatureEnabled: Boolean = false,
     val isUsageAccessAuthorized: Boolean = false,
     val isCameraFeatureEnabled: Boolean = false,
     val isMicrophoneFeatureEnabled: Boolean = false,
@@ -114,19 +114,6 @@ internal data class DeviceCompatibilityProfile(
     val isActivityRecognitionFeatureEnabled: Boolean = false,
     val isOwnNotificationRequired: Boolean = false
 )
-
-internal sealed interface DailyScreenTimeState {
-    data object Inactive : DailyScreenTimeState
-    data object PermissionDenied : DailyScreenTimeState
-    data object VerificationUnavailable : DailyScreenTimeState
-    data object Loading : DailyScreenTimeState
-    data object DataUnavailable : DailyScreenTimeState
-    data object QueryFailed : DailyScreenTimeState
-    data class Available(
-        val totalAppForegroundMinutesToday: Long,
-        val activeAppsToday: Int
-    ) : DailyScreenTimeState
-}
 
 internal enum class SettingsLaunchOutcome {
     OPENED_REQUESTED,

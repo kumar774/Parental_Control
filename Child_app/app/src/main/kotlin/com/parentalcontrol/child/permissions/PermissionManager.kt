@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
-import android.app.usage.UsageStatsManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -166,7 +165,7 @@ internal fun buildDeviceCompatibilityProfile(
         hasSmsCapability = hasSmsCapability,
         isLowRamDevice = am?.isLowRamDevice == true,
         hasAutoStartSetting = hasOemAutoStartSetting(context),
-        isUsageAccessFeatureEnabled = true,
+        isUsageAccessFeatureEnabled = false,
         isUsageAccessAuthorized = storage?.isUsageAccessAuthorized == true
     )
 }
@@ -199,68 +198,6 @@ internal fun hasUsageAccessPermission(context: Context): Boolean =
 internal fun withdrawUsageAccessAuthorization(storage: DeviceStorage) {
     storage.isUsageAccessAuthorized = false
     storage.pendingPermissionSync = true
-}
-
-/**
- * Aggregates app foreground durations from [UsageStatsManager.queryUsageStats] bucket entries.
- * Per Android docs, `INTERVAL_DAILY` returns system-bucketed intervals intersecting `[begin, end]`,
- * and summed app foreground durations represent aggregate app foreground time rather than exact
- * device screen-on time (e.g., split-screen or overlapping surfaces).
- */
-internal fun aggregateDailyAppForegroundDurations(
-    entries: List<Pair<String, Long>>?
-): DailyScreenTimeState {
-    if (entries == null) return DailyScreenTimeState.DataUnavailable
-    val byPackage = LinkedHashMap<String, Long>()
-    for ((pkg, durationMs) in entries) {
-        if (durationMs > 0L) {
-            byPackage[pkg] = (byPackage[pkg] ?: 0L) + durationMs
-        }
-    }
-    val totalMinutes = byPackage.values.sum() / 60_000L
-    return DailyScreenTimeState.Available(
-        totalAppForegroundMinutesToday = totalMinutes,
-        activeAppsToday = byPackage.size
-    )
-}
-
-internal fun queryDailyScreenTimeState(
-    context: Context?,
-    storage: DeviceStorage,
-    permissionStatusOverride: PermissionGrantStatus? = null,
-    statsFetcher: ((Long, Long) -> List<Pair<String, Long>>?)? = null
-): DailyScreenTimeState {
-    if (!storage.isUsageAccessAuthorized) return DailyScreenTimeState.Inactive
-    val effectiveStatus = permissionStatusOverride
-        ?: hasUsageAccessPermissionStatus(requireNotNull(context))
-    when (effectiveStatus) {
-        PermissionGrantStatus.DENIED -> return DailyScreenTimeState.PermissionDenied
-        PermissionGrantStatus.UNKNOWN -> return DailyScreenTimeState.VerificationUnavailable
-        PermissionGrantStatus.GRANTED,
-        PermissionGrantStatus.PARTIAL,
-        PermissionGrantStatus.MANUALLY_CONFIRMED -> Unit
-    }
-    val nowMs = System.currentTimeMillis()
-    val cal = java.util.Calendar.getInstance(java.util.TimeZone.getDefault()).apply {
-        timeInMillis = nowMs
-        set(java.util.Calendar.HOUR_OF_DAY, 0)
-        set(java.util.Calendar.MINUTE, 0)
-        set(java.util.Calendar.SECOND, 0)
-        set(java.util.Calendar.MILLISECOND, 0)
-    }
-    val entries = try {
-        if (statsFetcher != null) {
-            statsFetcher(cal.timeInMillis, nowMs)
-        } else {
-            val usm = requireNotNull(context).getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                ?: return DailyScreenTimeState.DataUnavailable
-            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, nowMs)
-                ?.map { it.packageName to it.totalTimeInForeground }
-        }
-    } catch (_: Throwable) {
-        return DailyScreenTimeState.QueryFailed
-    }
-    return aggregateDailyAppForegroundDurations(entries)
 }
 
 internal fun resolveAutoStartStatus(

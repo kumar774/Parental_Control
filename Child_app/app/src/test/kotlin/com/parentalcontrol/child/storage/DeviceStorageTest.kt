@@ -560,85 +560,17 @@ class DeviceStorageTest {
     }
 
     @Test
-    fun testUsageAccessLifecycleQueryStatesAndWithdrawalPreservesSetup() {
+    fun testUsageAccessWithdrawalPreservesSetupAndMarksPendingSync() {
         deviceStorage.setupStage = SetupStage.COMPLETED
         deviceStorage.basicSetupCompletedServerConfirmed = true
-        var queryCalled = false
-
-        // Inactive feature -> Inactive, never queries UsageStats
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.Inactive,
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.GRANTED,
-                statsFetcher = { _, _ -> queryCalled = true; emptyList() }
-            )
-        )
-        assertFalse(queryCalled)
-
-        // Activated but OS permission denied -> PermissionDenied, never queries
         deviceStorage.isUsageAccessAuthorized = true
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.PermissionDenied,
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.DENIED,
-                statsFetcher = { _, _ -> queryCalled = true; emptyList() }
-            )
-        )
-        assertFalse(queryCalled)
+        deviceStorage.pendingPermissionSync = false
 
-        // Verification unavailable -> VerificationUnavailable
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.VerificationUnavailable,
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.UNKNOWN,
-                statsFetcher = { _, _ -> queryCalled = true; emptyList() }
-            )
-        )
-        assertFalse(queryCalled)
-
-        // Granted + query exception -> QueryFailed (never 0 minutes)
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.QueryFailed,
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.GRANTED,
-                statsFetcher = { _, _ -> error("UsageStats IPC failure") }
-            )
-        )
-
-        // Granted + nonzero usage -> Available
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.Available(5L, 1),
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.GRANTED,
-                statsFetcher = { _, _ -> listOf("com.example.app" to 300_000L) }
-            )
-        )
-
-        // Withdraw authorization -> Inactive, pending sync flagged, setup completion preserved!
         com.parentalcontrol.child.permissions.withdrawUsageAccessAuthorization(deviceStorage)
         assertFalse(deviceStorage.isUsageAccessAuthorized)
         assertTrue(deviceStorage.pendingPermissionSync)
         assertEquals(SetupStage.COMPLETED, deviceStorage.setupStage)
         assertTrue(deviceStorage.basicSetupCompletedServerConfirmed)
-        assertEquals(
-            com.parentalcontrol.child.permissions.DailyScreenTimeState.Inactive,
-            com.parentalcontrol.child.permissions.queryDailyScreenTimeState(
-                context = null,
-                storage = deviceStorage,
-                permissionStatusOverride = com.parentalcontrol.child.permissions.PermissionGrantStatus.GRANTED,
-                statsFetcher = { _, _ -> error("Must not query when inactive") }
-            )
-        )
     }
 
     @Test

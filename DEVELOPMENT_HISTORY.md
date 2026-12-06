@@ -3,7 +3,7 @@
 ## 2026-12-06 — Own-Notification Separation & Usage Access Aggregate Screen-Time Lifecycle (PR #12)
 
 - **Own-Notification Management (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Separated `POST_NOTIFICATIONS` out of Basic Permissions `PERMISSION_GROUPS` and added an independent `"App notifications"` row on `ChildHomeScreen` opening `ACTION_APP_NOTIFICATION_SETTINGS`.
-- **Usage Access & Aggregate Screen-Time (`AndroidManifest.xml`, `DeviceStorage.kt`, `PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Declared `PACKAGE_USAGE_STATS`, added association-scoped `isUsageAccessAuthorized` with explicit disclosure activation & `"Disable Feature"` withdrawal, implemented `DailyScreenTimeState` + `aggregateDailyAppForegroundDurations()` + off-main-thread `Dispatchers.IO` query with `SettingsLaunchOutcome` handling, and verified `80/80` `Child_app` unit tests + `0`-error `:app:lintDebug`.
+- **Usage Access Placement & Cleanup (`PermissionModels.kt`, `PermissionManager.kt`, `DeviceStorage.kt`, `ChildHomeScreen.kt`, `AndroidManifest.xml`)**: Removed unrequested `"Daily screen time"` Home UI and `UsageStatsManager` statistics collection while preserving `USAGE_ACCESS` in `"Usage Limits"`, `hasUsageAccessPermissionStatus()`, association-scoped `isUsageAccessAuthorized` + `withdrawUsageAccessAuthorization()`, and `POST /api/v1/child/permissions` metadata (`isUsageAccessFeatureEnabled = false`); verified `80/80` `Child_app` unit tests and `0`-error `:app:lintDebug`.
 
 ## 2026-12-06 — Child QR Responsibility Cleanup & Final Acceptance Verification (PR #12)
 
