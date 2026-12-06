@@ -443,8 +443,7 @@ class DeviceStorageTest {
         assertEquals(
             listOf(
                 com.parentalcontrol.child.permissions.ChildPermissionId.MICROPHONE,
-                com.parentalcontrol.child.permissions.ChildPermissionId.ACTIVITY_RECOGNITION,
-                com.parentalcontrol.child.permissions.ChildPermissionId.POST_NOTIFICATIONS
+                com.parentalcontrol.child.permissions.ChildPermissionId.ACTIVITY_RECOGNITION
             ),
             com.parentalcontrol.child.permissions.buildAutoPromptQueue(partialRuntime)
         )

@@ -320,22 +320,78 @@ class PermissionSyncAndAutoStartTest {
     }
 
     @Test
-    fun lowRamAndroid8ExcludesNotificationListenerAndUsageAccessPrepRespectsFeatureFlag() {
-        val lowRamApi27 = DeviceCompatibilityProfile(
-            sdkInt = 27,
-            manufacturer = "Google",
-            isLowRamDevice = true,
-            hasAutoStartSetting = false
+    fun lowRamAndroid10BoundaryAndUsageAccessAuthorizationWorkAccurately() {
+        // Android 8, 8.1, 9, 10 (API 26..29) low-RAM devices restrict NotificationListenerService
+        for (api in 26..29) {
+            val lowRam = DeviceCompatibilityProfile(
+                sdkInt = api,
+                manufacturer = "Google",
+                isLowRamDevice = true,
+                hasAutoStartSetting = false
+            )
+            val audit = buildPermissionAuditResult(profile = lowRam, grantedItems = emptySet())
+            assertFalse("API $api low-RAM must exclude NOTIFICATIONS_ACCESS", ChildPermissionId.NOTIFICATIONS_ACCESS in audit.visibleItems)
+        }
+
+        // API 30 low-RAM and API 29/37 normal-RAM include NOTIFICATIONS_ACCESS
+        val lowRamApi30 = DeviceCompatibilityProfile(sdkInt = 30, manufacturer = "Google", isLowRamDevice = true, hasAutoStartSetting = false)
+        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in buildPermissionAuditResult(profile = lowRamApi30, grantedItems = emptySet()).visibleItems)
+
+        val normalApi29 = DeviceCompatibilityProfile(sdkInt = 29, manufacturer = "Google", isLowRamDevice = false, hasAutoStartSetting = false)
+        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in buildPermissionAuditResult(profile = normalApi29, grantedItems = emptySet()).visibleItems)
+
+        val normalApi37 = DeviceCompatibilityProfile(sdkInt = 37, manufacturer = "Google", isLowRamDevice = false, hasAutoStartSetting = false)
+        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in buildPermissionAuditResult(profile = normalApi37, grantedItems = emptySet()).visibleItems)
+
+        // Usage Access requires BOTH feature enabled AND explicit authorization
+        val featureOnly = normalApi37.copy(isUsageAccessFeatureEnabled = true, isUsageAccessAuthorized = false)
+        assertFalse(ChildPermissionId.USAGE_ACCESS in buildPermissionAuditResult(profile = featureOnly, grantedItems = emptySet()).visibleItems)
+
+        val featureAndAuthorized = normalApi37.copy(isUsageAccessFeatureEnabled = true, isUsageAccessAuthorized = true)
+        val usageDeniedAudit = buildPermissionAuditResult(profile = featureAndAuthorized, grantedItems = emptySet())
+        assertTrue(ChildPermissionId.USAGE_ACCESS in usageDeniedAudit.visibleItems)
+        assertFalse(usageDeniedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
+
+        val usageGrantedAudit = buildPermissionAuditResult(
+            profile = featureAndAuthorized,
+            grantedItems = setOf(ChildPermissionId.USAGE_ACCESS)
         )
-        val audit27 = buildPermissionAuditResult(profile = lowRamApi27, grantedItems = emptySet())
-        assertFalse(ChildPermissionId.NOTIFICATIONS_ACCESS in audit27.visibleItems)
+        assertTrue(usageGrantedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
+    }
 
-        val lowRamApi29 = lowRamApi27.copy(sdkInt = 29)
-        val audit29 = buildPermissionAuditResult(profile = lowRamApi29, grantedItems = emptySet())
-        assertTrue(ChildPermissionId.NOTIFICATIONS_ACCESS in audit29.visibleItems)
+    @Test
+    fun ownNotificationsAndInactiveFeaturesDoNotBlockMandatoryReadiness() {
+        val baseGranted = setOf(
+            ChildPermissionId.ACCESSIBILITY,
+            ChildPermissionId.OVERLAY,
+            ChildPermissionId.CAMERA,
+            ChildPermissionId.MICROPHONE,
+            ChildPermissionId.NOTIFICATIONS_ACCESS,
+            ChildPermissionId.LOCATION,
+            ChildPermissionId.ACTIVITY_RECOGNITION,
+            ChildPermissionId.BATTERY_OPTIMIZATION,
+            ChildPermissionId.DEVICE_ADMIN
+        )
+        // POST_NOTIFICATIONS denied on API 35, but isOwnNotificationRequired = false -> mandatory readiness still complete
+        val profile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
+        val audit = buildPermissionAuditResult(profile = profile, grantedItems = baseGranted)
+        assertTrue(ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
+        assertFalse(ChildPermissionId.POST_NOTIFICATIONS in audit.requiredItems)
+        assertTrue(audit.allRequiredHandled)
+        assertEquals("All enabled", computeBasicPermissionsStatus(audit))
+        assertFalse(ChildPermissionId.POST_NOTIFICATIONS in buildAutoPromptQueue(audit))
 
-        val usageEnabled = lowRamApi29.copy(isUsageAccessFeatureEnabled = true)
-        val auditUsage = buildPermissionAuditResult(profile = usageEnabled, grantedItems = emptySet())
-        assertTrue(ChildPermissionId.USAGE_ACCESS in auditUsage.visibleItems)
+        // When feature flags disable unimplemented hardware features, hardware presence alone does not require them
+        val featureDisabled = profile.copy(
+            hasMicrophone = true,
+            isMicrophoneFeatureEnabled = false,
+            hasLocationHardware = true,
+            isLocationFeatureEnabled = false,
+            isActivityRecognitionFeatureEnabled = false
+        )
+        val minimalAudit = buildPermissionAuditResult(profile = featureDisabled, grantedItems = emptySet())
+        assertFalse(ChildPermissionId.MICROPHONE in minimalAudit.visibleItems)
+        assertFalse(ChildPermissionId.LOCATION in minimalAudit.visibleItems)
+        assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in minimalAudit.visibleItems)
     }
 }

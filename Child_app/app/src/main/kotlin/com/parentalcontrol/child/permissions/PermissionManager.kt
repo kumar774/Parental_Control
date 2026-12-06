@@ -52,31 +52,50 @@ internal fun findOemAutoStartIntent(context: Context): Intent? {
 
 internal fun hasOemAutoStartSetting(context: Context): Boolean = findOemAutoStartIntent(context) != null
 
+internal fun safeLaunchSettingsIntentResult(
+    context: Context,
+    intent: Intent,
+    launcher: ((Intent) -> Unit)? = null
+): SettingsLaunchOutcome {
+    val prepared = Intent(intent).apply {
+        if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    var primarySecurityError = false
+    if (prepared.resolveActivity(context.packageManager) != null) {
+        try {
+            if (launcher != null) launcher(prepared) else context.startActivity(prepared)
+            return SettingsLaunchOutcome.OPENED_REQUESTED
+        } catch (_: SecurityException) {
+            primarySecurityError = true
+        } catch (_: ActivityNotFoundException) {
+            // Fall through to App Details fallback
+        }
+    }
+    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        .apply { if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+    if (fallback.resolveActivity(context.packageManager) != null) {
+        val fallbackLaunched = try {
+            if (launcher != null) launcher(fallback) else context.startActivity(fallback)
+            true
+        } catch (_: SecurityException) {
+            return SettingsLaunchOutcome.SECURITY_RESTRICTED
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
+        if (fallbackLaunched) return SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS
+    }
+    return if (primarySecurityError) {
+        SettingsLaunchOutcome.SECURITY_RESTRICTED
+    } else {
+        SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY
+    }
+}
+
 internal fun safeLaunchSettingsIntent(
     context: Context,
     intent: Intent,
     launcher: ((Intent) -> Unit)? = null
-): Boolean {
-    val prepared = Intent(intent).apply {
-        if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    val canResolve = prepared.resolveActivity(context.packageManager) != null
-    if (canResolve) {
-        val launched = runCatching {
-            if (launcher != null) launcher(prepared) else context.startActivity(prepared)
-            true
-        }.getOrElse { ex ->
-            ex !is ActivityNotFoundException && ex !is SecurityException && false
-        }
-        if (launched) return true
-    }
-    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        .apply { if (launcher == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-    runCatching {
-        if (launcher != null) launcher(fallback) else context.startActivity(fallback)
-    }
-    return false
-}
+): Boolean = safeLaunchSettingsIntentResult(context, intent, launcher) == SettingsLaunchOutcome.OPENED_REQUESTED
 
 internal fun openOemAutoStartSettings(context: Context): Boolean {
     val oemIntent = findOemAutoStartIntent(context)
@@ -127,21 +146,30 @@ internal fun buildDeviceCompatibilityProfile(
     )
 }
 
-internal fun hasUsageAccessPermission(context: Context): Boolean {
-    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-    } else {
-        @Suppress("DEPRECATION")
-        appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-    }
-    return if (mode == AppOpsManager.MODE_DEFAULT) {
-        ContextCompat.checkSelfPermission(context, "android.permission.PACKAGE_USAGE_STATS") ==
-            PackageManager.PERMISSION_GRANTED
-    } else {
-        mode == AppOpsManager.MODE_ALLOWED
+internal fun hasUsageAccessPermissionStatus(context: Context): PermissionGrantStatus {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+        ?: return PermissionGrantStatus.UNKNOWN
+    return try {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        }
+        val granted = if (mode == AppOpsManager.MODE_DEFAULT) {
+            ContextCompat.checkSelfPermission(context, "android.permission.PACKAGE_USAGE_STATS") ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            mode == AppOpsManager.MODE_ALLOWED
+        }
+        if (granted) PermissionGrantStatus.GRANTED else PermissionGrantStatus.DENIED
+    } catch (_: SecurityException) {
+        PermissionGrantStatus.UNKNOWN
     }
 }
+
+internal fun hasUsageAccessPermission(context: Context): Boolean =
+    hasUsageAccessPermissionStatus(context) == PermissionGrantStatus.GRANTED
 
 internal fun resolveAutoStartStatus(
     manufacturer: String,
@@ -167,17 +195,21 @@ internal fun buildPermissionAuditResult(
         ChildPermissionId.BATTERY_OPTIMIZATION,
         ChildPermissionId.DEVICE_ADMIN
     )
-    if (profile.hasCamera) visible += ChildPermissionId.CAMERA
-    if (profile.hasMicrophone) visible += ChildPermissionId.MICROPHONE
-    if (!(profile.isLowRamDevice && profile.sdkInt < Build.VERSION_CODES.Q)) {
+    if (profile.hasCamera && profile.isCameraFeatureEnabled) visible += ChildPermissionId.CAMERA
+    if (profile.hasMicrophone && profile.isMicrophoneFeatureEnabled) visible += ChildPermissionId.MICROPHONE
+    // Official Android docs: NotificationListenerService is restricted on low-RAM devices running Android 10 (Q) and earlier.
+    if (!(profile.isLowRamDevice && profile.sdkInt <= Build.VERSION_CODES.Q)) {
         visible += ChildPermissionId.NOTIFICATIONS_ACCESS
     }
     if (profile.sdkInt >= Build.VERSION_CODES.TIRAMISU) {
         visible += ChildPermissionId.POST_NOTIFICATIONS
     }
-    if (profile.hasLocationHardware) visible += ChildPermissionId.LOCATION
-    if (profile.sdkInt >= Build.VERSION_CODES.Q) visible += ChildPermissionId.ACTIVITY_RECOGNITION
-    if (profile.isUsageAccessFeatureEnabled) visible += ChildPermissionId.USAGE_ACCESS
+    if (profile.hasLocationHardware && profile.isLocationFeatureEnabled) visible += ChildPermissionId.LOCATION
+    if (profile.sdkInt >= Build.VERSION_CODES.Q && profile.isActivityRecognitionFeatureEnabled) {
+        visible += ChildPermissionId.ACTIVITY_RECOGNITION
+    }
+    val usageAccessActive = profile.isUsageAccessFeatureEnabled && profile.isUsageAccessAuthorized
+    if (usageAccessActive) visible += ChildPermissionId.USAGE_ACCESS
 
     val autoStartStatus = autoStartStatusOverride ?: resolveAutoStartStatus(
         manufacturer = profile.manufacturer,
@@ -206,11 +238,18 @@ internal fun buildPermissionAuditResult(
             it !in systemGranted &&
             !(it == ChildPermissionId.AUTO_START && autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED)
     }
+    val required = buildSet {
+        addAll(visible)
+        if (!profile.isOwnNotificationRequired) {
+            remove(ChildPermissionId.POST_NOTIFICATIONS)
+        }
+    }
     return PermissionAuditResult(
         visibleItems = visible,
         grantedItems = systemGranted,
         skippedItems = skipped,
-        autoStartStatus = autoStartStatus
+        autoStartStatus = autoStartStatus,
+        requiredItems = required
     )
 }
 
@@ -316,7 +355,7 @@ internal fun buildAutoPromptQueue(audit: PermissionAuditResult): List<ChildPermi
         ChildPermissionId.POST_NOTIFICATIONS
     )
     return orderedRuntime.filter {
-        it in audit.visibleItems && it !in audit.grantedItems && it !in audit.skippedItems
+        it in audit.requiredItems && it !in audit.grantedItems && it !in audit.skippedItems
     }
 }
 
@@ -419,6 +458,21 @@ internal fun buildPermissionReportEntries(context: Context, storage: DeviceStora
                         else -> PermissionGrantStatus.DENIED
                     },
                     skippedDuringSetup = applicable && !isGranted && perm.name in skipped,
+                    verificationType = if (applicable) PermissionVerificationType.ANDROID_SYSTEM else PermissionVerificationType.NOT_APPLICABLE
+                )
+            }
+            ChildPermissionId.USAGE_ACCESS -> {
+                val applicable = perm in audit.visibleItems
+                val status = if (!applicable) {
+                    PermissionGrantStatus.UNKNOWN
+                } else {
+                    hasUsageAccessPermissionStatus(context)
+                }
+                PermissionReportEntry(
+                    permission = perm.name,
+                    applicability = if (applicable) PermissionApplicability.APPLICABLE else PermissionApplicability.NOT_APPLICABLE,
+                    grantStatus = status,
+                    skippedDuringSetup = applicable && status != PermissionGrantStatus.GRANTED && perm.name in skipped,
                     verificationType = if (applicable) PermissionVerificationType.ANDROID_SYSTEM else PermissionVerificationType.NOT_APPLICABLE
                 )
             }

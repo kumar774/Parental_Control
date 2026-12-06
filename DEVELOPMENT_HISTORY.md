@@ -1,5 +1,10 @@
 # Development History
 
+## 2026-12-06 — Final Targeted Permission Compatibility Corrections & Lint Pass (PR #12)
+
+- **Compatibility & Readiness Separation (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Fixed Android 10 low-RAM `NOTIFICATIONS_ACCESS` boundary (`<= Build.VERSION_CODES.Q`), separated `POST_NOTIFICATIONS` from mandatory `requiredItems` readiness, added `isUsageAccessAuthorized` + `hasUsageAccessPermissionStatus()`, added `SettingsLaunchOutcome`, and updated `ChildMonitoringService` notification copy to reflect bounded sync.
+- **Lint & Verification (`debug_network_security.xml`)**: Added explicit `includeSubdomains="false"` to the 5 debug domains; `:app:lintDebug` passed with `0 errors, 114 warnings`.
+
 ## 2026-12-06 — Child App Android 8–17 Compatibility & Background Lifecycle Corrections (PR #12)
 
 - **Shared Compatibility & Hardware Filtering (`PermissionModels.kt`, `PermissionManager.kt`, `AndroidManifest.xml`)**: Added `DeviceCompatibilityProfile`, `PackageManager` hardware gating (`CAMERA`, `MICROPHONE`, `LOCATION`, `CALL_LOGS`, `PHONE`, `SMS`), `<uses-feature android:name="android.hardware.telephony" android:required="false" />`, `POST_NOTIFICATIONS` (API 33+), `READ_MEDIA_VISUAL_USER_SELECTED` (`PermissionGrantStatus.PARTIAL` on API 34+), `USAGE_ACCESS` feature-pending prep (`hasUsageAccessPermission`), and `safeLaunchSettingsIntent()`.

@@ -1,5 +1,13 @@
 # Current status and verification ledger
 
+## 2026-12-06 — Final Targeted Permission Compatibility Corrections & Complete Lint Pass (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **Android 10 Low-RAM Boundary (`PermissionManager.kt`)**: Corrected `NOTIFICATIONS_ACCESS` low-RAM restriction from `< Build.VERSION_CODES.Q` to `<= Build.VERSION_CODES.Q` (API 26–29 restricted; API 30+ evaluated normally).
+- **Separate Own Notifications & Feature Applicability (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Added `PermissionAuditResult.requiredItems`, separated `POST_NOTIFICATIONS` from mandatory Basic Permissions readiness (`isOwnNotificationRequired = false`) while keeping it visible/reportable on API 33+, added feature-level flags (`isCameraFeatureEnabled`, `isMicrophoneFeatureEnabled`, `isLocationFeatureEnabled`, `isActivityRecognitionFeatureEnabled`, `isUsageAccessFeatureEnabled`, `isUsageAccessAuthorized`), and added `hasUsageAccessPermissionStatus()` (`UNKNOWN` when `AppOpsManager` unavailable/restricted).
+- **Safe Settings Navigation & Service Notification (`PermissionModels.kt`, `PermissionManager.kt`, `ChildMonitoringService.kt`)**: Added `SettingsLaunchOutcome` (`OPENED_REQUESTED`, `OPENED_FALLBACK_APP_DETAILS`, `UNAVAILABLE_ACTIVITY`, `SECURITY_RESTRICTED`) and updated `ChildMonitoringService` foreground notification text to `"Child Guard"` / `"Syncing device protection status with your guardian"`.
+- **Debug Lint Resolution (`debug_network_security.xml`)**: Added `includeSubdomains="false"` to all 5 debug-only `<domain>` entries (keeping release HTTPS untouched); `:app:lintDebug` passed with **0 errors, 114 warnings** (`0` `NewApi`, `0` `NetworkSecurityConfig`, `0` `PermissionImpliesUnsupportedChromeOsHardware`).
+- **Verification**: `backend` `tsc --noEmit` (0 errors), `tsc` (0 errors), `npm test` (`198/198` unit/`pg-mem` + `22/22` DB safety), `Child_app` `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` (`BUILD SUCCESSFUL`, `0 errors`), `Parent_app` `:app:testDebugUnitTest :app:assembleDebug` (`BUILD SUCCESSFUL`), `Admin_panel` `npm run build` (`vite build` passed). Physical Vivo `I2220` (Android 17 / API 37, `100.80.27.76:55555`) installed final `app-debug.apk` (`Success`); full interactive 17-step walkthrough remains pending on unlocked test device.
+
 ## 2026-12-06 — Child App Android 8–17 Compatibility, Hardware Applicability & Bounded FGS Lifecycle (`feat/child-onboarding-permissions-dashboard`, PR #12)
 
 - **SDK & Zero Schema Changes**: Retained `minSdk = 26`, `targetSdk = 35`, `compileSdk = 36` in `Child_app/app/build.gradle.kts`. Zero new database tables, columns, or migrations.

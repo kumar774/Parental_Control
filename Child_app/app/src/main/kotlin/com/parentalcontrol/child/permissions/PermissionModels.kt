@@ -106,8 +106,21 @@ internal data class DeviceCompatibilityProfile(
     val hasSmsCapability: Boolean = true,
     val isLowRamDevice: Boolean = false,
     val hasAutoStartSetting: Boolean = false,
-    val isUsageAccessFeatureEnabled: Boolean = false
+    val isUsageAccessFeatureEnabled: Boolean = false,
+    val isUsageAccessAuthorized: Boolean = false,
+    val isCameraFeatureEnabled: Boolean = true,
+    val isMicrophoneFeatureEnabled: Boolean = true,
+    val isLocationFeatureEnabled: Boolean = true,
+    val isActivityRecognitionFeatureEnabled: Boolean = true,
+    val isOwnNotificationRequired: Boolean = false
 )
+
+internal enum class SettingsLaunchOutcome {
+    OPENED_REQUESTED,
+    OPENED_FALLBACK_APP_DETAILS,
+    UNAVAILABLE_ACTIVITY,
+    SECURITY_RESTRICTED
+}
 
 data class PermissionGroupSpec(
     val title: String,
@@ -120,7 +133,8 @@ data class PermissionAuditResult(
     val visibleItems: Set<ChildPermissionId>,
     val grantedItems: Set<ChildPermissionId>,
     val skippedItems: Set<ChildPermissionId> = emptySet(),
-    val autoStartStatus: AutoStartStatus = AutoStartStatus.NOT_APPLICABLE
+    val autoStartStatus: AutoStartStatus = AutoStartStatus.NOT_APPLICABLE,
+    val requiredItems: Set<ChildPermissionId> = visibleItems
 ) {
     val isAutoStartHandled: Boolean
         get() = autoStartStatus == AutoStartStatus.MANUALLY_CONFIRMED ||
@@ -130,7 +144,7 @@ data class PermissionAuditResult(
         id in grantedItems || (id == ChildPermissionId.AUTO_START && isAutoStartHandled)
 
     val allRequiredHandled: Boolean
-        get() = visibleItems.all { isItemSatisfied(it) || it in skippedItems }
+        get() = requiredItems.all { isItemSatisfied(it) || it in skippedItems }
 
     // Preserved alias for existing callers and tests.
     val allVisibleGranted: Boolean
@@ -221,8 +235,10 @@ internal val PERMISSION_GROUPS = listOf(
 )
 
 internal fun computeBasicPermissionsStatus(audit: PermissionAuditResult): String {
-    val satisfiedCount = audit.visibleItems.count { audit.isItemSatisfied(it) }
-    val totalCount = audit.visibleItems.size
+    val targetItems = audit.requiredItems
+    if (targetItems.isEmpty()) return "All enabled"
+    val satisfiedCount = targetItems.count { audit.isItemSatisfied(it) }
+    val totalCount = targetItems.size
     return when {
         satisfiedCount <= 0 -> "Not enabled"
         satisfiedCount >= totalCount -> "All enabled"

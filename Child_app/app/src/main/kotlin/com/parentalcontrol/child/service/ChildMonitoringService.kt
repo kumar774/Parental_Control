@@ -87,8 +87,8 @@ class ChildMonitoringService : Service() {
         )
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Guardian Kids Active")
-            .setContentText("Device protection and safety monitoring is active")
+            .setContentTitle("Child Guard")
+            .setContentText("Syncing device protection status with your guardian")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
