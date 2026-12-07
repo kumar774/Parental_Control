@@ -29,7 +29,11 @@ import java.security.MessageDigest
 
 private val permissionSyncMutex = Mutex()
 
-internal val AUTO_START_OEMS = setOf("xiaomi", "redmi", "poco", "oppo", "realme", "oneplus", "vivo", "iqoo", "huawei", "honor")
+internal val AUTO_START_OEMS = setOf(
+    "xiaomi", "redmi", "poco", "oppo", "realme", "oneplus",
+    "vivo", "iqoo", "huawei", "honor", "tecno", "infinix"
+)
+internal val STANDARD_ANDROID_OEMS = setOf("google", "samsung", "motorola", "nothing")
 
 private val OEM_AUTO_START_CANDIDATES = listOf(
     ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
@@ -204,11 +208,14 @@ internal fun resolveAutoStartStatus(
     manufacturer: String,
     hasAutoStartSetting: Boolean,
     isAutoStartConfirmed: Boolean
-): AutoStartStatus = when {
-    hasAutoStartSetting && isAutoStartConfirmed -> AutoStartStatus.MANUALLY_CONFIRMED
-    hasAutoStartSetting -> AutoStartStatus.AVAILABLE_UNVERIFIABLE
-    manufacturer.trim().lowercase() in AUTO_START_OEMS -> AutoStartStatus.UNKNOWN
-    else -> AutoStartStatus.NOT_APPLICABLE
+): AutoStartStatus {
+    val normalized = manufacturer.trim().lowercase()
+    return when {
+        hasAutoStartSetting && isAutoStartConfirmed -> AutoStartStatus.MANUALLY_CONFIRMED
+        hasAutoStartSetting -> AutoStartStatus.AVAILABLE_UNVERIFIABLE
+        normalized in STANDARD_ANDROID_OEMS -> AutoStartStatus.NOT_APPLICABLE
+        else -> AutoStartStatus.UNKNOWN
+    }
 }
 
 internal fun buildPermissionAuditResult(

@@ -1,5 +1,9 @@
 # Development History
 
+## 2026-12-07 — OEM Auto-Start Compatibility, Unknown-Manufacturer Handling & Home Feedback (PR #12)
+
+- **OEM Status & Navigation (`PermissionManager.kt`, `ChildHomeScreen.kt`, `PermissionSyncAndAutoStartTest.kt`)**: Added `STANDARD_ANDROID_OEMS` (`google`, `samsung`, `motorola`, `nothing`) and `tecno`/`infinix` to `AUTO_START_OEMS`, fixed `resolveAutoStartStatus()` so unknown manufacturers and unresolved settings destinations return `AutoStartStatus.UNKNOWN` without inheriting stale `MANUALLY_CONFIRMED`, wired `openOemAutoStartSettingsResult()` & `safeLaunchSettingsIntentResult()` feedback dialogs + consistent `basicAudit.autoStartStatus` badges in `ChildHomeScreen` (`Allow auto-start` and `KeepaliveGuideScreen`), and verified `81/81` `Child_app` unit tests + `0`-error `:app:lintDebug`.
+
 ## 2026-12-06 — Own-Notification Separation & Usage Access Aggregate Screen-Time Lifecycle (PR #12)
 
 - **Own-Notification Management (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Separated `POST_NOTIFICATIONS` out of Basic Permissions `PERMISSION_GROUPS` and added an independent `"App notifications"` row on `ChildHomeScreen` opening `ACTION_APP_NOTIFICATION_SETTINGS`.

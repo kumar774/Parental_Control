@@ -69,6 +69,7 @@ fun ChildHomeScreen(
     var moreDialogType by remember { mutableStateOf<String?>(null) }
     var showKeepaliveGuide by remember { mutableStateOf(false) }
     var showLivePainting by remember { mutableStateOf(false) }
+    var autoStartNavNotice by remember { mutableStateOf<String?>(null) }
 
     var hasViewedKeepRunning by remember { mutableStateOf(storage.hasViewedKeepRunningGuide) }
     var isIconHidden by remember { mutableStateOf(storage.isAppIconHidden) }
@@ -112,6 +113,19 @@ fun ChildHomeScreen(
     if (showKeepaliveGuide) {
         KeepaliveGuideScreen(onBack = { showKeepaliveGuide = false })
         return
+    }
+
+    if (autoStartNavNotice != null) {
+        AlertDialog(
+            onDismissRequest = { autoStartNavNotice = null },
+            title = { Text("Auto-Start Settings", fontWeight = FontWeight.Bold) },
+            text = { Text(autoStartNavNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { autoStartNavNotice = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
     }
 
     if (moreDialogType != null) {
@@ -277,12 +291,38 @@ fun ChildHomeScreen(
                     }
                 )
                 HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                val (autoStartSubtitle, autoStartBadge) = when (basicAudit.autoStartStatus) {
+                    AutoStartStatus.MANUALLY_CONFIRMED ->
+                        "Background startup manually confirmed" to Triple("Confirmed", Color(0xFFD1FAE5), Color(0xFF047857))
+                    AutoStartStatus.VERIFIED_ENABLED ->
+                        "Auto-start verified enabled" to Triple("Enabled", Color(0xFFD1FAE5), Color(0xFF047857))
+                    AutoStartStatus.AVAILABLE_UNVERIFIABLE ->
+                        "Make sure the child app runs smoothly" to Triple("Check settings", Color(0xFFFEF3C7), Color(0xFFB45309))
+                    AutoStartStatus.NOT_APPLICABLE ->
+                        "Managed via standard Android battery settings" to Triple("Standard", Color(0xFFF1F5F9), Color(0xFF64748B))
+                    AutoStartStatus.UNKNOWN,
+                    AutoStartStatus.VERIFIED_DISABLED ->
+                        "Check Battery / Background usage if your device provides it" to Triple("Unknown", Color(0xFFF1F5F9), Color(0xFF64748B))
+                }
                 DashboardRowItem(
                     icon = Icons.Default.RocketLaunch,
                     iconBg = Color(0xFF10B981),
                     title = "Allow auto-start",
-                    subtitle = "Make sure the child app runs smoothly",
-                    onClick = { openOemAutoStartSettings(context) }
+                    subtitle = autoStartSubtitle,
+                    badgeText = autoStartBadge.first,
+                    badgeBg = autoStartBadge.second,
+                    badgeFg = autoStartBadge.third,
+                    onClick = {
+                        autoStartNavNotice = when (openOemAutoStartSettingsResult(context)) {
+                            SettingsLaunchOutcome.OPENED_REQUESTED -> null
+                            SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS ->
+                                "Direct Auto-Start settings could not be opened. Opened App Info; check Battery -> Background usage if your device provides it."
+                            SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY ->
+                                "Auto-Start settings could not be opened on this device."
+                            SettingsLaunchOutcome.SECURITY_RESTRICTED ->
+                                "Android restricted opening Auto-Start settings on this device."
+                        }
+                    }
                 )
             }
 
@@ -443,6 +483,20 @@ private fun LivePaintingScreen(onBack: () -> Unit) {
     var activeColor by remember { mutableStateOf(BrandPurple) }
     val palette = listOf(BrandPurple, Color(0xFFEF4444), Color(0xFF10B981), Color(0xFF2563EB), Color(0xFFF59E0B))
 
+    var guideNavNotice by remember { mutableStateOf<String?>(null) }
+    if (guideNavNotice != null) {
+        AlertDialog(
+            onDismissRequest = { guideNavNotice = null },
+            title = { Text("Device Settings", fontWeight = FontWeight.Bold) },
+            text = { Text(guideNavNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { guideNavNotice = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -542,6 +596,20 @@ private fun LivePaintingScreen(onBack: () -> Unit) {
 private fun KeepaliveGuideScreen(onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
+    var guideNavNotice by remember { mutableStateOf<String?>(null) }
+    if (guideNavNotice != null) {
+        AlertDialog(
+            onDismissRequest = { guideNavNotice = null },
+            title = { Text("Device Settings", fontWeight = FontWeight.Bold) },
+            text = { Text(guideNavNotice!!) },
+            confirmButton = {
+                TextButton(onClick = { guideNavNotice = null }) {
+                    Text("OK", color = BrandPurple)
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -612,7 +680,15 @@ private fun KeepaliveGuideScreen(onBack: () -> Unit) {
                     } else {
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
                     }
-                    com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult(context, intent)
+                    guideNavNotice = when (safeLaunchSettingsIntentResult(context, intent)) {
+                        SettingsLaunchOutcome.OPENED_REQUESTED -> null
+                        SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS ->
+                            "Direct battery optimization prompt could not be opened. Opened App Info instead."
+                        SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY ->
+                            "Battery settings could not be opened on this device."
+                        SettingsLaunchOutcome.SECURITY_RESTRICTED ->
+                            "Android restricted opening battery settings on this device."
+                    }
                 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(24.dp),
@@ -621,7 +697,17 @@ private fun KeepaliveGuideScreen(onBack: () -> Unit) {
                 Text("Allow Unrestricted Battery", fontWeight = FontWeight.Bold)
             }
             OutlinedButton(
-                onClick = { openOemAutoStartSettings(context) },
+                onClick = {
+                    guideNavNotice = when (openOemAutoStartSettingsResult(context)) {
+                        SettingsLaunchOutcome.OPENED_REQUESTED -> null
+                        SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS ->
+                            "Direct Auto-Start settings could not be opened. Opened App Info; check Battery -> Background usage if your device provides it."
+                        SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY ->
+                            "Auto-Start settings could not be opened on this device."
+                        SettingsLaunchOutcome.SECURITY_RESTRICTED ->
+                            "Android restricted opening Auto-Start settings on this device."
+                    }
+                },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(24.dp),
                 border = BorderStroke(1.dp, BrandPurple)

@@ -522,4 +522,34 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = false))
         assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = true))
     }
+
+    @Test
+    fun unknownManufacturersAndStaleConfirmationsResolveHonestlyWithoutBlockingOnboarding() {
+        // Standard Android OEMs without separate OEM whitelist -> NOT_APPLICABLE
+        for (oem in listOf("Google", "Samsung", "Motorola", "Nothing")) {
+            val status = resolveAutoStartStatus(manufacturer = oem, hasAutoStartSetting = false, isAutoStartConfirmed = false)
+            assertEquals("$oem must be NOT_APPLICABLE", AutoStartStatus.NOT_APPLICABLE, status)
+        }
+
+        // Unknown manufacturer or Tecno/Infinix without resolved intent -> UNKNOWN (never falsely NOT_APPLICABLE)
+        for (oem in listOf("UnknownBrand", "Tecno", "Infinix", "vivo")) {
+            val status = resolveAutoStartStatus(manufacturer = oem, hasAutoStartSetting = false, isAutoStartConfirmed = true)
+            assertEquals("$oem without resolved setting must be UNKNOWN even with stale flag", AutoStartStatus.UNKNOWN, status)
+        }
+
+        // Unknown manufacturer does not trap onboarding
+        val unknownMfgAudit = buildPermissionAuditResult(
+            profile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "UnknownBrand", hasAutoStartSetting = false),
+            grantedItems = setOf(
+                ChildPermissionId.ACCESSIBILITY,
+                ChildPermissionId.OVERLAY,
+                ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.BATTERY_OPTIMIZATION,
+                ChildPermissionId.DEVICE_ADMIN,
+                ChildPermissionId.USAGE_ACCESS
+            )
+        )
+        assertEquals(AutoStartStatus.UNKNOWN, unknownMfgAudit.autoStartStatus)
+        assertTrue(unknownMfgAudit.allRequiredHandled)
+    }
 }

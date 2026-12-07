@@ -1,5 +1,12 @@
 # Current status and verification ledger
 
+## 2026-12-07 — OEM Auto-Start Compatibility, Unknown-Manufacturer Handling & Home Navigation Feedback (`feat/child-onboarding-permissions-dashboard`, PR #12)
+
+- **OEM Auto-Start Status & Consumers (`PermissionManager.kt`, `ChildHomeScreen.kt`)**: Separated `STANDARD_ANDROID_OEMS` (`google`, `samsung`, `motorola`, `nothing`) from `AUTO_START_OEMS` (including `tecno`, `infinix`), fixed `resolveAutoStartStatus()` so unknown manufacturers and unresolved settings destinations resolve `AutoStartStatus.UNKNOWN` (preventing false `NOT_APPLICABLE` or stale `MANUALLY_CONFIRMED` when `hasAutoStartSetting == false`), and wired `openOemAutoStartSettingsResult` / `safeLaunchSettingsIntentResult` with user-facing `AlertDialog` notices and `basicAudit.autoStartStatus` badges across `ChildHomeScreen` (`Important to-dos` -> `Allow auto-start` and `KeepaliveGuideScreen`).
+- **Verification**:
+  - `Child_app`: `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` passed (`BUILD SUCCESSFUL`, exit `0`; **`81/81`** unit tests passed across 5 suites including `unknownManufacturersAndStaleConfirmationsResolveHonestlyWithoutBlockingOnboarding`; `lint-results-debug.txt`: **`0 errors, 104 warnings`**; APK SHA-256: `927586A11ECC9FB0E8061C393C7656A265BE0C17B5ADD37FACF64896C165A65B`).
+  - Physical `vivo I2220` (`OriginOS 7`, API `37`): `adb install -r` executed; live interactive walkthrough deferred while `ai.antigem` is active in the foreground.
+
 ## 2026-12-06 — Usage Access Lifecycle, Aggregate Screen-Time State & Own-Notification Separation (`feat/child-onboarding-permissions-dashboard`, PR #12)
 
 - **Own-Notification Classification (`PermissionModels.kt`, `PermissionManager.kt`, `ChildHomeScreen.kt`)**: Removed `POST_NOTIFICATIONS` from Basic Permissions `PERMISSION_GROUPS`, added `isOwnNotificationsEnabled()` and `openAppNotificationSettingsResult()` (`ACTION_APP_NOTIFICATION_SETTINGS`) with a dedicated `"App notifications"` row on `ChildHomeScreen`, and kept `NOTIFICATIONS_ACCESS` and `POST_NOTIFICATIONS` independent across audit, readiness, and backend sync.
