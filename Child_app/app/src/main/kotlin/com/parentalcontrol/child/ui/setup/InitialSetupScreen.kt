@@ -54,9 +54,9 @@ fun InitialSetupScreen(
         runCatching { syncPermissionsWithBackend(context, storage) }
         val effectiveStage = storage.setupStage
         val nextStage = when {
-            !audit.allRequiredHandled -> SetupStage.PERMISSIONS_PENDING
             effectiveStage == SetupStage.COMPLETED || initialStage == SetupStage.COMPLETED || storage.hasCompletedBasicSetup ->
                 SetupStage.COMPLETED
+            !audit.allRequiredHandled -> SetupStage.PERMISSIONS_PENDING
             effectiveStage in setOf(
                 SetupStage.USAGE_SAFETY_PENDING,
                 SetupStage.HIDE_ICON_PENDING,

@@ -493,6 +493,7 @@ fun PermissionChecklistScreen(
 
     LaunchedEffect(Unit) {
         if (!isFromDashboard && !storage.hasRunAutoPrompts) {
+            storage.hasRunAutoPrompts = true
             // Fresh install / clear-data onboarding must audit actual OS grants rather than hiding
             // permissions from a stale server skip history, and must not skip post-checklist setup.
             if (!storage.hasOpenedUsageSafety) {
@@ -507,7 +508,6 @@ fun PermissionChecklistScreen(
             }
             val queue = buildAutoPromptQueue(audit)
             if (queue.isNotEmpty()) {
-                storage.hasRunAutoPrompts = true
                 delay(300L)
                 autoQueue = queue
                 autoIndex = 0
