@@ -494,7 +494,10 @@ fun PermissionChecklistScreen(
     LaunchedEffect(Unit) {
         if (!isFromDashboard && !storage.hasRunAutoPrompts) {
             // Fresh install / clear-data onboarding must audit actual OS grants rather than hiding
-            // permissions from a stale server skip history.
+            // permissions from a stale server skip history, and must not skip post-checklist setup.
+            if (!storage.hasOpenedUsageSafety) {
+                storage.hasCompletedBasicSetup = false
+            }
             if (storage.skippedPermissions.isNotEmpty() || !storage.skipHistoryInitialized) {
                 storage.skippedPermissions = emptySet()
                 storage.skipHistoryInitialized = true
