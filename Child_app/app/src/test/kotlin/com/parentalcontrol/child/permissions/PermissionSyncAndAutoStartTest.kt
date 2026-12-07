@@ -273,11 +273,10 @@ class PermissionSyncAndAutoStartTest {
             val audit = buildPermissionAuditResult(profile = profile, grantedItems = emptySet())
             assertEquals(api >= 29, ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
             assertEquals(api >= 33, ChildPermissionId.POST_NOTIFICATIONS in audit.visibleItems)
-            // Default unimplemented features remain excluded
-            // Default unimplemented features (including Camera since Child displays QR without scanning) remain excluded
-            assertFalse(ChildPermissionId.CAMERA in audit.visibleItems)
-            assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
-            assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
+            // Default features with hardware present are included by default
+            assertTrue(ChildPermissionId.CAMERA in audit.visibleItems)
+            assertTrue(ChildPermissionId.MICROPHONE in audit.visibleItems)
+            assertTrue(ChildPermissionId.LOCATION in audit.visibleItems)
             // Usage Access is active in Usage Limits (with PACKAGE_USAGE_STATS declared in manifest)
             assertTrue(ChildPermissionId.USAGE_ACCESS in audit.visibleItems)
             assertFalse(ChildPermissionId.AUTO_START in audit.visibleItems)
@@ -376,7 +375,10 @@ class PermissionSyncAndAutoStartTest {
             ChildPermissionId.ACCESSIBILITY,
             ChildPermissionId.OVERLAY,
             ChildPermissionId.CAMERA,
+            ChildPermissionId.MICROPHONE,
             ChildPermissionId.NOTIFICATIONS_ACCESS,
+            ChildPermissionId.LOCATION,
+            ChildPermissionId.ACTIVITY_RECOGNITION,
             ChildPermissionId.BATTERY_OPTIMIZATION,
             ChildPermissionId.DEVICE_ADMIN,
             ChildPermissionId.USAGE_ACCESS
@@ -397,12 +399,18 @@ class PermissionSyncAndAutoStartTest {
         assertTrue(filterChecklistGroupItems(bgGroup, audit, isFromDashboard = false).isEmpty())
         assertTrue(filterChecklistGroupItems(bgGroup, audit, isFromDashboard = true).isEmpty())
 
-        // Unimplemented hardware features stay excluded even when hardware exists
-        // Unimplemented hardware features (including Camera when Remote Camera is not implemented) stay excluded even when hardware exists
-        assertFalse(ChildPermissionId.CAMERA in audit.visibleItems)
-        assertFalse(ChildPermissionId.MICROPHONE in audit.visibleItems)
-        assertFalse(ChildPermissionId.LOCATION in audit.visibleItems)
-        assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in audit.visibleItems)
+        // Explicitly disabled features stay excluded even when hardware exists
+        val inactiveProfile = profile.copy(
+            isCameraFeatureEnabled = false,
+            isMicrophoneFeatureEnabled = false,
+            isLocationFeatureEnabled = false,
+            isActivityRecognitionFeatureEnabled = false
+        )
+        val inactiveAudit = buildPermissionAuditResult(profile = inactiveProfile, grantedItems = emptySet())
+        assertFalse(ChildPermissionId.CAMERA in inactiveAudit.visibleItems)
+        assertFalse(ChildPermissionId.MICROPHONE in inactiveAudit.visibleItems)
+        assertFalse(ChildPermissionId.LOCATION in inactiveAudit.visibleItems)
+        assertFalse(ChildPermissionId.ACTIVITY_RECOGNITION in inactiveAudit.visibleItems)
     }
 
     @Test
@@ -414,6 +422,10 @@ class PermissionSyncAndAutoStartTest {
         val otherRequired = setOf(
             ChildPermissionId.ACCESSIBILITY,
             ChildPermissionId.OVERLAY,
+            ChildPermissionId.CAMERA,
+            ChildPermissionId.MICROPHONE,
+            ChildPermissionId.LOCATION,
+            ChildPermissionId.ACTIVITY_RECOGNITION,
             ChildPermissionId.BATTERY_OPTIMIZATION,
             ChildPermissionId.DEVICE_ADMIN,
             ChildPermissionId.USAGE_ACCESS
@@ -462,7 +474,11 @@ class PermissionSyncAndAutoStartTest {
             grantedItems = setOf(
                 ChildPermissionId.ACCESSIBILITY,
                 ChildPermissionId.OVERLAY,
+                ChildPermissionId.CAMERA,
+                ChildPermissionId.MICROPHONE,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.LOCATION,
+                ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
                 ChildPermissionId.DEVICE_ADMIN,
                 ChildPermissionId.USAGE_ACCESS
@@ -543,7 +559,11 @@ class PermissionSyncAndAutoStartTest {
             grantedItems = setOf(
                 ChildPermissionId.ACCESSIBILITY,
                 ChildPermissionId.OVERLAY,
+                ChildPermissionId.CAMERA,
+                ChildPermissionId.MICROPHONE,
                 ChildPermissionId.NOTIFICATIONS_ACCESS,
+                ChildPermissionId.LOCATION,
+                ChildPermissionId.ACTIVITY_RECOGNITION,
                 ChildPermissionId.BATTERY_OPTIMIZATION,
                 ChildPermissionId.DEVICE_ADMIN,
                 ChildPermissionId.USAGE_ACCESS

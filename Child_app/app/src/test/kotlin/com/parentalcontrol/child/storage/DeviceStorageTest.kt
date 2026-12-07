@@ -488,7 +488,11 @@ class DeviceStorageTest {
         val requiredSet = setOf(
             com.parentalcontrol.child.permissions.ChildPermissionId.ACCESSIBILITY,
             com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
+            com.parentalcontrol.child.permissions.ChildPermissionId.CAMERA,
+            com.parentalcontrol.child.permissions.ChildPermissionId.MICROPHONE,
             com.parentalcontrol.child.permissions.ChildPermissionId.NOTIFICATIONS_ACCESS,
+            com.parentalcontrol.child.permissions.ChildPermissionId.LOCATION,
+            com.parentalcontrol.child.permissions.ChildPermissionId.ACTIVITY_RECOGNITION,
             com.parentalcontrol.child.permissions.ChildPermissionId.BATTERY_OPTIMIZATION,
             com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN,
             com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS
@@ -532,7 +536,11 @@ class DeviceStorageTest {
             grantedItems = setOf(
                 com.parentalcontrol.child.permissions.ChildPermissionId.ACCESSIBILITY,
                 com.parentalcontrol.child.permissions.ChildPermissionId.OVERLAY,
+                com.parentalcontrol.child.permissions.ChildPermissionId.CAMERA,
+                com.parentalcontrol.child.permissions.ChildPermissionId.MICROPHONE,
                 com.parentalcontrol.child.permissions.ChildPermissionId.NOTIFICATIONS_ACCESS,
+                com.parentalcontrol.child.permissions.ChildPermissionId.LOCATION,
+                com.parentalcontrol.child.permissions.ChildPermissionId.ACTIVITY_RECOGNITION,
                 com.parentalcontrol.child.permissions.ChildPermissionId.BATTERY_OPTIMIZATION,
                 com.parentalcontrol.child.permissions.ChildPermissionId.DEVICE_ADMIN
             )
