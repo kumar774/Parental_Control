@@ -242,6 +242,12 @@ class ChildMonitoringService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        Log.i(TAG, "Task removed from recents; ensuring background monitoring remains scheduled.")
+        startSafely(applicationContext)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         networkCallback?.let { cb ->
