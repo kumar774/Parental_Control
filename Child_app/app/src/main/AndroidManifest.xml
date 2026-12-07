@@ -35,6 +35,7 @@
         <package android:name="com.iqoo.secure" />
         <package android:name="com.vivo.permissionmanager" />
         <package android:name="com.miui.securitycenter" />
+        <package android:name="com.miui.powerkeeper" />
         <package android:name="com.coloros.safecenter" />
         <package android:name="com.oplus.safecenter" />
         <package android:name="com.huawei.systemmanager" />

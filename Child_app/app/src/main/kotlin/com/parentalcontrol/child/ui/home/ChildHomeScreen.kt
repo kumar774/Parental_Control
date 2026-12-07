@@ -347,17 +347,6 @@ fun ChildHomeScreen(
                     badgeFg = usageSafetyBadgeFg,
                     onClick = onNavigateToUsageSafety
                 )
-                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
-                DashboardRowItem(
-                    icon = Icons.Default.Notifications,
-                    iconBg = Color(0xFF8B5CF6),
-                    title = "App notifications",
-                    subtitle = "Supervision status and setup alerts",
-                    badgeText = if (ownNotificationsEnabled) "Enabled" else "Disabled",
-                    badgeBg = if (ownNotificationsEnabled) Color(0xFFD1FAE5) else Color(0xFFF1F5F9),
-                    badgeFg = if (ownNotificationsEnabled) Color(0xFF047857) else Color(0xFF64748B),
-                    onClick = { openAppNotificationSettingsResult(context) }
-                )
             }
 
             Spacer(Modifier.height(14.dp))
@@ -372,6 +361,16 @@ fun ChildHomeScreen(
                     badgeBg = if (isIconHidden) Color(0xFFD1FAE5) else Color(0xFFFEF3C7),
                     badgeFg = if (isIconHidden) Color(0xFF047857) else Color(0xFFB45309),
                     onClick = onNavigateToHideIcon
+                )
+                HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
+                DashboardRowItem(
+                    icon = Icons.Default.Notifications,
+                    iconBg = Color(0xFF3B82F6),
+                    title = "System Notifications",
+                    badgeText = if (!ownNotificationsEnabled) "Hidden" else "Unhidden",
+                    badgeBg = if (!ownNotificationsEnabled) Color(0xFFD1FAE5) else Color(0xFFFEF3C7),
+                    badgeFg = if (!ownNotificationsEnabled) Color(0xFF047857) else Color(0xFFB45309),
+                    onClick = { openAppNotificationSettingsResult(context) }
                 )
             }
 
