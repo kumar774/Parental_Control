@@ -536,8 +536,9 @@ class ChildRestClient(
                         if (serverCompleted) {
                             storage.basicSetupCompletedServerConfirmed = true
                             storage.pendingSetupCompleteSync = false
-                            storage.hasCompletedBasicSetup = true
-                            if (storage.setupStage != SetupStage.COMPLETED) {
+                            // Never skip local onboarding on a fresh install / clear data when the user
+                            // has not completed setup on this install yet.
+                            if (storage.hasCompletedBasicSetup && storage.setupStage != SetupStage.COMPLETED) {
                                 storage.setupStage = SetupStage.COMPLETED
                             }
                         } else if (storage.hasCompletedBasicSetup) {
