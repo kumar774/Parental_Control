@@ -496,6 +496,15 @@ fun PermissionChecklistScreen(
 
     LaunchedEffect(Unit) {
         if (!isFromDashboard && !storage.hasRunAutoPrompts) {
+            // Fresh install / clear-data onboarding must audit actual OS grants rather than hiding
+            // permissions from a stale server skip history.
+            if (storage.skippedPermissions.isNotEmpty() || !storage.skipHistoryInitialized) {
+                storage.skippedPermissions = emptySet()
+                storage.skipHistoryInitialized = true
+                storage.pendingPermissionSync = true
+                audit = auditChildPermissions(context, storage)
+                coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
+            }
             val queue = buildAutoPromptQueue(audit)
             if (queue.isNotEmpty()) {
                 storage.hasRunAutoPrompts = true
