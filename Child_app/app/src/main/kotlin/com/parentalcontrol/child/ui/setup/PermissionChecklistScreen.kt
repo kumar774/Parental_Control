@@ -438,12 +438,9 @@ fun PermissionChecklistScreen(
             }
             ChildPermissionId.AUTO_START -> {
                 when (openOemAutoStartSettingsResult(context)) {
-                    SettingsLaunchOutcome.OPENED_REQUESTED -> {
-                        awaitingAutoStartConfirmation = true
-                    }
+                    SettingsLaunchOutcome.OPENED_REQUESTED,
                     SettingsLaunchOutcome.OPENED_FALLBACK_APP_DETAILS -> {
-                        awaitingAutoStartConfirmation = false
-                        settingsFallbackNotice = "Direct Auto-Start settings could not be opened. Opened App Info; check Battery -> Background usage if your device provides it."
+                        awaitingAutoStartConfirmation = true
                     }
                     SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY,
                     SettingsLaunchOutcome.SECURITY_RESTRICTED -> {
