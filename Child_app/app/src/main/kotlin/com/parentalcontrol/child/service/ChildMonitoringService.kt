@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.network.HeartbeatOutcome
 import com.parentalcontrol.child.storage.DeviceStorage
@@ -21,24 +22,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Android 14+ compliant foreground service for Child Companion App.
+ * Persistent foreground monitoring service for Child Guard across Android 8 (API 26) to Android 17 (API 37).
  *
- * In compliance with API 34+ execution limits for FOREGROUND_SERVICE_TYPE_DATA_SYNC:
- * 1. Does NOT run an endless while(isActive) loop.
- * 2. Offloads persistent periodic sync to WorkManager (HeartbeatWorker).
- * 3. Uses START_NOT_STICKY rather than pure START_STICKY to avoid infinite watchdog timeout restarts.
- * 4. Manages ongoing foreground notification and performs bounded initial telemetry sync.
- * 5. Reactively updates MonitoringStateManager and tears down cleanly upon credential revocation.
+ * Uses `specialUse` foreground service type on API 34+ (avoiding the 6-hour `dataSync` timeout on
+ * Android 15+), returns `START_STICKY`, maintains a cancellable periodic heartbeat loop, and pairs
+ * with WorkManager (`HeartbeatWorker`) + system-bound services for 24x7 self-healing.
  */
 class ChildMonitoringService : Service() {
 
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
-    @Volatile
-    private var activeStartId: Int = -1
     private var activeSyncJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -49,7 +47,6 @@ class ChildMonitoringService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        activeStartId = startId
         val storage = DeviceStorage.getInstance(applicationContext)
         if (!storage.isPairingFinalized()) {
             Log.w(TAG, "ChildMonitoringService started while device pairing is not finalized. Stopping service immediately.")
@@ -61,18 +58,19 @@ class ChildMonitoringService : Service() {
         MonitoringStateManager.updateState(MonitoringState.Paired)
         startForegroundNotification()
 
-        // Ensure WorkManager periodic sync is enqueued for persistent background telemetry
+        // Ensure WorkManager periodic sync is always enqueued as a background safety net
         HeartbeatWorker.schedulePeriodic(applicationContext)
 
-        // Perform bounded single initial sync on service start
-        activeSyncJob?.cancel()
-        activeSyncJob = performInitialSync(storage, startId)
+        // Keep one persistent monitoring loop alive rather than restarting on every startId
+        if (activeSyncJob?.isActive != true) {
+            activeSyncJob = runMonitoringLoop(storage)
+        }
 
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "Foreground service timeout reached for startId=$startId fgsType=$fgsType; stopping bounded dataSync service.")
+        Log.w(TAG, "Foreground service timeout reached for startId=$startId fgsType=$fgsType; stopping service cleanly.")
         activeSyncJob?.cancel()
         stopSelf(startId)
     }
@@ -88,7 +86,7 @@ class ChildMonitoringService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Child Guard")
-            .setContentText("Syncing device protection status with your guardian")
+            .setContentText("Device protection is active")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -96,89 +94,97 @@ class ChildMonitoringService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun performInitialSync(storage: DeviceStorage, startId: Int): Job = serviceScope.launch {
-        try {
+    private fun runMonitoringLoop(storage: DeviceStorage): Job = serviceScope.launch {
+        while (isActive) {
             if (!storage.isPairingFinalized()) {
+                MonitoringStateManager.updateState(MonitoringState.Offline("Device pairing not finalized"))
+                stopSelf()
                 return@launch
             }
-
-            val session = storage.getSession()
-            val token = session.deviceToken
-            if (token.isNullOrBlank()) {
-                Log.w(TAG, "Missing device token in session. Marking repair and stopping service.")
-                storage.markPairingRequiresRepair()
-                MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked("Missing device token"))
+            val keepRunning = performHeartbeatOnce(storage)
+            if (!keepRunning) {
+                stopSelf()
                 return@launch
             }
+            delay(HEARTBEAT_INTERVAL_MS)
+        }
+    }
 
-            MonitoringStateManager.updateState(MonitoringState.Reconnecting)
-            val (batteryPct, isCharging) = HeartbeatWorker.getBatteryStatus(applicationContext)
-            val isAdminActive = HeartbeatWorker.isDeviceAdminActive(applicationContext)
+    private suspend fun performHeartbeatOnce(storage: DeviceStorage): Boolean {
+        val session = storage.getSession()
+        val token = session.deviceToken
+        if (token.isNullOrBlank()) {
+            Log.w(TAG, "Missing device token in session. Marking repair and stopping service.")
+            storage.markPairingRequiresRepair()
+            MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked("Missing device token"))
+            return false
+        }
 
-            when (val outcome = ChildRestClient.instance.sendHeartbeat(
-                deviceToken = token,
-                batteryPct = batteryPct,
-                isCharging = isCharging,
-                deviceAdminActive = isAdminActive
-            )) {
-                is HeartbeatOutcome.Success -> {
-                    Log.d(TAG, "Initial heartbeat sync acknowledged by server successfully")
-                    val now = System.currentTimeMillis()
-                    storage.saveLastSeen(now)
-                    MonitoringStateManager.updateState(MonitoringState.Online)
-                    MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
-                    if (storage.pendingSetupCompleteSync) {
-                        ChildRestClient.instance.completeBasicSetup(storage)
-                    }
-                    runCatching {
-                        com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
-                    }
+        MonitoringStateManager.updateState(MonitoringState.Reconnecting)
+        val (batteryPct, isCharging) = HeartbeatWorker.getBatteryStatus(applicationContext)
+        val isAdminActive = HeartbeatWorker.isDeviceAdminActive(applicationContext)
+
+        return when (val outcome = ChildRestClient.instance.sendHeartbeat(
+            deviceToken = token,
+            batteryPct = batteryPct,
+            isCharging = isCharging,
+            deviceAdminActive = isAdminActive
+        )) {
+            is HeartbeatOutcome.Success -> {
+                val now = System.currentTimeMillis()
+                storage.saveLastSeen(now)
+                MonitoringStateManager.updateState(MonitoringState.Online)
+                MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
+                if (storage.pendingSetupCompleteSync) {
+                    ChildRestClient.instance.completeBasicSetup(storage)
                 }
-                is HeartbeatOutcome.TokenExpiredOrRevoked -> {
-                    Log.w(TAG, "Initial heartbeat rejected with ${outcome.statusCode}. Attempting token refresh...")
-                    val refreshToken = session.refreshToken
-                    if (!refreshToken.isNullOrBlank()) {
-                        val refreshResult = ChildRestClient.instance.refreshDeviceToken(refreshToken, session.deviceId)
-                        if (refreshResult.success && !refreshResult.deviceToken.isNullOrBlank()) {
-                            Log.i(TAG, "Token successfully refreshed during initial sync.")
-                            storage.updateTokens(refreshResult.deviceToken, refreshResult.refreshToken)
-                            val now = System.currentTimeMillis()
-                            storage.saveLastSeen(now)
-                            MonitoringStateManager.updateState(MonitoringState.Online)
-                            MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
-                            if (storage.pendingSetupCompleteSync) {
-                                ChildRestClient.instance.completeBasicSetup(storage)
-                            }
-                            runCatching {
-                                com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
-                            }
-                            return@launch
+                runCatching {
+                    com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
+                }
+                true
+            }
+            is HeartbeatOutcome.TokenExpiredOrRevoked -> {
+                Log.w(TAG, "Heartbeat rejected with ${outcome.statusCode}. Attempting token refresh...")
+                val refreshToken = session.refreshToken
+                if (!refreshToken.isNullOrBlank()) {
+                    val refreshResult = ChildRestClient.instance.refreshDeviceToken(refreshToken, session.deviceId)
+                    if (refreshResult.success && !refreshResult.deviceToken.isNullOrBlank()) {
+                        Log.i(TAG, "Token successfully refreshed during background sync.")
+                        storage.updateTokens(refreshResult.deviceToken, refreshResult.refreshToken)
+                        val now = System.currentTimeMillis()
+                        storage.saveLastSeen(now)
+                        MonitoringStateManager.updateState(MonitoringState.Online)
+                        MonitoringStateManager.updateState(MonitoringState.LastSeen(now))
+                        if (storage.pendingSetupCompleteSync) {
+                            ChildRestClient.instance.completeBasicSetup(storage)
                         }
+                        runCatching {
+                            com.parentalcontrol.child.permissions.syncPermissionsWithBackend(applicationContext, storage)
+                        }
+                        return true
                     }
-                    Log.e(TAG, "Device credentials permanently revoked on server. Resetting to PAIRING_REQUIRES_REPAIR.")
-                    storage.markPairingRequiresRepair()
-                    MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked(outcome.message))
-                    HeartbeatWorker.cancelPeriodic(applicationContext)
                 }
-                is HeartbeatOutcome.TransientError -> {
-                    Log.w(TAG, "Transient error during initial sync: ${outcome.message}")
-                    MonitoringStateManager.updateState(MonitoringState.Offline(outcome.message))
-                }
+                Log.e(TAG, "Device credentials permanently revoked on server. Resetting to PAIRING_REQUIRES_REPAIR.")
+                storage.markPairingRequiresRepair()
+                MonitoringStateManager.updateState(MonitoringState.CredentialsRevoked(outcome.message))
+                HeartbeatWorker.cancelPeriodic(applicationContext)
+                false
             }
-        } finally {
-            if (activeStartId == startId) {
-                stopSelf(startId)
+            is HeartbeatOutcome.TransientError -> {
+                Log.w(TAG, "Transient error during background heartbeat: ${outcome.message}")
+                MonitoringStateManager.updateState(MonitoringState.Offline(outcome.message))
+                true
             }
         }
     }
@@ -208,14 +214,46 @@ class ChildMonitoringService : Service() {
         private const val TAG = "ChildMonitoringService"
         private const val CHANNEL_ID = "guardian_kids_monitoring_channel"
         private const val NOTIFICATION_ID = 4001
+        private const val HEARTBEAT_INTERVAL_MS = 60_000L
+
+        /**
+         * Safely starts [ChildMonitoringService] when pairing is finalized and schedules
+         * [HeartbeatWorker] as a background fallback. Never throws on Android 12+ background FGS limits.
+         */
+        fun startSafely(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            val storage = DeviceStorage.getInstance(appCtx)
+            if (!storage.isPairingFinalized()) return false
+            HeartbeatWorker.schedulePeriodic(appCtx)
+            return try {
+                ContextCompat.startForegroundService(appCtx, Intent(appCtx, ChildMonitoringService::class.java))
+                true
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Foreground service start deferred to WorkManager: ${e.message}")
+                false
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Foreground service start blocked by security policy: ${e.message}")
+                false
+            }
+        }
     }
 }
 
-/** Passive accessibility service binding so Android Settings lists Child Guard for Usage Limits. */
+/** Accessibility service binding that keeps Child Guard system-bound and revives monitoring. */
 class ChildAccessibilityService : android.accessibilityservice.AccessibilityService() {
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        ChildMonitoringService.startSafely(applicationContext)
+    }
+
     override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit
 }
 
-/** Passive notification listener binding so Android Settings lists Child Guard for Sync Notifications. */
-class ChildNotificationListenerService : android.service.notification.NotificationListenerService()
+/** Notification listener binding that keeps Child Guard system-bound and revives monitoring. */
+class ChildNotificationListenerService : android.service.notification.NotificationListenerService() {
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        ChildMonitoringService.startSafely(applicationContext)
+    }
+}

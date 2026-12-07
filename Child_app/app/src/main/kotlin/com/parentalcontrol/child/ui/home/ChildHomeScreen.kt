@@ -81,10 +81,7 @@ fun ChildHomeScreen(
     val coroutineScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         if (storage.isPairingFinalized()) {
-            runCatching {
-                ContextCompat.startForegroundService(context, Intent(context, ChildMonitoringService::class.java))
-                HeartbeatWorker.schedulePeriodic(context)
-            }
+            ChildMonitoringService.startSafely(context)
             syncPermissionsWithBackend(context, storage)
         }
     }

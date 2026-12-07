@@ -3,16 +3,13 @@ package com.parentalcontrol.child.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.parentalcontrol.child.service.ChildMonitoringService
 import com.parentalcontrol.child.storage.DeviceStorage
-import com.parentalcontrol.child.worker.HeartbeatWorker
 
 /**
  * BroadcastReceiver triggered on system boot or package replacement to restore ongoing
- * child monitoring service and enqueue deferrable periodic sync.
+ * child monitoring service and enqueue periodic background sync.
  */
 class BootCompletedReceiver : BroadcastReceiver() {
 
@@ -20,13 +17,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
         val action = intent?.action
         Log.i(TAG, "BootCompletedReceiver triggered with action: $action")
 
-        if (action == Intent.ACTION_BOOT_COMPLETED ||
-            action == Intent.ACTION_MY_PACKAGE_REPLACED ||
-            action == "android.intent.action.QUICKBOOT_POWERON"
-        ) {
+        if (action in SUPPORTED_BOOT_ACTIONS) {
             val storage = DeviceStorage.getInstance(context)
             if (storage.isPairingFinalized()) {
-                Log.i(TAG, "Device pairing is finalized. Milestone scope: post-pairing background monitoring remains inactive.")
+                Log.i(TAG, "Device pairing is finalized; restoring persistent monitoring service.")
+                ChildMonitoringService.startSafely(context)
             } else if (storage.getPendingPairAck() != null) {
                 Log.i(TAG, "Device has pending ACK on boot. Scheduling background ACK retry.")
                 com.parentalcontrol.child.network.PairAckRetryManager.scheduleBackgroundRetry(context)
@@ -38,5 +33,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "BootCompletedReceiver"
+        internal val SUPPORTED_BOOT_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_REBOOT,
+            "android.intent.action.QUICKBOOT_POWERON"
+        )
     }
 }
