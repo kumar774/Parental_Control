@@ -33,7 +33,7 @@ internal val AUTO_START_OEMS = setOf(
     "xiaomi", "redmi", "poco", "oppo", "realme", "oneplus",
     "vivo", "iqoo", "huawei", "honor", "tecno", "infinix"
 )
-internal val STANDARD_ANDROID_OEMS = setOf("google", "samsung", "motorola", "nothing")
+internal val STANDARD_ANDROID_OEMS = setOf("google")
 
 private val OEM_AUTO_START_CANDIDATES = listOf(
     ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
@@ -280,7 +280,13 @@ internal fun buildPermissionAuditResult(
             remove(ChildPermissionId.POST_NOTIFICATIONS)
         }
     }
-    val dashboardPresentable = visible + ChildPermissionId.USAGE_ACCESS
+    val dashboardPresentable = buildSet {
+        addAll(visible)
+        add(ChildPermissionId.USAGE_ACCESS)
+        if (autoStartStatus == AutoStartStatus.UNKNOWN) {
+            add(ChildPermissionId.AUTO_START)
+        }
+    }
     return PermissionAuditResult(
         visibleItems = visible,
         grantedItems = systemGranted,

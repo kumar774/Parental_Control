@@ -1040,8 +1040,10 @@ fun PermissionChecklistScreen(
                             HorizontalDivider(color = Color(0xFFF1F5F9))
 
                             visibleGroupItems.forEach { item ->
-                                val isUnavailable = item !in audit.visibleItems
-                                val isGranted = !isUnavailable && audit.isItemSatisfied(item)
+                                val isUnknownAutoStart = item == ChildPermissionId.AUTO_START &&
+                                    audit.autoStartStatus == AutoStartStatus.UNKNOWN
+                                val isUnavailable = item !in audit.visibleItems && !isUnknownAutoStart
+                                val isGranted = !isUnavailable && !isUnknownAutoStart && audit.isItemSatisfied(item)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1067,6 +1069,12 @@ fun PermissionChecklistScreen(
                                                 text = "Not yet active",
                                                 fontSize = 12.sp,
                                                 color = Color(0xFF94A3B8)
+                                            )
+                                        } else if (isUnknownAutoStart) {
+                                            Text(
+                                                text = "Unknown / Unverified — check device settings",
+                                                fontSize = 12.sp,
+                                                color = Color(0xFF64748B)
                                             )
                                         }
                                     }

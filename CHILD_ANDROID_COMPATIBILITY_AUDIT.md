@@ -5,7 +5,7 @@
 **Branch:** `feat/child-onboarding-permissions-dashboard`  
 **Pull Request:** https://github.com/kumar774/Parental_Control/pull/12  
 **Audited Commit:** `45f08d5e4c37260f8d0690e408a603809467357d`  
-- **Audit Mode:** Strictly read-only inspection & architectural report at `45f08d5`, subsequently implemented through `1bb399d20` and finalized with OEM Auto-Start `STANDARD_ANDROID_OEMS` vs `AUTO_START_OEMS`/unknown-manufacturer separation (`resolveAutoStartStatus`), `ChildHomeScreen` `SettingsLaunchOutcome` feedback & consistent `autoStartStatus` badges, `PACKAGE_USAGE_STATS` in `"Usage Limits"`, `POST_NOTIFICATIONS` separation, and `0`-error / `104`-warning `:app:lintDebug` (`81/81` unit tests).
+- **Audit Mode:** Strictly read-only inspection & architectural report at `45f08d5`, subsequently implemented through `04b43cd8e` and finalized with evidence-based OEM Auto-Start classification (`STANDARD_ANDROID_OEMS = setOf("google")`, `UNKNOWN` informational row in Dashboard `Keep running in the background`, independent 6-state `ChildHomeScreen` badges separating `VERIFIED_DISABLED` from `UNKNOWN`), `PACKAGE_USAGE_STATS` in `"Usage Limits"`, `POST_NOTIFICATIONS` separation, and `0`-error / `104`-warning `:app:lintDebug` (`81/81` unit tests).
 
 ---
 

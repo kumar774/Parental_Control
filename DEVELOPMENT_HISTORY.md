@@ -2,7 +2,7 @@
 
 ## 2026-12-07 — OEM Auto-Start Compatibility, Unknown-Manufacturer Handling & Home Feedback (PR #12)
 
-- **OEM Status & Navigation (`PermissionManager.kt`, `ChildHomeScreen.kt`, `PermissionSyncAndAutoStartTest.kt`)**: Added `STANDARD_ANDROID_OEMS` (`google`, `samsung`, `motorola`, `nothing`) and `tecno`/`infinix` to `AUTO_START_OEMS`, fixed `resolveAutoStartStatus()` so unknown manufacturers and unresolved settings destinations return `AutoStartStatus.UNKNOWN` without inheriting stale `MANUALLY_CONFIRMED`, wired `openOemAutoStartSettingsResult()` & `safeLaunchSettingsIntentResult()` feedback dialogs + consistent `basicAudit.autoStartStatus` badges in `ChildHomeScreen` (`Allow auto-start` and `KeepaliveGuideScreen`), and verified `81/81` `Child_app` unit tests + `0`-error `:app:lintDebug`.
+- **OEM Status & Navigation (`PermissionManager.kt`, `PermissionChecklistScreen.kt`, `ChildHomeScreen.kt`, `PermissionSyncAndAutoStartTest.kt`)**: Narrowed `STANDARD_ANDROID_OEMS` to `setOf("google")`, added `UNKNOWN` Auto-Start informational presentation to `dashboardPresentableItems` and `PermissionChecklistScreen` (`"Unknown / Unverified — check device settings"`) without blocking onboarding, separated `VERIFIED_DISABLED` (`"Disabled"`) from `UNKNOWN` (`"Unknown / Unverified"`) and `"Manually confirmed"` / `"Not applicable"` in `ChildHomeScreen`, and verified `81/81` `Child_app` unit tests + `0`-error `:app:lintDebug`.
 
 ## 2026-12-06 — Own-Notification Separation & Usage Access Aggregate Screen-Time Lifecycle (PR #12)
 

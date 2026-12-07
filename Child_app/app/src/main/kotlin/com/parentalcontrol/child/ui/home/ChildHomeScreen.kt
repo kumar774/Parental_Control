@@ -292,17 +292,18 @@ fun ChildHomeScreen(
                 )
                 HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 8.dp))
                 val (autoStartSubtitle, autoStartBadge) = when (basicAudit.autoStartStatus) {
-                    AutoStartStatus.MANUALLY_CONFIRMED ->
-                        "Background startup manually confirmed" to Triple("Confirmed", Color(0xFFD1FAE5), Color(0xFF047857))
                     AutoStartStatus.VERIFIED_ENABLED ->
                         "Auto-start verified enabled" to Triple("Enabled", Color(0xFFD1FAE5), Color(0xFF047857))
+                    AutoStartStatus.VERIFIED_DISABLED ->
+                        "Auto-start is disabled in system settings" to Triple("Disabled", Color(0xFFFEE2E2), Color(0xFFB91C1C))
+                    AutoStartStatus.MANUALLY_CONFIRMED ->
+                        "Background startup manually confirmed" to Triple("Manually confirmed", Color(0xFFD1FAE5), Color(0xFF047857))
                     AutoStartStatus.AVAILABLE_UNVERIFIABLE ->
                         "Make sure the child app runs smoothly" to Triple("Check settings", Color(0xFFFEF3C7), Color(0xFFB45309))
+                    AutoStartStatus.UNKNOWN ->
+                        "Check Battery / Background usage if your device provides it" to Triple("Unknown / Unverified", Color(0xFFF1F5F9), Color(0xFF64748B))
                     AutoStartStatus.NOT_APPLICABLE ->
-                        "Managed via standard Android battery settings" to Triple("Standard", Color(0xFFF1F5F9), Color(0xFF64748B))
-                    AutoStartStatus.UNKNOWN,
-                    AutoStartStatus.VERIFIED_DISABLED ->
-                        "Check Battery / Background usage if your device provides it" to Triple("Unknown", Color(0xFFF1F5F9), Color(0xFF64748B))
+                        "Separate OEM Auto-start not required on this device" to Triple("Not applicable", Color(0xFFF1F5F9), Color(0xFF64748B))
                 }
                 DashboardRowItem(
                     icon = Icons.Default.RocketLaunch,

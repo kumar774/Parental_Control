@@ -525,19 +525,19 @@ class PermissionSyncAndAutoStartTest {
 
     @Test
     fun unknownManufacturersAndStaleConfirmationsResolveHonestlyWithoutBlockingOnboarding() {
-        // Standard Android OEMs without separate OEM whitelist -> NOT_APPLICABLE
-        for (oem in listOf("Google", "Samsung", "Motorola", "Nothing")) {
-            val status = resolveAutoStartStatus(manufacturer = oem, hasAutoStartSetting = false, isAutoStartConfirmed = false)
-            assertEquals("$oem must be NOT_APPLICABLE", AutoStartStatus.NOT_APPLICABLE, status)
-        }
+        // Only Google Pixel stock AOSP is confirmed NOT_APPLICABLE without OEM auto-start intent
+        assertEquals(
+            AutoStartStatus.NOT_APPLICABLE,
+            resolveAutoStartStatus(manufacturer = "Google", hasAutoStartSetting = false, isAutoStartConfirmed = false)
+        )
 
-        // Unknown manufacturer or Tecno/Infinix without resolved intent -> UNKNOWN (never falsely NOT_APPLICABLE)
-        for (oem in listOf("UnknownBrand", "Tecno", "Infinix", "vivo")) {
+        // Samsung, Motorola, Nothing, UnknownBrand, Tecno, Infinix, and Vivo without resolved setting -> UNKNOWN
+        for (oem in listOf("Samsung", "Motorola", "Nothing", "UnknownBrand", "Tecno", "Infinix", "vivo")) {
             val status = resolveAutoStartStatus(manufacturer = oem, hasAutoStartSetting = false, isAutoStartConfirmed = true)
             assertEquals("$oem without resolved setting must be UNKNOWN even with stale flag", AutoStartStatus.UNKNOWN, status)
         }
 
-        // Unknown manufacturer does not trap onboarding
+        // Unknown manufacturer is presented in Dashboard Keep Running for guidance, but does not trap onboarding
         val unknownMfgAudit = buildPermissionAuditResult(
             profile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "UnknownBrand", hasAutoStartSetting = false),
             grantedItems = setOf(
@@ -551,5 +551,10 @@ class PermissionSyncAndAutoStartTest {
         )
         assertEquals(AutoStartStatus.UNKNOWN, unknownMfgAudit.autoStartStatus)
         assertTrue(unknownMfgAudit.allRequiredHandled)
+        assertFalse(ChildPermissionId.AUTO_START in unknownMfgAudit.requiredItems)
+        assertTrue(ChildPermissionId.AUTO_START in unknownMfgAudit.dashboardPresentableItems)
+        val bgGroup = PERMISSION_GROUPS.first { it.title == "Keep running in the background" }
+        assertTrue(filterChecklistGroupItems(bgGroup, unknownMfgAudit, isFromDashboard = false).isEmpty())
+        assertEquals(listOf(ChildPermissionId.AUTO_START), filterChecklistGroupItems(bgGroup, unknownMfgAudit, isFromDashboard = true))
     }
 }
