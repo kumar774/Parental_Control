@@ -145,11 +145,11 @@ internal fun requestAppUninstall(context: Context) {
     if (dpm?.isAdminActive(admin) == true) {
         runCatching { dpm.removeActiveAdmin(admin) }
     }
-    runCatching {
-        context.stopService(Intent(context, com.parentalcontrol.child.service.ChildMonitoringService::class.java))
+    val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}")).apply {
+        if (context !is android.app.Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
     }
-    val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     if (runCatching { context.startActivity(deleteIntent) }.isFailure) {
         safeLaunchSettingsIntentResult(
             context,
