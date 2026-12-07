@@ -19,7 +19,6 @@
 
     <queries>
         <package android:name="com.parentalcontrol.child" />
-        <package android:name="com.parentalcontrol.child.debug" />
     </queries>
 
     <application

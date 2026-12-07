@@ -47,7 +47,6 @@ android {
         "CHILD_REQUEST_SIGNING_SECRET",
         "\"${childRequestSigningSecret.ifEmpty { "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff" }}\""
       )
-      applicationIdSuffix = ".debug"
       isDebuggable = true
     }
   }
