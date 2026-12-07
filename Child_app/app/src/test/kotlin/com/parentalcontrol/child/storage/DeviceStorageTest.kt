@@ -563,14 +563,14 @@ class DeviceStorageTest {
         assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in activeDenied.visibleItems)
         assertTrue(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in activeDenied.requiredItems)
         assertFalse(activeDenied.isItemSatisfied(com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS))
-        val usageLimits = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "Usage Limits" }
+        val usageReport = com.parentalcontrol.child.permissions.PERMISSION_GROUPS.first { it.title == "Usage Report" }
         assertTrue(
             com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in
-                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, activeDenied, isFromDashboard = false)
+                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageReport, activeDenied, isFromDashboard = false)
         )
         assertTrue(
             com.parentalcontrol.child.permissions.ChildPermissionId.USAGE_ACCESS in
-                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageLimits, activeDenied, isFromDashboard = true)
+                com.parentalcontrol.child.permissions.filterChecklistGroupItems(usageReport, activeDenied, isFromDashboard = true)
         )
 
         deviceStorage.isUsageAccessAuthorized = false

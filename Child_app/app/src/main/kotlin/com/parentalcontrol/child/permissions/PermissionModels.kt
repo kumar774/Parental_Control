@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
@@ -30,7 +31,7 @@ enum class ChildPermissionId(val title: String) {
     BATTERY_OPTIMIZATION("Ignore Battery Optimization"),
     AUTO_START("Allow auto-start"),
     DEVICE_ADMIN("Device Admin Permission"),
-    USAGE_ACCESS("Usage Access Permission")
+    USAGE_ACCESS("User Usage Permission")
 }
 
 enum class UsageSafetyPermissionId(
@@ -198,8 +199,7 @@ internal val PERMISSION_GROUPS = listOf(
         icon = Icons.Default.AccessibilityNew,
         items = listOf(
             ChildPermissionId.ACCESSIBILITY,
-            ChildPermissionId.OVERLAY,
-            ChildPermissionId.USAGE_ACCESS
+            ChildPermissionId.OVERLAY
         )
     ),
     PermissionGroupSpec(
@@ -225,6 +225,12 @@ internal val PERMISSION_GROUPS = listOf(
         description = "View this device's live location and route history, and set geofences.",
         icon = Icons.Default.LocationOn,
         items = listOf(ChildPermissionId.LOCATION, ChildPermissionId.ACTIVITY_RECOGNITION)
+    ),
+    PermissionGroupSpec(
+        title = "Usage Report",
+        description = "View the screen usage time and app usage for this device.",
+        icon = Icons.Default.Assessment,
+        items = listOf(ChildPermissionId.USAGE_ACCESS)
     ),
     PermissionGroupSpec(
         title = "Keep running in the background",

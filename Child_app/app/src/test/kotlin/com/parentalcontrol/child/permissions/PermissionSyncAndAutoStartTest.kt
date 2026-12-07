@@ -359,8 +359,8 @@ class PermissionSyncAndAutoStartTest {
         val usageDeniedAudit = buildPermissionAuditResult(profile = featureAndAuthorized, grantedItems = emptySet())
         assertTrue(ChildPermissionId.USAGE_ACCESS in usageDeniedAudit.visibleItems)
         assertFalse(usageDeniedAudit.isItemSatisfied(ChildPermissionId.USAGE_ACCESS))
-        val usageLimitsGroup = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimitsGroup, usageDeniedAudit, isFromDashboard = false))
+        val usageReportGroup = PERMISSION_GROUPS.first { it.title == "Usage Report" }
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageReportGroup, usageDeniedAudit, isFromDashboard = false))
 
         val usageGrantedAudit = buildPermissionAuditResult(
             profile = featureAndAuthorized,
@@ -503,16 +503,9 @@ class PermissionSyncAndAutoStartTest {
     }
 
     @Test
-    fun usageAccessBelongsToUsageLimitsGroupAndRemainsNonApplicableWhileFeatureInactive() {
-        val usageLimits = PERMISSION_GROUPS.first { it.title == "Usage Limits" }
-        assertEquals(
-            listOf(
-                ChildPermissionId.ACCESSIBILITY,
-                ChildPermissionId.OVERLAY,
-                ChildPermissionId.USAGE_ACCESS
-            ),
-            usageLimits.items
-        )
+    fun usageAccessBelongsToUsageReportGroupAndRemainsNonApplicableWhileFeatureInactive() {
+        val usageReport = PERMISSION_GROUPS.first { it.title == "Usage Report" }
+        assertEquals(listOf(ChildPermissionId.USAGE_ACCESS), usageReport.items)
         assertEquals(1, PERMISSION_GROUPS.count { ChildPermissionId.USAGE_ACCESS in it.items })
 
         val activeProfile = DeviceCompatibilityProfile(sdkInt = 35, manufacturer = "Google", hasAutoStartSetting = false)
@@ -522,8 +515,8 @@ class PermissionSyncAndAutoStartTest {
         assertTrue(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.visibleItems)
         assertTrue(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.requiredItems)
         assertFalse(ChildPermissionId.USAGE_ACCESS in activeDeniedAudit.grantedItems)
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, activeDeniedAudit, isFromDashboard = false))
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, activeDeniedAudit, isFromDashboard = true))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageReport, activeDeniedAudit, isFromDashboard = false))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageReport, activeDeniedAudit, isFromDashboard = true))
 
         // Inactive feature remains excluded from applicability, readiness, onboarding, and grantedItems
         val inactiveProfile = activeProfile.copy(isUsageAccessFeatureEnabled = false, isUsageAccessAuthorized = false)
@@ -535,8 +528,8 @@ class PermissionSyncAndAutoStartTest {
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.requiredItems)
         assertFalse(ChildPermissionId.USAGE_ACCESS in inactiveAudit.grantedItems)
         assertTrue(ChildPermissionId.USAGE_ACCESS in inactiveAudit.dashboardPresentableItems)
-        assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = false))
-        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageLimits, inactiveAudit, isFromDashboard = true))
+        assertFalse(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageReport, inactiveAudit, isFromDashboard = false))
+        assertTrue(ChildPermissionId.USAGE_ACCESS in filterChecklistGroupItems(usageReport, inactiveAudit, isFromDashboard = true))
     }
 
     @Test

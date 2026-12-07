@@ -496,9 +496,9 @@ fun PermissionChecklistScreen(
 
     LaunchedEffect(Unit) {
         if (!isFromDashboard && !storage.hasRunAutoPrompts) {
-            storage.hasRunAutoPrompts = true
             val queue = buildAutoPromptQueue(audit)
             if (queue.isNotEmpty()) {
+                storage.hasRunAutoPrompts = true
                 delay(300L)
                 autoQueue = queue
                 autoIndex = 0
