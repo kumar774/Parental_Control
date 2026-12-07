@@ -208,18 +208,6 @@ fun PermissionChecklistScreen(
     var awaitingAutoStartConfirmation by remember { mutableStateOf(false) }
     var showAutoStartConfirmDialog by remember { mutableStateOf(false) }
     var settingsFallbackNotice by remember { mutableStateOf<String?>(null) }
-    var autoRevokeWhitelisted by remember {
-        mutableStateOf(com.parentalcontrol.child.permissions.isAutoRevokeWhitelisted(context))
-    }
-    val hasOemBgPopup = remember(context) {
-        com.parentalcontrol.child.permissions.findOemBgPopupIntent(context) != null
-    }
-    val hasOemBatterySave = remember(context) {
-        com.parentalcontrol.child.permissions.findOemBatterySaveIntent(context) != null
-    }
-    var oemBgPopupConfirmed by remember { mutableStateOf(false) }
-    var oemBatterySaveConfirmed by remember { mutableStateOf(false) }
-    var pendingOemExtra by remember { mutableStateOf<String?>(null) }
     var autoQueue by remember { mutableStateOf<List<ChildPermissionId>>(emptyList()) }
     var autoIndex by remember { mutableIntStateOf(-1) }
     var awaitingBgLocationInAuto by remember { mutableStateOf(false) }
@@ -258,17 +246,6 @@ fun PermissionChecklistScreen(
 
     fun refreshAuditAndCheckReturn() {
         watchSpecialPermission = null
-        autoRevokeWhitelisted = com.parentalcontrol.child.permissions.isAutoRevokeWhitelisted(context)
-        when (pendingOemExtra) {
-            "bg_popup" -> {
-                oemBgPopupConfirmed = true
-                pendingOemExtra = null
-            }
-            "battery_save" -> {
-                oemBatterySaveConfirmed = true
-                pendingOemExtra = null
-            }
-        }
         val updated = auditChildPermissions(context, storage)
         audit = updated
         coroutineScope.launch { syncPermissionsWithBackend(context, storage) }
@@ -1035,16 +1012,7 @@ fun PermissionChecklistScreen(
             var hasAnyPendingCard = false
             PERMISSION_GROUPS.forEach { group ->
                 val visibleGroupItems = filterChecklistGroupItems(group, audit, isFromDashboard)
-                val showAutoRevokeRow = group.title == "Keep running in the background" &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    !autoRevokeWhitelisted
-                val showOemBgPopupRow = group.title == "Usage Limits" &&
-                    hasOemBgPopup &&
-                    !oemBgPopupConfirmed
-                val showOemBatterySaveRow = group.title == "Keep running in the background" &&
-                    hasOemBatterySave &&
-                    !oemBatterySaveConfirmed
-                if (visibleGroupItems.isNotEmpty() || showAutoRevokeRow || showOemBgPopupRow || showOemBatterySaveRow) {
+                if (visibleGroupItems.isNotEmpty()) {
                     hasAnyPendingCard = true
                     Card(
                         modifier = Modifier
@@ -1133,38 +1101,6 @@ fun PermissionChecklistScreen(
                                         )
                                     )
                                 }
-                            }
-                            if (showOemBgPopupRow) {
-                                ChecklistExtraToggleRow(
-                                    title = "Allow pop-ups in the background",
-                                    onClick = {
-                                        val intent = com.parentalcontrol.child.permissions.findOemBgPopupIntent(context)
-                                        if (intent != null) {
-                                            pendingOemExtra = "bg_popup"
-                                            com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult(context, intent)
-                                        }
-                                    }
-                                )
-                            }
-                            if (showOemBatterySaveRow) {
-                                ChecklistExtraToggleRow(
-                                    title = "Disable power-saving mode",
-                                    onClick = {
-                                        val intent = com.parentalcontrol.child.permissions.findOemBatterySaveIntent(context)
-                                        if (intent != null) {
-                                            pendingOemExtra = "battery_save"
-                                            com.parentalcontrol.child.permissions.safeLaunchSettingsIntentResult(context, intent)
-                                        }
-                                    }
-                                )
-                            }
-                            if (showAutoRevokeRow) {
-                                ChecklistExtraToggleRow(
-                                    title = "Keep Permissions On When in No Use",
-                                    onClick = {
-                                        com.parentalcontrol.child.permissions.openAutoRevokeSettingsResult(context)
-                                    }
-                                )
                             }
                         }
                     }
@@ -1501,35 +1437,5 @@ internal fun PermissionNotEnabledDialog(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ChecklistExtraToggleRow(
-    title: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = title,
-            fontSize = 14.sp,
-            color = Color(0xFF1E293B),
-            modifier = Modifier.weight(1f)
-        )
-        Switch(
-            checked = false,
-            onCheckedChange = { onClick() },
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = BrandPurple
-            )
-        )
     }
 }

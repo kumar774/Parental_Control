@@ -44,17 +44,8 @@ private val OEM_AUTO_START_CANDIDATES = listOf(
     ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")
 )
 
-private val OEM_BG_POPUP_CANDIDATES = listOf(
-    ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
-)
-
-private val OEM_BATTERY_SAVE_CANDIDATES = listOf(
-    ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"),
-    ComponentName("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity")
-)
-
-private fun findOemActivityIntent(context: Context, candidates: List<ComponentName>): Intent? {
-    for (component in candidates) {
+internal fun findOemAutoStartIntent(context: Context): Intent? {
+    for (component in OEM_AUTO_START_CANDIDATES) {
         val intent = Intent().setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (intent.resolveActivity(context.packageManager) != null) {
             return intent
@@ -63,27 +54,7 @@ private fun findOemActivityIntent(context: Context, candidates: List<ComponentNa
     return null
 }
 
-internal fun findOemAutoStartIntent(context: Context): Intent? =
-    findOemActivityIntent(context, OEM_AUTO_START_CANDIDATES)
-
 internal fun hasOemAutoStartSetting(context: Context): Boolean = findOemAutoStartIntent(context) != null
-
-internal fun findOemBgPopupIntent(context: Context): Intent? =
-    findOemActivityIntent(context, OEM_BG_POPUP_CANDIDATES)
-
-internal fun findOemBatterySaveIntent(context: Context): Intent? =
-    findOemActivityIntent(context, OEM_BATTERY_SAVE_CANDIDATES)
-
-internal fun isAutoRevokeWhitelisted(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.R || context.packageManager.isAutoRevokeWhitelisted
-
-internal fun openAutoRevokeSettingsResult(context: Context): SettingsLaunchOutcome {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val intent = Intent(Intent.ACTION_AUTO_REVOKE_PERMISSIONS, Uri.parse("package:${context.packageName}"))
-        return safeLaunchSettingsIntentResult(context, intent)
-    }
-    return SettingsLaunchOutcome.UNAVAILABLE_ACTIVITY
-}
 
 internal fun safeLaunchSettingsIntentResult(
     context: Context,
