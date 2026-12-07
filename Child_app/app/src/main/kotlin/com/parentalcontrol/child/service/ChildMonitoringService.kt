@@ -8,11 +8,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.parentalcontrol.child.R
 import com.parentalcontrol.child.network.ChildRestClient
 import com.parentalcontrol.child.network.HeartbeatOutcome
 import com.parentalcontrol.child.storage.DeviceStorage
@@ -22,9 +25,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Persistent foreground monitoring service for Child Guard across Android 8 (API 26) to Android 17 (API 37).
@@ -38,12 +42,18 @@ class ChildMonitoringService : Service() {
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     private var activeSyncJob: Job? = null
+    private val networkReconnectSignal = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var sawNetworkLossOrFailure = false
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerNetworkReconnectCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -87,7 +97,7 @@ class ChildMonitoringService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Child Guard")
             .setContentText("Device protection is active")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_notification_shield)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -117,7 +127,9 @@ class ChildMonitoringService : Service() {
                 stopSelf()
                 return@launch
             }
-            delay(HEARTBEAT_INTERVAL_MS)
+            withTimeoutOrNull(HEARTBEAT_INTERVAL_MS) {
+                networkReconnectSignal.receive()
+            }
         }
     }
 
@@ -142,6 +154,7 @@ class ChildMonitoringService : Service() {
             deviceAdminActive = isAdminActive
         )) {
             is HeartbeatOutcome.Success -> {
+                sawNetworkLossOrFailure = false
                 val now = System.currentTimeMillis()
                 storage.saveLastSeen(now)
                 MonitoringStateManager.updateState(MonitoringState.Online)
@@ -182,6 +195,7 @@ class ChildMonitoringService : Service() {
                 false
             }
             is HeartbeatOutcome.TransientError -> {
+                sawNetworkLossOrFailure = true
                 Log.w(TAG, "Transient error during background heartbeat: ${outcome.message}")
                 MonitoringStateManager.updateState(MonitoringState.Offline(outcome.message))
                 true
@@ -204,8 +218,38 @@ class ChildMonitoringService : Service() {
         }
     }
 
+    private fun registerNetworkReconnectCallback() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (sawNetworkLossOrFailure) {
+                    sawNetworkLossOrFailure = false
+                    Log.i(TAG, "Network restored; triggering immediate heartbeat sync.")
+                    networkReconnectSignal.trySend(Unit)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                sawNetworkLossOrFailure = true
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            connectivityManager = cm
+            networkCallback = callback
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to register default network callback: ${err.message}")
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+        connectivityManager = null
+        networkReconnectSignal.close()
         serviceScope.cancel()
         Log.i(TAG, "ChildMonitoringService destroyed")
     }
