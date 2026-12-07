@@ -135,6 +135,29 @@ internal fun openAppNotificationSettingsResult(context: Context): SettingsLaunch
     return safeLaunchSettingsIntentResult(context, intent)
 }
 
+/**
+ * Removes active Device Admin (if enabled), stops background monitoring, and triggers
+ * the system package uninstall confirmation dialog.
+ */
+internal fun requestAppUninstall(context: Context) {
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+    val admin = ComponentName(context, ChildDeviceAdminReceiver::class.java)
+    if (dpm?.isAdminActive(admin) == true) {
+        runCatching { dpm.removeActiveAdmin(admin) }
+    }
+    runCatching {
+        context.stopService(Intent(context, com.parentalcontrol.child.service.ChildMonitoringService::class.java))
+    }
+    val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (runCatching { context.startActivity(deleteIntent) }.isFailure) {
+        safeLaunchSettingsIntentResult(
+            context,
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        )
+    }
+}
+
 internal fun buildDeviceCompatibilityProfile(
     context: Context,
     storage: DeviceStorage? = null

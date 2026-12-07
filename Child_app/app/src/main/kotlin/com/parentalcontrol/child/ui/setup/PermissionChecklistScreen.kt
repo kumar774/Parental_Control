@@ -969,15 +969,7 @@ fun PermissionChecklistScreen(
                                 Button(
                                     onClick = {
                                         moreDialogType = null
-                                        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
-                                        val admin = ComponentName(context, ChildDeviceAdminReceiver::class.java)
-                                        if (dpm?.isAdminActive(admin) == true) {
-                                            runCatching { dpm.removeActiveAdmin(admin) }
-                                        }
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
+                                        com.parentalcontrol.child.permissions.requestAppUninstall(context)
                                     },
                                     modifier = Modifier.fillMaxWidth().height(44.dp),
                                     shape = RoundedCornerShape(22.dp),

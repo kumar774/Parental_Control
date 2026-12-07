@@ -125,18 +125,42 @@ fun ChildHomeScreen(
         )
     }
 
-    if (moreDialogType != null) {
+    if (moreDialogType == "uninstall") {
+        AlertDialog(
+            onDismissRequest = { moreDialogType = null },
+            title = { Text("Uninstall Child Guard", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Uninstalling Child Guard will stop parental protection on this device. Device Admin (if active) will be removed automatically."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        moreDialogType = null
+                        com.parentalcontrol.child.permissions.requestAppUninstall(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                ) {
+                    Text("Uninstall", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { moreDialogType = null }) {
+                    Text("Cancel", color = BrandPurple)
+                }
+            }
+        )
+    } else if (moreDialogType != null) {
         val title = when (moreDialogType) {
             "language" -> "Language"
             "about" -> "About Child Guard"
-            "feedback" -> "Feedback"
-            else -> "Uninstall Child Guard"
+            else -> "Feedback"
         }
         val body = when (moreDialogType) {
             "language" -> "Current language: English (Device default)."
             "about" -> "Child Guard keeps your child's device safe and connected to your parent account."
-            "feedback" -> "Contact your parent administrator or support channel for assistance."
-            else -> "To uninstall Child Guard, disable Device Admin in System Settings first or ask your parent."
+            else -> "Contact your parent administrator or support channel for assistance."
         }
         AlertDialog(
             onDismissRequest = { moreDialogType = null },
