@@ -85,6 +85,11 @@ export const childDevices = pgTable(
     unpairedAt: timestamp('unpaired_at', { withTimezone: true }),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     bindingCompletedAt: timestamp('binding_completed_at', { withTimezone: true }),
+    basicSetupCompleted: boolean('basic_setup_completed').notNull().default(false),
+    basicSetupCompletedAt: timestamp('basic_setup_completed_at', { withTimezone: true }),
+    permissionSkipHistory: jsonb('permission_skip_history').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    permissionStatusSnapshot: jsonb('permission_status_snapshot').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    permissionReportedAt: timestamp('permission_reported_at', { withTimezone: true }),
   },
   (table) => [
     uniqueIndex('child_devices_active_installation').on(table.installationId).where(sql`${table.isUnpaired} = false`),

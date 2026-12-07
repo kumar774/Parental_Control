@@ -173,12 +173,8 @@ fun PairedDeviceSetup(
             PurpleCapsuleButton(
                 text = "Open child's app",
                 onClick = {
-                    val launch = listOf(
-                        "com.parentalcontrol.child",
-                        "com.parentalcontrol.child.debug",
-                        "com.parentalcontrol.child.debug.proof"
-                    )
-                        .firstNotNullOfOrNull { context.packageManager.getLaunchIntentForPackage(it) }
+                    val launch = context.packageManager
+                        .getLaunchIntentForPackage("com.parentalcontrol.child")
                     if (launch == null || runCatching { context.startActivity(launch) }.isFailure) {
                         openGuide = true
                     }
